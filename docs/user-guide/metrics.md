@@ -37,7 +37,7 @@ The endpoints use plain HTTP and are not protected by the REST service's kube-rb
 
 ## OpenShift Monitoring
 
-When the OpenShift monitoring APIs are available, the controller deploys the `config/overlays/openshift` overlay. Its `ServiceMonitor` selects DCH-managed Services and scrapes their named `metrics` ports at `/metrics` every 30 seconds. The metrics NetworkPolicies allow the platform monitoring namespaces listed above.
+When the OpenShift monitoring APIs are available, the controller renders the chart with `monitoring.enabled`, which deploys a `ServiceMonitor`. It selects DCH-managed Services and scrapes their named `metrics` ports at `/metrics` every 30 seconds. The metrics NetworkPolicies allow the platform monitoring namespaces listed above.
 
 No additional ServiceMonitor is required for the REST or Flight service.
 
