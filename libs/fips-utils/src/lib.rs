@@ -49,8 +49,8 @@ fn retain_fips_kx_groups(provider: &mut rustls::crypto::CryptoProvider) {
 /// single component reporting non-FIPS would silently disable Extended Master
 /// Secret — mandatory for the TLS 1.2 KDF under FIPS 140-3 IG section D.Q.
 ///
-/// When `DCH_REQUIRE_FIPS` is set, a configuration that does not report FIPS
-/// is treated as fatal rather than degrading quietly.
+/// When `DCH_REQUIRE_FIPS` is enabled, a configuration that does not report
+/// FIPS is treated as fatal rather than degrading quietly.
 ///
 /// The status is returned rather than logged: this has to run before service
 /// tracing initialization, which may open an OTLP exporter over TLS, so no
@@ -144,9 +144,10 @@ pub fn install_crypto_provider() -> Result<CryptoStatus> {
         .with_no_client_auth();
     let config_fips = probe.fips();
 
-    if std::env::var_os("DCH_REQUIRE_FIPS").is_some() && !config_fips {
+    let require_fips = require_fips_from_env()?;
+    if require_fips && !config_fips {
         return Err(anyhow::anyhow!(
-            "DCH_REQUIRE_FIPS is set but the TLS configuration does not report FIPS \
+            "DCH_REQUIRE_FIPS is enabled but the TLS configuration does not report FIPS \
              (provider_fips={provider_fips}, config_fips={config_fips}); refusing to start"
         ));
     }
@@ -164,4 +165,47 @@ pub fn install_crypto_provider() -> Result<CryptoStatus> {
         cipher_suites,
         signature_schemes,
     })
+}
+
+fn require_fips_from_env() -> Result<bool> {
+    match std::env::var("DCH_REQUIRE_FIPS") {
+        Ok(raw) => parse_require_fips(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("DCH_REQUIRE_FIPS must be one of 1/true/yes/on or 0/false/no/off")
+        },
+    }
+}
+
+fn parse_require_fips(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => anyhow::bail!("DCH_REQUIRE_FIPS must be one of 1/true/yes/on or 0/false/no/off, got {raw:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_require_fips;
+
+    #[test]
+    fn parse_require_fips_accepts_enabled_values() {
+        for raw in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(parse_require_fips(raw).unwrap(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn parse_require_fips_accepts_disabled_values() {
+        for raw in ["", "0", "false", "No", "off"] {
+            assert!(!parse_require_fips(raw).unwrap(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn parse_require_fips_rejects_invalid_values() {
+        let error = parse_require_fips("enabled").unwrap_err();
+        assert!(error.to_string().contains("DCH_REQUIRE_FIPS must be one of"), "{error}");
+    }
 }
