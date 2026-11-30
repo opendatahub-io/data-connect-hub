@@ -77,6 +77,13 @@ spec:
                       Sets AUDIT_LOG_QUERIES on the rest-server and flight-server containers.
                     type: boolean
                 type: object
+              createDatabaseClaim:
+                description: |-
+                  createDatabaseClaim opts into a database on the shared database service.
+                  When false (the default), the administrator provides dch-database-config.
+                  When true, the controller creates a DatabaseClaim and derives that Secret
+                  from its credentials. Existing user-owned Secrets are never overwritten.
+                type: boolean
               flightService:
                 description: flightService configures the Flight gRPC API deployment
                   or deployments.
@@ -4963,6 +4970,11 @@ spec:
                     type: boolean
                 type: object
             type: object
+            x-kubernetes-validations:
+            - message: createDatabaseClaim cannot be disabled after enablement; create
+                a new application to switch database ownership
+              rule: '!has(oldSelf.createDatabaseClaim) || !oldSelf.createDatabaseClaim
+                || (has(self.createDatabaseClaim) && self.createDatabaseClaim)'
           status:
             description: status defines the observed state of DataConnectService
             properties:

@@ -183,7 +183,15 @@ type Audit struct {
 }
 
 // DataConnectServiceSpec defines the desired state of DataConnectService
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.createDatabaseClaim) || !oldSelf.createDatabaseClaim || (has(self.createDatabaseClaim) && self.createDatabaseClaim)",message="createDatabaseClaim cannot be disabled after enablement; create a new application to switch database ownership"
 type DataConnectServiceSpec struct {
+	// createDatabaseClaim opts into a database on the shared database service.
+	// When false (the default), the administrator provides dch-database-config.
+	// When true, the controller creates a DatabaseClaim and derives that Secret
+	// from its credentials. Existing user-owned Secrets are never overwritten.
+	// +optional
+	CreateDatabaseClaim bool `json:"createDatabaseClaim,omitempty"`
+
 	// restService configures the REST API deployment
 	// +optional
 	RestService *ServiceOverrides `json:"restService,omitempty"`
