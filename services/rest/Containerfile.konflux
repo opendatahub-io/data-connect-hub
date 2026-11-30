@@ -35,7 +35,7 @@ RUN microdnf install -y ca-certificates \
     && microdnf clean all
 
 COPY --chown=root:root --chmod=0444 \
-    services/rest/openssl-fips.cnf /etc/pki/tls/openssl-fips.cnf
+    config/openssl/fips.cnf /etc/pki/tls/openssl-fips.cnf
 
 ENV OPENSSL_CONF=/etc/pki/tls/openssl-fips.cnf
 

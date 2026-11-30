@@ -1,4 +1,4 @@
-# OpenSSL configuration for the FIPS build of rest-service.
+# OpenSSL configuration for FIPS-mode service images.
 #
 # RHEL's libcrypto enables FIPS for the *default* library context by reading
 # /proc/sys/crypto/fips_enabled. That auto-detection does not reach a library
