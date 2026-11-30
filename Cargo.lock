@@ -1690,7 +1690,6 @@ dependencies = [
  "prost",
  "rcgen",
  "rustls",
- "rustls-ossl",
  "s3-connector",
  "serde",
  "serde_json",

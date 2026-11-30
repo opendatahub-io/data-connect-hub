@@ -70,7 +70,6 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 
 [dev-dependencies]
-rustls-ossl = { workspace = true }
 sqlx = { workspace = true }
 opendal = { workspace = true }
 parquet = { workspace = true }

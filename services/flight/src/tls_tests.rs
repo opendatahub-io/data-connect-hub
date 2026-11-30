@@ -54,7 +54,10 @@ fn root_store(cert: &TestCert) -> rustls::RootCertStore {
 }
 
 fn provider_suite(name: &str) -> rustls::SupportedCipherSuite {
-    rustls_ossl::default_provider()
+    rustls::crypto::CryptoProvider::get_default()
+        .expect("OpenSSL-backed crypto provider installed")
+        .as_ref()
+        .clone()
         .cipher_suites
         .into_iter()
         .find(|suite| suite.suite().as_str() == Some(name))
@@ -95,7 +98,10 @@ async fn connect(
 ) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     // Mirror the server's provider chain: restricting the offered suites
     // requires a derived CryptoProvider in this rustls line.
-    let base = rustls_ossl::default_provider();
+    let base = rustls::crypto::CryptoProvider::get_default()
+        .expect("OpenSSL-backed crypto provider installed")
+        .as_ref()
+        .clone();
     let provider = Arc::new(rustls::crypto::CryptoProvider {
         cipher_suites: suites.unwrap_or_else(|| base.cipher_suites.clone()),
         ..base
@@ -323,7 +329,7 @@ fn install_openssl_provider() {
 
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        let _ = rustls_ossl::default_provider().install_default();
+        fips_utils::install_crypto_provider().expect("installing OpenSSL-backed crypto provider");
     });
 }
 
