@@ -450,6 +450,21 @@ setup_pg_secret() {
             args+=(--from-file="CA_CERT=${DCH_TENANT_PG_CA_CERT}")
         fi
 
+        if [[ -n "${DCH_TENANT_PG_CLIENT_CERT:-}" || -n "${DCH_TENANT_PG_CLIENT_KEY:-}" ]]; then
+            [[ -f "${DCH_TENANT_PG_CLIENT_CERT:-}" ]] || {
+                echo "ERROR: PostgreSQL client certificate not found: ${DCH_TENANT_PG_CLIENT_CERT:-}" >&2
+                exit 1
+            }
+            [[ -f "${DCH_TENANT_PG_CLIENT_KEY:-}" ]] || {
+                echo "ERROR: PostgreSQL client key not found: ${DCH_TENANT_PG_CLIENT_KEY:-}" >&2
+                exit 1
+            }
+            args+=(
+                --from-file="CLIENT_CERT=${DCH_TENANT_PG_CLIENT_CERT}"
+                --from-file="CLIENT_KEY=${DCH_TENANT_PG_CLIENT_KEY}"
+            )
+        fi
+
         kubectl create secret generic "$PG_SECRET" \
             -n "$DCH_TENANT_ID" \
             "${args[@]}" \
@@ -636,14 +651,11 @@ setup_uri_server_and_secret() {
 
 seed_pg_data() {
     [[ "$E2E_PG_ENABLED" == "true" ]] || return 0
-    if [[ -n "${DCH_TENANT_PG_CA_CERT:-}" ]]; then
-        bash "$(dirname "$0")/scripts/seed-postgresql-data.sh" \
-            -u "$PG_INTERNAL_URL" -n "$DCH_TENANT_ID" \
-            -c "$DCH_TENANT_PG_CA_CERT"
-    else
-        bash "$(dirname "$0")/scripts/seed-postgresql-data.sh" \
-            -u "$PG_INTERNAL_URL" -n "$DCH_TENANT_ID"
-    fi
+    local -a args=(-u "$PG_INTERNAL_URL" -n "$DCH_TENANT_ID")
+    [[ -n "${DCH_TENANT_PG_CA_CERT:-}" ]] && args+=(-c "$DCH_TENANT_PG_CA_CERT")
+    [[ -n "${DCH_TENANT_PG_CLIENT_CERT:-}" ]] && args+=(-s "$DCH_TENANT_PG_CLIENT_CERT")
+    [[ -n "${DCH_TENANT_PG_CLIENT_KEY:-}" ]] && args+=(-k "$DCH_TENANT_PG_CLIENT_KEY")
+    bash "$(dirname "$0")/scripts/seed-postgresql-data.sh" "${args[@]}"
 }
 
 seed_s3_data() {
@@ -769,7 +781,16 @@ EOF
         echo "DCH_GLOBAL_NAMESPACE=${DCH_GLOBAL_NAMESPACE}" >> "$ENV_FILE"
 
     if [[ "$E2E_PG_ENABLED" == "true" ]]; then
-        echo "DCH_PG_SECRET=${PG_SECRET}" >> "$ENV_FILE"
+        cat >> "$ENV_FILE" <<EOF
+DCH_PG_SECRET=${PG_SECRET}
+DCH_TENANT_PG_URL=${DCH_TENANT_PG_URL}
+EOF
+        [[ -n "${DCH_TENANT_PG_CA_CERT:-}" ]] && \
+            echo "DCH_TENANT_PG_CA_CERT=${DCH_TENANT_PG_CA_CERT}" >> "$ENV_FILE"
+        [[ -n "${DCH_TENANT_PG_CLIENT_CERT:-}" ]] && \
+            echo "DCH_TENANT_PG_CLIENT_CERT=${DCH_TENANT_PG_CLIENT_CERT}" >> "$ENV_FILE"
+        [[ -n "${DCH_TENANT_PG_CLIENT_KEY:-}" ]] && \
+            echo "DCH_TENANT_PG_CLIENT_KEY=${DCH_TENANT_PG_CLIENT_KEY}" >> "$ENV_FILE"
     fi
 
     [[ "${DCH_METRICS_FROM_POD:-}" == "true" ]] && \

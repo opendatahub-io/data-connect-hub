@@ -4,7 +4,9 @@
 # Internal helper: always invoked by run-e2e.sh with command-line flags.
 #
 # Usage:
-#   e2e/scripts/seed-pg-data.sh -u <pg-url> -n <namespace> [-i pg-image] [-c <ca-cert-file>]
+#   e2e/scripts/seed-pg-data.sh -u <pg-url> -n <namespace> [-i pg-image]
+#                                [-c <ca-cert-file>] [-s <client-cert-file>]
+#                                [-k <client-key-file>]
 
 set -euo pipefail
 
@@ -16,9 +18,12 @@ CA_CERT_PATH=""     # Optional path to a CA certificate file. When PG_URL uses
                     # available inside the seed pod (decoded to a file, then exposed to
                     # libpq via PGSSLROOTCERT). If none is provided, we refuse rather
                     # than downgrade the URL to an unauthenticated one.
+CLIENT_CERT_PATH="" # Optional client certificate for PostgreSQL cert auth.
+CLIENT_KEY_PATH=""  # Optional client key for PostgreSQL cert auth.
 
 usage() {
-    echo "Usage: $0 -u <pg-url> -n <namespace> [-i pg-image] [-c <ca-cert-file>]" >&2
+    echo "Usage: $0 -u <pg-url> -n <namespace> [-i pg-image] [-c <ca-cert-file>]" \
+        "[-s <client-cert-file>] [-k <client-key-file>]" >&2
     exit 1
 }
 
@@ -28,6 +33,8 @@ while [[ "$#" -gt 0 ]]; do
         -n)   shift; NAMESPACE=${1-} ;;
         -i)   shift; PG_IMAGE=${1-} ;;
         -c)   shift; CA_CERT_PATH=${1-} ;;
+        -s)   shift; CLIENT_CERT_PATH=${1-} ;;
+        -k)   shift; CLIENT_KEY_PATH=${1-} ;;
         -h|--help) usage ;;
         *) echo "ERROR: unknown option: $1" >&2; exit 1 ;;
     esac
@@ -45,6 +52,8 @@ done
 # provided, fail before starting the pod rather than weakening the connection.
 SEED_URL="$PG_URL"
 CA_B64=""
+CLIENT_CERT_B64=""
+CLIENT_KEY_B64=""
 if [[ "${PG_URL}" =~ sslmode=verify-(ca|full) ]]; then
     if [[ -z "${CA_CERT_PATH}" || ! -f "${CA_CERT_PATH}" ]]; then
         echo "ERROR: $0: PG_URL uses sslmode=verify-ca/verify-full but no CA certificate " \
@@ -52,6 +61,19 @@ if [[ "${PG_URL}" =~ sslmode=verify-(ca|full) ]]; then
         exit 1
     fi
     CA_B64="$(base64 -i "$CA_CERT_PATH" | tr -d '\n')"
+fi
+
+if [[ -n "$CLIENT_CERT_PATH" || -n "$CLIENT_KEY_PATH" ]]; then
+    [[ -f "$CLIENT_CERT_PATH" ]] || {
+        echo "ERROR: client certificate file not found: $CLIENT_CERT_PATH" >&2
+        exit 1
+    }
+    [[ -f "$CLIENT_KEY_PATH" ]] || {
+        echo "ERROR: client key file not found: $CLIENT_KEY_PATH" >&2
+        exit 1
+    }
+    CLIENT_CERT_B64="$(base64 -i "$CLIENT_CERT_PATH" | tr -d '\n')"
+    CLIENT_KEY_B64="$(base64 -i "$CLIENT_KEY_PATH" | tr -d '\n')"
 fi
 
 POD_NAME="dch-e2e-pg-seed"
@@ -64,6 +86,18 @@ if [[ -n "${CA_B64:-}" ]]; then
           value: \"${CA_B64}\"
         - name: PGSSLROOTCERT
           value: /tmp/postgresql-ca.crt"
+fi
+
+CLIENT_TLS_ENV_YAML=""
+if [[ -n "${CLIENT_CERT_B64:-}" ]]; then
+    CLIENT_TLS_ENV_YAML="        - name: E2E_PG_CLIENT_CERT_B64
+          value: \"${CLIENT_CERT_B64}\"
+        - name: E2E_PG_CLIENT_KEY_B64
+          value: \"${CLIENT_KEY_B64}\"
+        - name: PGSSLCERT
+          value: /tmp/postgresql-client.crt
+        - name: PGSSLKEY
+          value: /tmp/postgresql-client.key"
 fi
 
 # Use OpenShift's namespace-assigned base UID when available; fall back to a
@@ -84,6 +118,11 @@ cat > "$SEED_TMP" <<'SEED'
 set -e
 if [ -n "${E2E_PG_CA_B64:-}" ]; then
     printf "%s" "$E2E_PG_CA_B64" | base64 -d > /tmp/postgresql-ca.crt
+fi
+if [ -n "${E2E_PG_CLIENT_CERT_B64:-}" ]; then
+    printf "%s" "$E2E_PG_CLIENT_CERT_B64" | base64 -d > /tmp/postgresql-client.crt
+    printf "%s" "$E2E_PG_CLIENT_KEY_B64" | base64 -d > /tmp/postgresql-client.key
+    chmod 600 /tmp/postgresql-client.key
 fi
 psql "$PGURI" -v ON_ERROR_STOP=1 <<SQL
 CREATE SCHEMA IF NOT EXISTS dch_e2e;
@@ -176,6 +215,7 @@ spec:
         - name: PGURI
           value: "${SEED_URL}"
 ${CA_ENV_YAML}
+${CLIENT_TLS_ENV_YAML}
 
       command:
         - /bin/sh
