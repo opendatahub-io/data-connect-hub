@@ -19,7 +19,9 @@ use commons::utils::config::ConnectorConfig;
 use moka::future::Cache;
 use sqlx::Acquire;
 use sqlx::postgres::{PgConnectOptions, PgRow};
+use sqlx::{AssertSqlSafe, SqlSafeStr};
 use sqlx::{Column, Executor, PgPool, Row, Statement, TypeInfo};
+use sqlx_fips as sqlx;
 use std::str::FromStr;
 use std::time::Duration;
 use tracing::info;
@@ -127,7 +129,11 @@ impl DataReader for PgReader {
 
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER))]
     async fn schema(&self, query: &str) -> Result<Arc<Query>, ConnectorError> {
-        let statement = self.pool.prepare(query).await.map_err(map_sqlx_error)?;
+        let statement = self
+            .pool
+            .prepare(AssertSqlSafe(query.to_string()).into_sql_str())
+            .await
+            .map_err(map_sqlx_error)?;
 
         let fields: Vec<Field> = statement
             .columns()
@@ -154,7 +160,7 @@ impl DataReader for PgReader {
                 .map_err(map_sqlx_error)?;
 
             {
-                let mut rows = sqlx::query(query.as_str()).fetch(&mut *tx);
+                let mut rows = sqlx::query(AssertSqlSafe(query)).fetch(&mut *tx);
                 let mut chunk = Vec::with_capacity(batch_size);
 
                 while let Some(row) = rows.next().await {
@@ -231,7 +237,11 @@ impl DataReader for PgReader {
                     table_name.replace('"', "\"\"")
                 );
                 let query = format!("SELECT * FROM {} LIMIT 0", qualified);
-                let statement = self.pool.prepare(&query).await.map_err(map_sqlx_error)?;
+                let statement = self
+                    .pool
+                    .prepare(AssertSqlSafe(query).into_sql_str())
+                    .await
+                    .map_err(map_sqlx_error)?;
 
                 let fields: Vec<Field> = statement
                     .columns()
