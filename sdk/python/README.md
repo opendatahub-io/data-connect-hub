@@ -93,7 +93,7 @@ With SDK 0.3.0 or later on a FIPS-enabled cluster:
 - **REST only** works in any environment with a RHEL-based Python 3.11 or later, such as a UBI Python pod, installed from PyPI.
 - **REST and Flight SQL** need **Python 3.12** in an RHOAI workbench or AIPCC image, with the dependencies installed from the Red Hat AI Python index, which publishes pyarrow only for Python 3.12.
 
-`fips_status()` reports whether the current environment meets these conditions, and `require_fips=True` makes the client fail when it doesn't. See the [FIPS dev guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/dev-guide/fips.md) for details, and the user guides for [REST](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/user-guide/fips-rest.md) and [REST and Flight SQL](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/user-guide/fips-rest-flight.md) for step-by-step examples.
+`fips_status()` reports whether the current environment meets these conditions, and `require_fips=True` makes the client fail when it doesn't. See the [FIPS dev guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/dev-guide/fips.md) for details, and the user guides for [REST](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/user-guide/fips-rest-only.md) and [REST and Flight SQL](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/user-guide/fips-rest-flight.md) for step-by-step examples.
 
 ### Configure a Data Source
 

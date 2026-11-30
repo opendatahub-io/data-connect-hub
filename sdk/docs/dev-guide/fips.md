@@ -11,7 +11,7 @@ Flight SQL needs Python 3.12 because the Red Hat AI Python index publishes pyarr
 
 Both need SDK 0.3.0 or later, which adds the FIPS checks below and replaces the ADBC Flight SQL driver, whose Go TLS can't use the host's FIPS module.
 
-For step-by-step examples, see the user guides: [REST on a FIPS cluster](../user-guide/fips-rest.md) and [REST and Flight SQL on FIPS-enabled OpenShift AI clusters](../user-guide/fips-rest-flight.md).
+For step-by-step examples, see the user guides: [REST on a FIPS cluster](../user-guide/fips-rest-only.md) and [REST and Flight SQL on FIPS-enabled OpenShift AI clusters](../user-guide/fips-rest-flight.md).
 
 ## How the SDK uses cryptography
 
@@ -85,7 +85,7 @@ A REST-only setup reports:
 FipsStatus(host_fips=True, rest_tls='fips', flight_system_openssl=None, pyarrow_version=None, pyarrow_error=None)
 ```
 
-See [REST on a FIPS cluster](../user-guide/fips-rest.md) for a walkthrough in a UBI Python pod.
+See [REST on a FIPS cluster](../user-guide/fips-rest-only.md) for a walkthrough in a UBI Python pod.
 
 ## REST and Flight SQL
 

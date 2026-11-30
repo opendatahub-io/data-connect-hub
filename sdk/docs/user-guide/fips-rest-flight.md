@@ -1,8 +1,10 @@
 # Use the Python SDK REST API and Flight SQL on FIPS-enabled OpenShift AI clusters
 
+**Note**: Follow this guide to use a FIPS-compliant Flight SQL client. Installing `data-connect-hub[flight]` outside an RHOAI workbench image, or from PyPI, gives a pyarrow that carries its own OpenSSL or doesn't load, so Flight SQL doesn't use the host's FIPS-validated cryptography.
+
 Flight SQL queries run in the host's FIPS-validated OpenSSL only with pyarrow from the Red Hat AI Python index, which runs in RHOAI workbench images. This guide starts a pod from the minimal workbench image, installs the SDK, checks the FIPS status, and queries a table with `require_fips=True`.
 
-If you only need REST, a plain UBI Python pod is enough; see [REST on a FIPS cluster](fips-rest.md). For background, see the [FIPS dev guide](../dev-guide/fips.md).
+If you only need REST, a plain UBI Python pod is enough; see [REST on a FIPS cluster](fips-rest-only.md). For background, see the [FIPS dev guide](../dev-guide/fips.md).
 
 # Prerequisites
 
