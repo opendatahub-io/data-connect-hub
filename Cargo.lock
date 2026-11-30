@@ -3984,6 +3984,7 @@ dependencies = [
  "sqlx 0.9.0",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
