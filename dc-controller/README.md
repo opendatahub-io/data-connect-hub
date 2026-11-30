@@ -9,8 +9,47 @@ An administrator must provision PostgreSQL and a `dch-database-config` Secret.
 The Secret must be in the `DataConnectService` namespace and contain a
 `secret-config.toml` key with the application's database configuration.
 PostgreSQL may run elsewhere, provided it is reachable from the DCH services.
-The controller does not provision PostgreSQL or generate database credentials.
-This remains a prerequisite for the planned DSC integration as well.
+The controller does not provision PostgreSQL directly. By default, the user
+provides this Secret and the controller neither creates nor edits it.
+
+> **Experimental — DO NOT MERGE:** The shared DatabaseClaim path below is not
+> usable with DCH's current FIPS metadata-store build. DatabaseClaim supplies
+> password credentials and server-CA trust, but not the client certificate/key
+> needed by that build, which disables PostgreSQL password authentication.
+> Continue using a manually provided certificate-authenticated Secret until
+> the shared database service and DCH support claim-issued client identities.
+
+To use the optional shared database service, create the application with
+`spec.createDatabaseClaim: true`. When DatabaseService is installed and Ready,
+dc-controller creates a `DatabaseClaim` in the application namespace and waits
+for its credentials Secret. It then creates and refreshes its own
+`dch-database-config` using those credentials. The default provider supplies
+the database; no separate PostgreSQL installation is required. An existing
+user-owned `dch-database-config` is a conflict, never silently adopted.
+Credentials are checked on each application reconcile (about every five minutes
+when Ready). Changes to the derived Secret roll REST and Flight via the
+existing pod-template content hash. Deleting the application deletes its claim
+and generated Secrets through owner references; the database itself is retained
+by default. Use an independent, manually provided Secret if the shared database
+service is not appropriate.
+
+For example, after enabling the shared database service and the DCH controller:
+
+```yaml
+apiVersion: dataconnecthub.opendatahub.io/v1alpha1
+kind: DataConnectService
+metadata:
+  name: my-dch
+  namespace: odh-dch-infra
+spec:
+  createDatabaseClaim: true
+```
+
+This requests a dedicated database on the selected default provider. Providers
+that do not permit database creation cannot fulfill the claim; inspect the
+`DatabaseClaim` status and choose an appropriate provider or supply the manual
+Secret instead. Never enable this flag on an existing application expecting to
+retain its previous metadata without an explicit database migration.
 
 If the Secret or required key is missing, the application reports
 `Ready=False` and `ProvisioningSucceeded=False` with reason

@@ -157,6 +157,14 @@ rules:
   - update
   - watch
 - apiGroups:
+  - infrastructure.opendatahub.io
+  resources:
+  - databaseclaims
+  verbs:
+  - create
+  - delete
+  - get
+- apiGroups:
   - monitoring.coreos.com
   resources:
   - servicemonitors
@@ -247,3 +255,9 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - services.platform.opendatahub.io
+  resources:
+  - databaseservices
+  verbs:
+  - get

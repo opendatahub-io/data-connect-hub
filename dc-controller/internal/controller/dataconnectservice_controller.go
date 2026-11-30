@@ -215,6 +215,8 @@ func (r *DataConnectServiceReconciler) readPlatformConfig(ctx context.Context, n
 // +kubebuilder:rbac:groups=dataconnecthub.opendatahub.io,resources=dataconnectservices/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=dataconnecthub.opendatahub.io,resources=dataconnectservices/finalizers,verbs=update
 // +kubebuilder:rbac:groups=dataconnecthub.opendatahub.io,resources=initdataconnectiontypes,verbs=create;delete
+// +kubebuilder:rbac:groups=services.platform.opendatahub.io,resources=databaseservices,verbs=get
+// +kubebuilder:rbac:groups=infrastructure.opendatahub.io,resources=databaseclaims,verbs=get;create;delete
 // DCH data plane resources are checked by SubjectAccessReview only. The
 // controller needs the union of (1) the verbs kube-rbac-proxy checks for its
 // own REST calls (create/list connection types, create connections, register
@@ -293,6 +295,12 @@ func (r *DataConnectServiceReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// Read platform configuration from ConfigMap in the CR's namespace
 	platCfg := r.readPlatformConfig(ctx, cr.Namespace)
 
+	// The manual Secret remains the default. An opted-in application first
+	// waits for its DatabaseClaim and copies only its own credentials.
+	if reason, err := r.prepareDatabaseSecret(ctx, &cr); err != nil {
+		log.Error(err, "database credentials are not ready")
+		return r.updateDatabaseClaimFailure(ctx, req, &platCfg, reason, err)
+	}
 	// Phase 1: Validate database secret exists
 	if err := r.validateDatabaseSecret(ctx, cr.Namespace); err != nil {
 		log.Error(err, "database secret validation failed")
