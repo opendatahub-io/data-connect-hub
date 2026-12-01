@@ -363,7 +363,7 @@
       "get": {
         "operationId": "downloadBinary",
         "summary": "Download binary data from a connection",
-        "description": "Streams binary data (files, objects) from a data connection. The `path` query parameter is connector-specific (for example, an object key or a relative URL path). Only connectors that support binary reads will return data; unsupported connectors respond with `501`.\n",
+        "description": "Streams binary data (files, objects) from a data connection. The `path` query parameter is connector-specific (for example, an object key or a relative URL path). Only connectors that support binary reads will return data; unsupported connectors respond with `501`. Binary downloads are subject to a configurable size limit; downloads exceeding it are rejected with `413` before any bytes are transferred when the size is known, or cut off once the limit is reached when it is not.\n",
         "tags": [
           "connections"
         ],
@@ -412,6 +412,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           },
           "501": {
             "$ref": "#/components/responses/NotImplemented"
@@ -1370,6 +1373,20 @@
             "example": {
               "code": "connection_check_failed",
               "message": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "The binary download exceeds the configured size limit",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "code": "payload_too_large",
+              "message": "binary download limit exceeded: 'models/model.bin' is 21474836480 bytes, exceeding the binary download limit of 10737418240 bytes"
             }
           }
         }

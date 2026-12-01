@@ -45,27 +45,28 @@ import (
 )
 
 const (
-	testBaseManifest                 = "base"
-	testControllerNamespace          = "controller-ns"
-	testGatewayName                  = "custom-gateway"
-	testOpenShiftGatewayNamespace    = "openshift-ingress"
-	testOperandNamespace             = "operand-ns"
-	testSQLiteConnector              = "sqlite"
-	testTOMLEnabledKey               = "enabled"
-	testTOMLConnectionTimeoutSecsKey = "connection_timeout_secs"
-	testTOMLRequestTimeoutSecsKey    = "request_timeout_secs"
-	testTOMLReadTimeoutSecsKey       = "read_timeout_secs"
-	testKindKey                      = "kind"
-	testMetadataKey                  = "metadata"
-	testDataKey                      = "data"
-	testTemplateKey                  = "template"
-	testContainersKey                = "containers"
-	testConfigTOMLKey                = "config.toml"
-	testRestImageParam               = "REST_IMAGE"
-	testFlightImageParam             = "FLIGHT_IMAGE"
-	testSpecKey                      = "spec"
-	testNamespace                    = "test-ns"
-	testFlightServiceCA              = "flight-service-ca"
+	testBaseManifest                  = "base"
+	testControllerNamespace           = "controller-ns"
+	testGatewayName                   = "custom-gateway"
+	testOpenShiftGatewayNamespace     = "openshift-ingress"
+	testOperandNamespace              = "operand-ns"
+	testSQLiteConnector               = "sqlite"
+	testTOMLEnabledKey                = "enabled"
+	testTOMLConnectionTimeoutSecsKey  = "connection_timeout_secs"
+	testTOMLRequestTimeoutSecsKey     = "request_timeout_secs"
+	testTOMLReadTimeoutSecsKey        = "read_timeout_secs"
+	testTOMLMaxBinaryResponseBytesKey = "max_binary_response_bytes"
+	testKindKey                       = "kind"
+	testMetadataKey                   = "metadata"
+	testDataKey                       = "data"
+	testTemplateKey                   = "template"
+	testContainersKey                 = "containers"
+	testConfigTOMLKey                 = "config.toml"
+	testRestImageParam                = "REST_IMAGE"
+	testFlightImageParam              = "FLIGHT_IMAGE"
+	testSpecKey                       = "spec"
+	testNamespace                     = "test-ns"
+	testFlightServiceCA               = "flight-service-ca"
 )
 
 func flightServiceConfigMap(configTOML string) *unstructured.Unstructured {
@@ -174,6 +175,7 @@ func TestSetConfigMapFlightConnectorSettingsUpdateConnector(t *testing.T) {
 	connectionTimeout := &metav1.Duration{Duration: 30 * time.Second}
 	requestTimeout := &metav1.Duration{Duration: 45 * time.Second}
 	readTimeout := &metav1.Duration{Duration: 15 * time.Second}
+	maxBinaryResponseBytes := int64(1024)
 	configTOML := `
 [connectors.default]
 enabled = false
@@ -186,6 +188,7 @@ connection_timeout_secs = 30
 [connectors.s3]
 enabled = true
 chunk_size = 1024
+max_binary_response_bytes = 4096
 
 [connectors.sqlite]
 enabled = false
@@ -200,11 +203,12 @@ connection_timeout_secs = 20
 	if err := setConfigMapFlightConnectorSettings([]*unstructured.Unstructured{configMap}, nameFlightService, &dchv1alpha1.ServiceOverrides{
 		Connectors: []dchv1alpha1.ConnectorConfig{
 			{
-				Name:              testSQLiteConnector,
-				Enabled:           &enabled,
-				ConnectionTimeout: connectionTimeout,
-				RequestTimeout:    requestTimeout,
-				ReadTimeout:       readTimeout,
+				Name:                   testSQLiteConnector,
+				Enabled:                &enabled,
+				ConnectionTimeout:      connectionTimeout,
+				RequestTimeout:         requestTimeout,
+				ReadTimeout:            readTimeout,
+				MaxBinaryResponseBytes: &maxBinaryResponseBytes,
 			},
 			{Name: "neo4j", Enabled: &enabled},
 		},
@@ -240,15 +244,18 @@ connection_timeout_secs = 20
 		testTOMLEnabledKey:               true,
 		testTOMLConnectionTimeoutSecsKey: int64(30),
 	})
+	// s3 has no CR override, so its existing settings must be preserved.
 	assertConnector("s3", map[string]any{
-		testTOMLEnabledKey: true,
-		"chunk_size":       int64(1024),
+		testTOMLEnabledKey:                true,
+		"chunk_size":                      int64(1024),
+		testTOMLMaxBinaryResponseBytesKey: int64(4096),
 	})
 	assertConnector(testSQLiteConnector, map[string]any{
-		testTOMLEnabledKey:               true,
-		testTOMLConnectionTimeoutSecsKey: int64(30),
-		testTOMLRequestTimeoutSecsKey:    int64(45),
-		testTOMLReadTimeoutSecsKey:       int64(15),
+		testTOMLEnabledKey:                true,
+		testTOMLConnectionTimeoutSecsKey:  int64(30),
+		testTOMLRequestTimeoutSecsKey:     int64(45),
+		testTOMLReadTimeoutSecsKey:        int64(15),
+		testTOMLMaxBinaryResponseBytesKey: int64(1024),
 	})
 	assertConnector("neo4j", map[string]any{
 		testTOMLEnabledKey:               true,
@@ -256,6 +263,54 @@ connection_timeout_secs = 20
 	})
 	if connectors["default"].(map[string]any)["enabled"] != false {
 		t.Errorf("expected connectors.default.enabled=false, got %v", connectors["default"].(map[string]any)["enabled"])
+	}
+}
+
+func TestSetConfigMapFlightConnectorSettingsBinaryLimit(t *testing.T) {
+	enabled := true
+	unlimited := int64(0)
+	limit := int64(1024)
+	configMap := flightServiceConfigMap("[connectors.default]\nenabled = true\n")
+
+	if err := setConfigMapFlightConnectorSettings([]*unstructured.Unstructured{configMap}, nameFlightService, &dchv1alpha1.ServiceOverrides{
+		Connectors: []dchv1alpha1.ConnectorConfig{
+			{Name: "s3", Enabled: &enabled, MaxBinaryResponseBytes: &limit},
+			{Name: "uri", Enabled: &enabled, MaxBinaryResponseBytes: &unlimited},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	config := parsedConfigMapTOML(t, configMap)
+	connectors := config["connectors"].(map[string]any)
+	s3 := connectors["s3"].(map[string]any)
+	if s3[testTOMLMaxBinaryResponseBytesKey] != int64(1024) {
+		t.Errorf("expected connectors.s3.max_binary_response_bytes=1024, got %v", s3[testTOMLMaxBinaryResponseBytesKey])
+	}
+	uri := connectors["uri"].(map[string]any)
+	if uri[testTOMLMaxBinaryResponseBytesKey] != int64(0) {
+		t.Errorf("expected connectors.uri.max_binary_response_bytes=0, got %v", uri[testTOMLMaxBinaryResponseBytesKey])
+	}
+	if _, exists := uri[testTOMLConnectionTimeoutSecsKey]; exists {
+		t.Error("expected no connection_timeout_secs for uri when not set in the CR")
+	}
+}
+
+func TestSetConfigMapFlightConnectorSettingsRejectsNegativeBinaryLimit(t *testing.T) {
+	enabled := true
+	negative := int64(-1)
+	configMap := flightServiceConfigMap("[connectors.default]\nenabled = true\n")
+
+	err := setConfigMapFlightConnectorSettings([]*unstructured.Unstructured{configMap}, nameFlightService, &dchv1alpha1.ServiceOverrides{
+		Connectors: []dchv1alpha1.ConnectorConfig{
+			{Name: "s3", Enabled: &enabled, MaxBinaryResponseBytes: &negative},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected an error for negative maxBinaryResponseBytes")
+	}
+	if !strings.Contains(err.Error(), "must not be negative") {
+		t.Errorf("expected negative limit error, got: %v", err)
 	}
 }
 

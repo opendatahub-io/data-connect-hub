@@ -95,6 +95,7 @@ impl From<ConnectorError> for RestErrorResponse {
             ConnectorError::IOError(_) => ("io_error", 500),
             ConnectorError::NotFound(_) => ("not_found", 404),
             ConnectorError::UnsupportedOperation(_) => ("unsupported_operation", 501),
+            ConnectorError::ResponseTooLarge(_) => ("payload_too_large", 413),
         };
         let message = match &err {
             ConnectorError::IOError(_) => {
@@ -165,6 +166,7 @@ impl From<tonic::Status> for RestErrorResponse {
             tonic::Code::Unauthenticated => ("unauthenticated", 401),
             tonic::Code::PermissionDenied => ("forbidden", 403),
             tonic::Code::NotFound => ("not_found", 404),
+            tonic::Code::ResourceExhausted => ("payload_too_large", 413),
             tonic::Code::Unavailable => ("connection", 503),
             tonic::Code::Unimplemented => ("unsupported_operation", 501),
             _ => ("flight_service_error", 500),
@@ -365,5 +367,14 @@ mod tests {
             assert_eq!(response.code, "cannot_create_secret");
             assert_eq!(response.status, expected, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn resource_exhausted_flight_status_maps_to_413() {
+        let response = RestErrorResponse::from(tonic::Status::resource_exhausted(
+            "binary download limit exceeded: 'data/model.bin' is 21 bytes, exceeding the binary download limit of 10 bytes",
+        ));
+        assert_eq!(response.code, "payload_too_large");
+        assert_eq!(response.status, 413);
     }
 }

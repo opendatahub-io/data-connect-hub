@@ -59,5 +59,23 @@ pub(crate) fn map_connector_error(e: ConnectorError) -> Status {
             tracing::error!(error = %e, "connector unsupported operation");
             Status::unimplemented("unsupported operation")
         },
+        e @ ConnectorError::ResponseTooLarge(_) => {
+            tracing::warn!(error = %e, "connector response exceeds the binary download limit");
+            Status::resource_exhausted(format!("binary download limit exceeded: {}", e.message()))
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_too_large_maps_to_resource_exhausted() {
+        let status = map_connector_error(ConnectorError::ResponseTooLarge(
+            "'data/model.bin' is 21 bytes, exceeding the binary download limit of 10 bytes".to_string(),
+        ));
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert!(status.message().contains("binary download limit of 10 bytes"));
     }
 }

@@ -19,6 +19,8 @@ pub enum ConnectorError {
     NotFound(String),
     #[error("Unsupported operation: {0}")]
     UnsupportedOperation(String),
+    #[error("Response too large: {0}")]
+    ResponseTooLarge(String),
 }
 
 impl ConnectorError {
@@ -30,7 +32,8 @@ impl ConnectorError {
             | Self::ConfigError(m)
             | Self::IOError(m)
             | Self::NotFound(m)
-            | Self::UnsupportedOperation(m) => m,
+            | Self::UnsupportedOperation(m)
+            | Self::ResponseTooLarge(m) => m,
             Self::NoDataError => "no data returned",
         }
     }
