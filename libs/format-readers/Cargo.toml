@@ -22,6 +22,7 @@ bytes = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 mime = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 opendal = { workspace = true, features = ["services-fs"] }

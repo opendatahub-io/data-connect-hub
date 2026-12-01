@@ -1,5 +1,7 @@
 pub mod audit;
 pub mod config;
+#[cfg(feature = "reqwest")]
+pub mod tls;
 
 use anyhow::{Context, Result};
 use opentelemetry::trace::TraceContextExt as _;
