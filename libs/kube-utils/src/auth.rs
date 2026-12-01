@@ -3,7 +3,7 @@ use k8s_openapi::api::authorization::v1::{ResourceAttributes, SubjectAccessRevie
 use kube::api::PostParams;
 use kube::{Api, Client};
 use moka::future::Cache;
-use sha2::{Digest, Sha256};
+use ossl::digest::{DigestAlg, OsslDigest};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -13,9 +13,21 @@ use tracing::{debug, warn};
 /// hashed rather than stored so the cache never retains raw credentials for
 /// the cache TTL, and SHA-256 is used because the key must be
 /// collision-resistant: two distinct tokens sharing a key would be served
-/// each other's TokenReview result.
-fn hash_token(token: &str) -> [u8; 32] {
-    Sha256::digest(token.as_bytes()).into()
+/// each other's TokenReview result. The digest is computed by the same
+/// process-wide OpenSSL library context rustls uses, so on a FIPS-mode host
+/// it is served by the validated FIPS provider rather than a statically
+/// linked Rust implementation.
+fn hash_token(token: &str) -> Result<[u8; 32], AuthError> {
+    let mut digest = OsslDigest::new(rustls_ossl::osslctx(), DigestAlg::Sha2_256, None)
+        .map_err(|e| AuthError::Internal(format!("initializing SHA-256 failed: {e}")))?;
+    digest
+        .update(token.as_bytes())
+        .map_err(|e| AuthError::Internal(format!("hashing token failed: {e}")))?;
+    let mut key = [0u8; 32];
+    digest
+        .finalize(&mut key)
+        .map_err(|e| AuthError::Internal(format!("finalizing token hash failed: {e}")))?;
+    Ok(key)
 }
 
 #[derive(Error, Debug, Clone)]
@@ -80,7 +92,7 @@ impl KubeAuthClient {
         let client = self.client.clone();
         let token_owned = token.to_string();
         let audiences = self.token_review_audiences.clone();
-        let cache_key = hash_token(token);
+        let cache_key = hash_token(token)?;
 
         self.token_cache
             .try_get_with(cache_key, async move {
@@ -449,7 +461,7 @@ mod tests {
         // reintroduce token cache collisions, where one token would be
         // served another token's TokenReview result.
         assert_eq!(
-            super::hash_token("a"),
+            super::hash_token("a").expect("OpenSSL SHA-256"),
             [
                 0xca, 0x97, 0x81, 0x12, 0xca, 0x1b, 0xbd, 0xca, 0xfa, 0xc2, 0x31, 0xb3, 0x9a, 0x23, 0xdc, 0x4d, 0xa7,
                 0x86, 0xef, 0xf8, 0x14, 0x7c, 0x4e, 0x72, 0xb9, 0x80, 0x77, 0x85, 0xaf, 0xee, 0x48, 0xbb
@@ -459,6 +471,8 @@ mod tests {
 
     #[test]
     fn token_cache_keys_differ_for_distinct_tokens() {
-        assert_ne!(super::hash_token("token-a"), super::hash_token("token-b"));
+        let first = super::hash_token("token-a").expect("OpenSSL SHA-256");
+        let second = super::hash_token("token-b").expect("OpenSSL SHA-256");
+        assert_ne!(first, second);
     }
 }
