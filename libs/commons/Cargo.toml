@@ -25,3 +25,11 @@ opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 tracing-opentelemetry = { workspace = true }
+reqwest = { workspace = true, optional = true }
+
+[features]
+reqwest = ["dep:reqwest"]
+
+[dev-dependencies]
+test-support = { workspace = true }
+tokio = { workspace = true }
