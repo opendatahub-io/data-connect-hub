@@ -307,21 +307,16 @@ func (r *DataConnectServiceReconciler) deleteTenantRoleBindings(ctx context.Cont
 	return cleanupErr
 }
 
-// firstDataConnectService returns the first DataConnectService that is not
+// firstDataConnectService returns the selected DataConnectService unless it is
 // being deleted. DCH runs one service instance per cluster; the tenant
 // reconciler only grants permissions while a live instance exists.
 func firstDataConnectService(ctx context.Context, reader client.Reader) (*dchv1alpha1.DataConnectService, bool, error) {
-	var list dchv1alpha1.DataConnectServiceList
-	if err := reader.List(ctx, &list); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, false, nil
-		}
+	selection, err := selectDataConnectService(ctx, reader)
+	if err != nil {
 		return nil, false, err
 	}
-	for i := range list.Items {
-		if list.Items[i].DeletionTimestamp.IsZero() {
-			return &list.Items[i], true, nil
-		}
+	if selection.Service != nil && selection.Service.DeletionTimestamp.IsZero() {
+		return selection.Service, true, nil
 	}
 	return nil, false, nil
 }

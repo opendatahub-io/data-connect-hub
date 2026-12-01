@@ -428,14 +428,14 @@ func (c *httpConnectionTypeClient) RegisterFlightService(ctx context.Context, te
 // from the singleton CR's namespace.
 func NewRestServiceURLResolver(k8sClient client.Client) URLResolver {
 	return func() (string, error) {
-		var list dchv1alpha1.DataConnectServiceList
-		if err := k8sClient.List(context.Background(), &list); err != nil {
-			return "", fmt.Errorf("listing DataConnectService CRs: %w", err)
+		selection, err := selectDataConnectService(context.Background(), k8sClient)
+		if err != nil {
+			return "", err
 		}
-		if len(list.Items) == 0 {
+		if selection.Service == nil || !selection.Service.DeletionTimestamp.IsZero() {
 			return "", fmt.Errorf("no DataConnectService CR found")
 		}
-		ns := list.Items[0].Namespace
+		ns := selection.Service.Namespace
 		return fmt.Sprintf("https://dch-rest-service.%s.svc.cluster.local:8443", ns), nil
 	}
 }

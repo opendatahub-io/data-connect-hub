@@ -32,6 +32,40 @@ status:
       status: "False"
 ```
 
+Readiness tracks both the REST and Flight Deployments, including their desired
+replica counts, observed generations, ready replicas, and available replicas.
+Deployment health changes trigger reconciliation without waiting for the
+periodic resync. Missing or unready workloads report `Ready=False` with reason
+`WaitingForDeployments`. Initial startup remains `Progressing`; a loss of
+readiness after the application was Ready, a replica failure, or an exceeded
+rollout deadline reports `Degraded=True` and phase `Error`. Successful recovery
+clears degradation. `ProvisioningSucceeded=True` means manifests were applied,
+not that the application is usable. Database connectivity is not probed by the
+controller: an unreachable database is reflected through workload readiness,
+not attributed to a database-specific error without evidence.
+
+### Supported instance and namespace
+
+Only **one DataConnectService per cluster** is supported. Additional CRs report
+`Ready=False` with reason `MultipleInstancesNotSupported`; they do not provision
+workloads or take ownership of the active instance's shared RBAC. The existing
+REST workload owner is preserved during upgrades. A cluster-scoped singleton
+claim (`ClusterRole/dch-application-owner`, with no rules or bindings) records
+the active CR's UID across controller restarts and concurrent reconciliations.
+Normal application deletion releases it after cleanup. Do not manually remove
+the application's finalizer or claim to switch instances: let deletion finish
+before creating a replacement. If finalizers were bypassed, clean up the old
+instance before removing its stale claim.
+
+In platform installations, the namespace containing the
+`opendatahub-dataconnecthub-config` ConfigMap controlled by `FeastOperator` is the
+allowed application namespace. A CR created elsewhere reports `Ready=False`
+with reason `UnsupportedNamespace`, before database validation, finalizer
+registration, or workload creation. DSC namespace overrides are respected
+without hardcoded namespace names. Multiple module-owned configuration
+namespaces are rejected as ambiguous. Standalone installations without a
+module-owned configuration retain configurable placement (still singleton).
+
 ### Gateway configuration
 
 | Platform | Gateway name | Namespace |
@@ -61,13 +95,15 @@ not credential copies in the infrastructure namespace.
 The planned DSC integration uses the existing Data module
 (`feast-module-operator`), not a separate DCH platform module. The platform
 projects `spec.components.data.dataConnectHub` into the Data module CR;
-the module installs `dc-controller` and creates its namespaced
-`DataConnectService` application CR. The application reports its own status;
-the Data module aggregates it for the platform. DCH does not write DSC status.
+the module installs `dc-controller` and its CRDs. Users create and own the
+namespaced `DataConnectService` application CR and supply its database Secret.
+The application reports its own health; Data module/DSC readiness tracks the
+controller rollout, not application or database health. DCH does not write DSC
+status.
 
 The application controller already supports runtime metadata via the
 `opendatahub-dataconnecthub-config` ConfigMap. It watches this ConfigMap and
-reconciles applications in the same namespace on changes. Standalone users
+reconciles applications on changes. Standalone users
 can continue to supply this ConfigMap themselves. Gateway and authentication
 settings can be supplied directly in the application CR spec.
 

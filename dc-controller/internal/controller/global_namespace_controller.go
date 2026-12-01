@@ -82,13 +82,14 @@ type GlobalNamespaceReconciler struct {
 func (r *GlobalNamespaceReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	var services dchv1alpha1.DataConnectServiceList
-	if err := r.List(ctx, &services); err != nil {
-		return ctrl.Result{}, fmt.Errorf("listing DataConnectService: %w", err)
+	service, found, err := firstDataConnectService(ctx, r.Client)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	active := slices.DeleteFunc(slices.Clone(services.Items), func(cr dchv1alpha1.DataConnectService) bool {
-		return !cr.DeletionTimestamp.IsZero()
-	})
+	var active []dchv1alpha1.DataConnectService
+	if found {
+		active = append(active, *service)
+	}
 	if len(active) == 0 {
 		// Nothing to serve. RoleBindings cannot carry an owner reference to
 		// the namespaced DataConnectService because they live in other

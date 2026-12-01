@@ -28,7 +28,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -66,6 +68,8 @@ func TestLegacyConnectionMigrationWithDedicatedInfrastructureNamespace(t *testin
 			const legacyTypeID = "legacy-uri-type-id"
 			scheme := runtime.NewScheme()
 			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, appsv1.AddToScheme(scheme))
+			require.NoError(t, rbacv1.AddToScheme(scheme))
 			require.NoError(t, dchv1alpha1.AddToScheme(scheme))
 			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 				Name: legacySecretName, Namespace: tenant,
