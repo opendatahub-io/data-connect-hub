@@ -94,7 +94,11 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(config.connection_timeout())
         .read_timeout(config.read_timeout())
-        .timeout(config.request_timeout());
+        .timeout(config.request_timeout())
+        // Stated rather than inherited: every TLS backend reqwest can be built
+        // against currently defaults to a 1.2 floor, but the connector's own
+        // policy should be readable here instead of inferred from the backend.
+        .min_tls_version(reqwest::tls::Version::TLS_1_2);
 
     if let Some(ca_pem) = credentials.get(KEY_CA_CERT) {
         builder = commons::utils::tls::add_root_certificates(builder, ca_pem)?;
@@ -244,17 +248,6 @@ async fn fetch_response(client: &UriClient, request: &UriRequest) -> Result<Cach
     Ok(CachedResponse { format, bytes })
 }
 
-async fn bytes_to_opendal_reader(data: bytes::Bytes) -> Result<opendal::Reader, ConnectorError> {
-    let op = opendal::Operator::new(opendal::services::Memory::default())
-        .map_err(|e| ConnectorError::IOError(format!("Failed to create memory operator: {e}")))?;
-    op.write("data", data)
-        .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to buffer response: {e}")))?;
-    op.reader("data")
-        .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to create reader: {e}")))
-}
-
 /// The response's advertised `Content-Length`, unlike
 /// `reqwest::Response::content_length`, which reports `0` for bodiless `HEAD`
 /// responses regardless of the header.
@@ -280,20 +273,13 @@ impl DataReader for UriReader {
         let request = UriRequest::parse(query)?;
         let cached = fetch_response(&self.client, &request).await?;
 
+        // The response is already buffered in full, so the readers are fed
+        // from memory rather than through an object-storage reader.
         let schema = match cached.format {
             FileFormat::Json => format_readers::read_json_schema(&cached.bytes, request.data_path.as_deref())?,
-            FileFormat::Csv => {
-                let reader = bytes_to_opendal_reader(cached.bytes.clone()).await?;
-                format_readers::read_csv_schema(reader).await?
-            },
-            FileFormat::JsonLines => {
-                let reader = bytes_to_opendal_reader(cached.bytes.clone()).await?;
-                format_readers::read_jsonl_schema(reader).await?
-            },
-            FileFormat::Parquet => {
-                let reader = bytes_to_opendal_reader(cached.bytes.clone()).await?;
-                format_readers::read_parquet_schema(reader).await?
-            },
+            FileFormat::Csv => format_readers::read_csv_schema_bytes(&cached.bytes)?,
+            FileFormat::JsonLines => format_readers::read_jsonl_schema_bytes(&cached.bytes)?,
+            FileFormat::Parquet => format_readers::read_parquet_schema_bytes(cached.bytes.clone()).await?,
         };
 
         *self.cached_response.lock().await = Some(cached);
@@ -317,18 +303,9 @@ impl DataReader for UriReader {
             FileFormat::Json => {
                 format_readers::read_json_batches(resp.bytes.to_vec(), schema, batch_size, request.data_path.as_deref())
             },
-            FileFormat::Csv => {
-                let reader = bytes_to_opendal_reader(resp.bytes).await?;
-                format_readers::read_csv_batches(reader, &schema, batch_size).await
-            },
-            FileFormat::JsonLines => {
-                let reader = bytes_to_opendal_reader(resp.bytes).await?;
-                format_readers::read_jsonl_batches(reader, &schema, batch_size).await
-            },
-            FileFormat::Parquet => {
-                let reader = bytes_to_opendal_reader(resp.bytes).await?;
-                format_readers::read_parquet_batches(reader, batch_size).await
-            },
+            FileFormat::Csv => format_readers::read_csv_batches_bytes(resp.bytes, &schema, batch_size).await,
+            FileFormat::JsonLines => format_readers::read_jsonl_batches_bytes(resp.bytes, &schema, batch_size).await,
+            FileFormat::Parquet => format_readers::read_parquet_batches_bytes(resp.bytes, batch_size).await,
         }
     }
 
@@ -480,6 +457,22 @@ mod tests {
             .await
             .expect("server issued by the second CA in CA_CERT must be trusted");
         assert!(response.status().is_success(), "status: {}", response.status());
+    }
+
+    /// A blank `CA_CERT` is how an unset optional credential arrives from a
+    /// secret: the connection must fall through to the default trust store
+    /// rather than fail. The handling lives in `commons::utils::tls`; this
+    /// guards that the connector routes `CA_CERT` through it.
+    ///
+    /// Input that is non-blank but carries no certificate is rejected there
+    /// too, and covered by that crate's tests.
+    #[test]
+    fn test_build_client_ignores_blank_ca_cert() {
+        let creds = HashMap::from([
+            (KEY_URI.to_string(), "https://example.com".to_string()),
+            (KEY_CA_CERT.to_string(), "   \n".to_string()),
+        ]);
+        assert!(build_client(&creds, ConnectorConfig::default()).is_ok());
     }
 
     #[test]

@@ -2,32 +2,118 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow::datatypes::Schema;
+use bytes::Bytes;
 use commons::api::connector::QueryOutput;
 use commons::api::errors::ConnectorError;
+#[cfg(feature = "opendal")]
 use opendal::Reader;
 
+use super::ByteStream;
+
+/// Infer a JSON Lines schema from the first `MAX_SCHEMA_SAMPLE` bytes
+/// a reader yields. Sampling is what makes inference affordable over an object
+/// that has not been fetched yet.
+#[cfg(feature = "opendal")]
 pub async fn read_jsonl_schema(reader: Reader) -> Result<Schema, ConnectorError> {
-    let buf = super::read_sample(reader).await?;
-    if buf.iter().all(|&b| b.is_ascii_whitespace()) {
+    let sample = super::read_sample(super::reader_stream(reader, "JSONL").await?).await?;
+    infer_jsonl_schema(&sample)
+}
+
+/// Infer a JSON Lines schema from a response already held in memory.
+///
+/// Reads the whole buffer rather than a sample: the bytes are already here, so
+/// sampling would save no I/O while making inference depend on where the first
+/// megabyte happens to end -- a single record larger than the sample would be
+/// cut mid-object, and a column that only turns non-numeric later would be
+/// typed from its prefix and then fail to decode.
+pub fn read_jsonl_schema_bytes(data: &[u8]) -> Result<Schema, ConnectorError> {
+    infer_jsonl_schema(data)
+}
+
+fn infer_jsonl_schema(data: &[u8]) -> Result<Schema, ConnectorError> {
+    if data.iter().all(|&b| b.is_ascii_whitespace()) {
         return Err(ConnectorError::NoDataError);
     }
-    let cursor = std::io::BufReader::new(Cursor::new(buf));
+    let cursor = std::io::BufReader::new(Cursor::new(data));
     let (schema, _) = arrow_json::reader::infer_json_schema(cursor, None)
         .map_err(|e| ConnectorError::IOError(format!("Failed to infer JSONL schema: {e}")))?;
     Ok(schema)
 }
 
+#[cfg(feature = "opendal")]
 pub async fn read_jsonl_batches(reader: Reader, schema: &Arc<Schema>, batch_size: usize) -> QueryOutput {
+    jsonl_batches(super::reader_stream(reader, "JSONL").await?, schema, batch_size).await
+}
+
+/// Decode JSON Lines record batches from a response already held in memory.
+pub async fn read_jsonl_batches_bytes(data: Bytes, schema: &Arc<Schema>, batch_size: usize) -> QueryOutput {
+    jsonl_batches(super::bytes_stream(data), schema, batch_size).await
+}
+
+async fn jsonl_batches(stream: ByteStream, schema: &Arc<Schema>, batch_size: usize) -> QueryOutput {
     let decoder = arrow_json::ReaderBuilder::new(schema.clone())
         .with_batch_size(batch_size)
         .with_coerce_primitive(true)
         .build_decoder()
         .map_err(|e| ConnectorError::IOError(format!("Failed to build JSONL decoder: {e}")))?;
 
-    super::decode_stream(reader, super::Decoder::Json(Box::new(decoder)), "JSONL").await
+    super::decode_stream(stream, super::Decoder::Json(Box::new(decoder)), "JSONL").await
 }
 
+/// The in-memory path has no `opendal` dependency to exercise, so it is
+/// covered separately from the reader-based tests below.
 #[cfg(test)]
+mod bytes_tests {
+    use super::*;
+    use arrow::array::StringArray;
+    use arrow::datatypes::{DataType, Field};
+    use futures::TryStreamExt;
+
+    #[tokio::test]
+    async fn test_jsonl_bytes_roundtrip() {
+        let data = Bytes::from_static(b"{\"id\":1,\"name\":\"alice\"}\n{\"id\":2,\"name\":\"bob\"}\n");
+
+        let schema = read_jsonl_schema_bytes(&data).unwrap();
+        assert_eq!(schema.fields().len(), 2);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let batches: Vec<_> = read_jsonl_batches_bytes(data, &schema, 1024)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 2);
+        let names = batches[0].column(1).as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(names.value(1), "bob");
+    }
+
+    #[test]
+    fn test_jsonl_bytes_blank_input_is_no_data() {
+        let error = read_jsonl_schema_bytes(b"  \n").unwrap_err();
+        assert!(matches!(error, ConnectorError::NoDataError), "error: {error}");
+    }
+
+    /// A single record larger than the sample limit must still be inferred.
+    /// Sampled, the buffer would be cut mid-object with no newline to fall
+    /// back to, and inference would fail on the fragment.
+    #[test]
+    fn test_jsonl_bytes_schema_handles_record_larger_than_sample() {
+        let padding = "x".repeat(super::super::MAX_SCHEMA_SAMPLE * 2);
+        let data = format!("{{\"id\":1,\"blob\":\"{padding}\"}}\n");
+
+        let schema = read_jsonl_schema_bytes(data.as_bytes()).unwrap();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(*schema.field_with_name("blob").unwrap().data_type(), DataType::Utf8);
+    }
+}
+
+#[cfg(all(test, feature = "opendal"))]
 mod tests {
     use super::*;
     use arrow::array::{Array, Float64Array, StringArray};
