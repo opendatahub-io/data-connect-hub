@@ -31,7 +31,7 @@ make lint-samples   # clippy + fmt check the custom-connector sample
 Run a single test:
 
 ```console
-cargo test -p commons -- test_name
+cargo test -p commons --all-features -- test_name
 cargo test -p postgres-connector -- test_name
 cargo test -p sqlite-connector -- test_name
 cargo test -p flight-service -- test_name

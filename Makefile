@@ -111,7 +111,7 @@ test:
 	cargo test --workspace $(_NOCAPTURE)
 
 test-unit:
-	cargo test -p commons $(_NOCAPTURE)
+	cargo test -p commons --all-features $(_NOCAPTURE)
 	cargo test -p postgres-connector $(_NOCAPTURE)
 	cargo test -p sqlite-connector $(_NOCAPTURE)
 	cargo test -p elasticsearch-connector $(_NOCAPTURE)
