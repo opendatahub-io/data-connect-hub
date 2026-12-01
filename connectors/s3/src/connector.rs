@@ -135,12 +135,7 @@ fn build_operator(
 }
 
 fn map_opendal_error(e: opendal::Error, context: &str, path: &str) -> ConnectorError {
-    tracing::error!(path, error = %e, "{context}");
-    match e.kind() {
-        opendal::ErrorKind::NotFound => ConnectorError::NotFound(format!("'{path}' not found")),
-        opendal::ErrorKind::PermissionDenied => ConnectorError::ConnectionError(format!("access denied for '{path}'")),
-        _ => ConnectorError::IOError(format!("{context} '{path}'")),
-    }
+    format_readers::map_opendal_error(&e, context, Some(path))
 }
 
 const MAX_JSON_BYTES: u64 = 128 * 1024 * 1024;
@@ -350,6 +345,9 @@ impl DataReader for S3Reader {
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER))]
     async fn check_connection(&self) -> Result<(), ConnectorError> {
         self.operator.check().await.map_err(|e| {
+            if e.kind() == opendal::ErrorKind::PermissionDenied {
+                return format_readers::map_opendal_error(&e, "S3 connection check failed", None);
+            }
             tracing::error!(error = %e, "S3 connection check failed");
             ConnectorError::ConnectionError(format!("S3 connection check failed: {e}"))
         })
@@ -375,8 +373,8 @@ impl DataReader for S3Reader {
             .recursive(true)
             .await
             .map_err(|e| {
-                tracing::error!(error = %e, "failed to list S3 objects");
-                ConnectorError::IOError("failed to list S3 objects".to_string())
+                let prefix = (!list_prefix.is_empty()).then_some(list_prefix);
+                format_readers::map_opendal_error(&e, "failed to list S3 objects", prefix)
             })?;
 
         let paths: Vec<String> = entries
@@ -840,5 +838,135 @@ mod tests {
             reader.json_cache.lock().unwrap().is_some(),
             "mismatched cache entry should not be cleared"
         );
+    }
+
+    /// Answers every request with `status`. HEAD responses and `body: None`
+    /// carry no body, matching S3, which cannot send an error code on HEAD.
+    async fn spawn_s3_stub(status: &'static str, body: Option<String>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let body = if buf[..n].starts_with(b"HEAD ") {
+                    ""
+                } else {
+                    body.as_deref().unwrap_or("")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    fn s3_error_body(code: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>{code}</Code><Message>stub</Message><RequestId>REQ1</RequestId></Error>"#
+        )
+    }
+
+    fn stub_reader(addr: std::net::SocketAddr) -> S3Reader {
+        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
+        creds.insert(KEY_ENDPOINT.to_string(), format!("http://{addr}"));
+        S3Reader {
+            operator: build_operator(&creds, Duration::from_secs(5), Duration::from_secs(5)).unwrap(),
+            format_hint: None,
+            config: ConnectorConfig::default(),
+            json_cache: Mutex::new(None),
+        }
+    }
+
+    fn connection_error_message<T>(result: Result<T, ConnectorError>) -> String {
+        match result {
+            Err(ConnectorError::ConnectionError(msg)) => msg,
+            Err(other) => panic!("expected ConnectionError, got {other:?}"),
+            Ok(_) => panic!("expected ConnectionError, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_tables_invalid_access_key() {
+        let addr = spawn_s3_stub("403 Forbidden", Some(s3_error_body("InvalidAccessKeyId"))).await;
+        let result = stub_reader(addr).list_tables(None, false).await;
+        assert_eq!(
+            connection_error_message(result),
+            "the access key ID does not exist (InvalidAccessKeyId)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_connection_signature_mismatch() {
+        let addr = spawn_s3_stub("403 Forbidden", Some(s3_error_body("SignatureDoesNotMatch"))).await;
+        let result = stub_reader(addr).check_connection().await;
+        assert_eq!(
+            connection_error_message(result),
+            "the request signature does not match, check the secret access key (SignatureDoesNotMatch)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_schema_access_denied_names_path() {
+        let addr = spawn_s3_stub("403 Forbidden", Some(s3_error_body("AccessDenied"))).await;
+        let result = stub_reader(addr).schema("datasets/a.json").await;
+        assert_eq!(
+            connection_error_message(result),
+            "access denied for 'datasets/a.json', the credentials lack permission (AccessDenied)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_schema_other_s3_code_is_reported() {
+        let addr = spawn_s3_stub("403 Forbidden", Some(s3_error_body("RequestTimeTooSkewed"))).await;
+        let result = stub_reader(addr).schema("datasets/a.json").await;
+        assert_eq!(
+            connection_error_message(result),
+            "access denied for 'datasets/a.json' (RequestTimeTooSkewed)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_forbidden_non_xml_body_is_not_echoed() {
+        let addr = spawn_s3_stub("403 Forbidden", Some("<html>internal-proxy-detail</html>".to_string())).await;
+        let result = stub_reader(addr).list_tables(None, false).await;
+        assert_eq!(
+            connection_error_message(result),
+            "access denied, the credentials are invalid or lack permission"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tabular_formats_forbidden_on_head_are_connection_errors() {
+        let addr = spawn_s3_stub("403 Forbidden", None).await;
+        let reader = stub_reader(addr);
+        for path in ["datasets/a.csv", "datasets/a.jsonl", "datasets/a.parquet"] {
+            let result = reader.schema(path).await;
+            assert_eq!(
+                connection_error_message(result),
+                "access denied, the credentials are invalid or lack permission",
+                "path: {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tabular_formats_missing_object_is_not_found() {
+        let addr = spawn_s3_stub("404 Not Found", None).await;
+        let reader = stub_reader(addr);
+        for path in ["datasets/a.csv", "datasets/a.jsonl", "datasets/a.parquet"] {
+            let result = reader.schema(path).await;
+            assert!(
+                matches!(result, Err(ConnectorError::NotFound(_))),
+                "path: {path}, got {:?}",
+                result.err()
+            );
+        }
     }
 }

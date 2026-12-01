@@ -1,6 +1,7 @@
 mod csv;
 mod json;
 mod jsonl;
+mod opendal_error;
 mod parquet;
 
 use commons::api::connector::QueryOutput;
@@ -11,6 +12,7 @@ use opendal::Reader;
 pub use csv::{read_csv_batches, read_csv_schema};
 pub use json::{read_json_batches, read_json_schema};
 pub use jsonl::{read_jsonl_batches, read_jsonl_schema};
+pub use opendal_error::map_opendal_error;
 pub use parquet::{read_parquet_batches, read_parquet_schema};
 
 const MAX_SCHEMA_SAMPLE: usize = 1_048_576;
@@ -40,14 +42,14 @@ async fn decode_stream(reader: Reader, mut decoder: Decoder, format: &str) -> Qu
     let mut buf_stream = reader
         .into_stream(..)
         .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to open {format} stream: {e}")))?;
+        .map_err(|e| map_opendal_error(&e, &format!("Failed to open {format} stream"), None))?;
 
     let format = format.to_owned();
     let stream = async_stream::try_stream! {
         while let Some(buf) = buf_stream
             .try_next()
             .await
-            .map_err(|e| ConnectorError::IOError(format!("{format} stream read error: {e}")))?
+            .map_err(|e| map_opendal_error(&e, &format!("{format} stream read error"), None))?
         {
             let chunk = buf.to_bytes();
             let mut offset = 0;
@@ -90,14 +92,14 @@ async fn read_sample(reader: Reader) -> Result<Vec<u8>, ConnectorError> {
     let mut buf_stream = reader
         .into_stream(..)
         .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to open stream: {e}")))?;
+        .map_err(|e| map_opendal_error(&e, "Failed to open stream", None))?;
 
     let mut buf = Vec::new();
     let mut hit_limit = false;
     while let Some(chunk) = buf_stream
         .try_next()
         .await
-        .map_err(|e| ConnectorError::IOError(format!("Stream read error: {e}")))?
+        .map_err(|e| map_opendal_error(&e, "Stream read error", None))?
     {
         buf.extend_from_slice(&chunk.to_bytes());
         if buf.len() >= MAX_SCHEMA_SAMPLE {
