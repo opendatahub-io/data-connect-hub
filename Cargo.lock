@@ -1794,6 +1794,7 @@ dependencies = [
  "parquet",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
