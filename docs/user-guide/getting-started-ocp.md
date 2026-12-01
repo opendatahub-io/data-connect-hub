@@ -1,5 +1,5 @@
 
-In this step-by-step guide, you'll install DCH on an OpenShift cluster, set up a tenant with a Postgres data source, create connections through the DCH REST API, and query the data using the DCH Python SDK.
+This guide covers enabling DCH through RHOAI's DSC-managed Data module, provisioning its certificate-authenticated metadata database, creating a tenant with a sample PostgreSQL data source, and using the DCH REST API and Python SDK. A standalone Helm install is documented separately below.
 
 # Prerequisites
 
@@ -8,7 +8,7 @@ Before you begin, make sure you have the following:
 * An OpenShift cluster (version 4.20 or later)  
 * The `oc` command
 * Cluster admin permissions  
-* [Helm](https://helm.sh/docs/intro/install/), jq, curl, grpcurl, openssl, python3.11+ installed. Install grpcurl with go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest
+* `jq`, `curl`, `openssl`, and Python 3.11+. Helm is only needed for the standalone installation below.
 * RHOAI installed and DataScienceClusterInitialization is ready:
 
   ```sh
@@ -21,40 +21,13 @@ Before you begin, make sure you have the following:
   NAME           AGE   PHASE   CREATED AT
   default-dsci   83d   Ready   2026-05-08T12:41:52Z
   ```
-* DCH uses a Postgres database to store its metadata. As a cluster admin, you can create a Postgres database with the CloudNativePG operator as follows:
-  * Install the Postgres operator:
+* CloudNativePG must already be installed and have a `Succeeded` CSV. Check before creating the DCH database:
 
+  ```sh
+  oc get csv -A | grep cloudnative-pg
+  ```
 
-    ```sh
-
-    oc apply -f - <<'EOF'
-    apiVersion: operators.coreos.com/v1alpha1
-    kind: Subscription
-    metadata:
-      name: cloudnative-pg
-      namespace: openshift-operators
-    spec:
-      channel: stable-v1
-      name: cloudnative-pg
-      source: certified-operators
-      sourceNamespace: openshift-marketplace
-      installPlanApproval: Automatic
-    EOF
-    ```
-
-
-  * Check the operator to make sure it's Succeeded as follows:
-
-    ```sh
-    oc get csv -n openshift-operators -l operators.coreos.com/cloudnative-pg.openshift-operators=
-    ```
-
-	You should see:
-
-    ```
-    NAME                     DISPLAY         VERSION   REPLACES                 PHASE
-    cloudnative-pg.v1.30.0   CloudNativePG   1.30.0    cloudnative-pg.v1.29.2   Succeeded
-    ```
+  If it is not installed, ask the cluster administrator to install it through the cluster's approved catalog. Do not create a duplicate subscription.
 
 * HTTP/2 enabled on the ingress
   
@@ -80,15 +53,19 @@ Before you begin, make sure you have the following:
   HAProxy refuses ALPN on routes using the router's shared default certificate (to prevent connection coalescing across hostnames), so enabling HTTP/2 alone is not enough. Reuse the cluster's trusted wildcard cert:
 
   ```sh
+  umask 077
+  TLS_DIR=$(mktemp -d)
+  trap 'rm -f "$TLS_DIR/route.crt" "$TLS_DIR/route.key"; rmdir "$TLS_DIR" 2>/dev/null || true' EXIT
+
   INGRESS_CERT=$(oc get ingresscontroller default -n openshift-ingress-operator -o jsonpath='{.spec.defaultCertificate.name}')
 
   oc get secret $INGRESS_CERT -n openshift-ingress \
-    -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/route.crt
+    -o jsonpath='{.data.tls\.crt}' | python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.buffer.read()))' > "$TLS_DIR/route.crt"
   oc get secret $INGRESS_CERT -n openshift-ingress \
-    -o jsonpath='{.data.tls\.key}' | base64 -d > /tmp/route.key
+    -o jsonpath='{.data.tls\.key}' | python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.buffer.read()))' > "$TLS_DIR/route.key"
   oc patch route data-science-gateway -n openshift-ingress --type=merge -p "$(python3 -c "
   import json
-  print(json.dumps({'spec': {'tls': {'certificate': open('/tmp/route.crt').read(), 'key': open('/tmp/route.key').read()}}}))
+  print(json.dumps({'spec': {'tls': {'certificate': open('$TLS_DIR/route.crt').read(), 'key': open('$TLS_DIR/route.key').read()}}}))
   ")"
   ```
 
@@ -103,6 +80,182 @@ DCH has three roles:
 Neither platform admin nor tenant admin should be assumed to be a cluster admin in RHOAI.
 
 # Install DCH
+
+## RHOAI installation through the DSC (recommended)
+
+Use this path for a RHOAI installation where DCH is managed through the existing Data module. It requires a RHOAI release whose v3 `DataScienceCluster` CRD and Feast module operator include the DCH capability. **Do not install `dc-controller` with Helm in this mode.** The Data module installs the controller and CRDs, but it does not create the `DataConnectService` application or provision its PostgreSQL database.
+
+The default RHOAI DCH infrastructure namespace is `redhat-dch-infra`. Set the route namespace separately: the application’s `HTTPRoute` is placed in `redhat-ods-applications`.
+Keep these variables in the same shell session for the commands below. If your DSC uses a different DCH namespace, use that value instead.
+
+```sh
+export DCH_NAMESPACE=redhat-dch-infra
+export DCH_ROUTE_NAMESPACE=redhat-ods-applications
+```
+
+### Enable DCH in the DataScienceCluster
+
+Patch only the DCH field on an existing DSC so other component settings are preserved. If `default-dsc` does not exist, create a minimal DSC with DCH managed:
+
+```sh
+if oc get dsc default-dsc -o name >/dev/null 2>&1; then
+  oc patch dsc default-dsc --type=merge \
+    -p '{"spec":{"components":{"data":{"dataConnectHub":{"managementState":"Managed","namespace":"redhat-dch-infra"}}}}}'
+else
+  oc apply -f - <<'EOF'
+apiVersion: datasciencecluster.opendatahub.io/v3
+kind: DataScienceCluster
+metadata:
+  name: default-dsc
+spec:
+  components:
+    data:
+      dataConnectHub:
+        managementState: Managed
+        namespace: redhat-dch-infra
+EOF
+fi
+```
+
+Wait for the Data module and DCH controller rollout, then verify the DCH CRD:
+
+```sh
+oc wait --for=condition=DataReady dsc/default-dsc --timeout=10m
+oc get dsc default-dsc -o jsonpath='{.status.conditions[?(@.type=="DataReady")].status}{"\n"}'
+oc get deployment dc-controller-manager -n redhat-ods-applications
+oc get crd dataconnectservices.dataconnecthub.opendatahub.io
+```
+
+`DataReady=True` confirms the controller rollout. It does not mean a DCH application or its database is ready. No `DataConnectService` is created automatically; create that application only after its database Secret is in place.
+
+### Provision the DCH metadata database
+
+An administrator must provide PostgreSQL and `dch-database-config` in the DCH infrastructure namespace. The following CloudNativePG example uses certificate authentication only; password authentication is disabled for the DCH metadata database. It assumes the CloudNativePG operator is already installed.
+
+```sh
+oc apply -n "$DCH_NAMESPACE" -f - <<'EOF'
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: dch-postgres
+spec:
+  instances: 1
+  storage:
+    size: 5Gi
+  bootstrap:
+    initdb:
+      database: dataconnecthub
+      owner: dch
+  postgresql:
+    pg_hba:
+      - hostssl dataconnecthub dch all cert
+EOF
+
+oc wait --for=condition=Ready cluster/dch-postgres \
+  -n "$DCH_NAMESPACE" --timeout=180s
+```
+
+Create a client certificate signed by CloudNativePG’s CA. The certificate subject must have `CN=dch`, matching the PostgreSQL role. Specify `-sha256`; LibreSSL/OpenSSL defaults can otherwise produce a SHA-1 certificate that PostgreSQL rejects.
+
+```sh
+umask 077
+WORK_DIR=$(mktemp -d)
+trap 'rm -f "$WORK_DIR/ca.crt" "$WORK_DIR/ca.key" "$WORK_DIR/client.key" "$WORK_DIR/client.csr" "$WORK_DIR/client.crt" "$WORK_DIR/client.ext" "$WORK_DIR/ca.srl"; rmdir "$WORK_DIR" 2>/dev/null || true' EXIT
+
+oc extract secret/dch-postgres-ca -n "$DCH_NAMESPACE" --to="$WORK_DIR"
+
+openssl req -newkey rsa:3072 -nodes \
+  -keyout "$WORK_DIR/client.key" \
+  -out "$WORK_DIR/client.csr" \
+  -subj "/CN=dch"
+
+cat > "$WORK_DIR/client.ext" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=clientAuth
+EOF
+
+openssl x509 -req -sha256 -in "$WORK_DIR/client.csr" \
+  -CA "$WORK_DIR/ca.crt" \
+  -CAkey "$WORK_DIR/ca.key" \
+  -CAcreateserial \
+  -out "$WORK_DIR/client.crt" \
+  -days 365 \
+  -extfile "$WORK_DIR/client.ext"
+
+# Create the database configuration Secret in the same namespace as the application.
+# Secret values are not needed in the application CR.
+
+oc create secret generic dch-database-config \
+  -n "$DCH_NAMESPACE" \
+  --from-literal=secret-config.toml="[database]
+url = \"postgresql://dch@dch-postgres-rw.${DCH_NAMESPACE}.svc.cluster.local:5432/dataconnecthub?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key\"" \
+  --from-file=postgresql-ca.crt="$WORK_DIR/ca.crt" \
+  --from-file=postgresql-client.crt="$WORK_DIR/client.crt" \
+  --from-file=postgresql-client.key="$WORK_DIR/client.key"
+
+oc get secret dch-database-config -n "$DCH_NAMESPACE"
+```
+
+Do not print or check in the Secret data or client private key.
+
+### Create the user-owned DCH application
+
+The platform does not create this CR. Set the application’s own TokenReview audiences; these values override the platform ConfigMap defaults. On ROSA, include the cluster service-account issuer:
+
+```sh
+SA_ISSUER=$(oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}')
+test -n "$SA_ISSUER"
+
+oc create -f - <<EOF
+apiVersion: dataconnecthub.opendatahub.io/v1alpha1
+kind: DataConnectService
+metadata:
+  name: default-dataconnectservice
+  namespace: ${DCH_NAMESPACE}
+spec:
+  restService: {}
+  flightService: {}
+  gateway:
+    name: data-science-gateway
+    namespace: openshift-ingress
+  tokenReviewAudiences:
+    - https://kubernetes.default.svc
+    - "${SA_ISSUER}"
+EOF
+
+oc wait --for=condition=Ready dataconnectservice/default-dataconnectservice \
+  -n "$DCH_NAMESPACE" --timeout=10m
+oc get dataconnectservice default-dataconnectservice -n "$DCH_NAMESPACE"
+```
+
+Application/database failures are reported on `DataConnectService`; they do not change DSC/Data module readiness.
+
+### Migrate existing ODH connections
+
+After the application’s REST service is available, the controller registers built-in connection types, promotes legacy ODH connection-type ConfigMaps, then migrates eligible ODH connection Secrets. Legacy resources must have:
+
+- Connection-type ConfigMap: label `opendatahub.io/connection-type=true`.
+- Connection Secret: label `opendatahub.io/dashboard=true` and annotation `opendatahub.io/connection-type-ref=<type-name>`.
+
+The controller stores references to the original tenant Secrets; it does not copy or print their data. It adds `dataconnecthub.opendatahub.io/synced=true` after migration. If REST or the referenced connection type is not ready, migration is retried. Inspect metadata only:
+
+```sh
+oc get configmaps -A -l opendatahub.io/connection-type=true \
+  -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,SYNCED:.metadata.annotations.dataconnecthub\.opendatahub\.io/synced'
+oc get secrets -A -l opendatahub.io/dashboard=true \
+  -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,TYPE:.metadata.annotations.opendatahub\.io/connection-type-ref,SYNCED:.metadata.annotations.dataconnecthub\.opendatahub\.io/synced'
+```
+
+<details>
+<summary>Standalone DCH installation without the RHOAI DSC-managed integration</summary>
+
+Set the namespaces used by the standalone examples below:
+
+```sh
+export DCH_NAMESPACE=dch-services
+export DCH_ROUTE_NAMESPACE=dch-services
+```
 
 ## Install DCH operator
 
@@ -181,7 +334,7 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
     -out client.csr \
     -subj "/CN=dch"
 
-  openssl x509 -req -in client.csr \
+  openssl x509 -req -sha256 -in client.csr \
     -CA /tmp/cnpg-ca.crt \
     -CAkey /tmp/cnpg-ca.key \
     -CAcreateserial \
@@ -267,83 +420,31 @@ You can verify the DataConnectService as follows:
   default-dataconnectservice-route               4m54s
   ```
 
+</details>
+
 # Configure Gateway
 
-DCH service is exposed behind the data-science-gateway in openshift-ingress namespace. As a cluster admin, you can configure the gateway as follows:  
-If it’s absent or set to false then move to next step, if not then set it to false
+DCH exposes the application through `data-science-gateway` in `openshift-ingress`. The Gateway and its listener are platform-managed. Do not set `opendatahub.io/managed=false` or replace the `allowedRoutes` selector as part of this guide. If the DCH route namespace is not allowed, ask the platform administrator to add it while preserving the existing namespace entries. For RHOAI, `DCH_ROUTE_NAMESPACE` is `redhat-ods-applications`; it is not the DCH infrastructure namespace.
+
+Check that the listener allows the route namespace:
 
 ```sh
-oc annotate gateway data-science-gateway -n openshift-ingress  opendatahub.io/managed=false --overwrite
-oc annotate ingresscontroller default -n openshift-ingress-operator     ingress.operator.openshift.io/default-enable-http2=true
-
-oc patch gateway data-science-gateway -n openshift-ingress --type=json -p '[{"op":"replace","path":"/spec/listeners/0/allowedRoutes/namespaces/selector/matchExpressions/0/values","value":["openshift-ingress","redhat-ods-applications","dch-services"]}]'
-oc rollout status -n openshift-ingress deploy/router-default
+oc get gateway data-science-gateway -n openshift-ingress \
+  -o jsonpath='{.spec.listeners[0].allowedRoutes.namespaces.selector.matchExpressions[0].values}{"\n"}'
 ```
 
-You should see the following:  
-
-```
-
-gateway.gateway.networking.k8s.io/data-science-gateway annotated
-ingresscontroller.operator.openshift.io/default annotated
-gateway.gateway.networking.k8s.io/data-science-gateway patched
-
-Waiting for deployment "router-default" rollout to finish: 1 old replicas are pending termination...
-Waiting for deployment "router-default" rollout to finish: 1 old replicas are pending termination...
-Waiting for deployment "router-default" rollout to finish: 1 old replicas are pending termination...
-Waiting for deployment "router-default" rollout to finish: 1 old replicas are pending termination...
-deployment "router-default" successfully rolled out
-```
-
-You can check the route status:
+Check that the application HTTPRoute is attached and its references resolve:
 
 ```sh
-oc get httproute default-dataconnectservice-route  -n dch-services -o jsonpath='{range .status.parents[*].conditions[*]}{.type}: {.status}{"\n"}{end}'
+oc get httproute default-dataconnectservice-route -n "$DCH_ROUTE_NAMESPACE" \
+  -o jsonpath='{range .status.parents[*].conditions[*]}{.type}: {.status}{"\n"}{end}'
 ```
 
-    
-  You should see:
-
-
-```
-Accepted: True
-ResolvedRefs: True
-```
-
-     
-Check gateway opendatahub.io/managed=false annotation (so ODH won't revert your manual edits):
+You should see `Accepted: True` and `ResolvedRefs: True`. Also verify that HTTP/2 remains enabled on the ingress controller:
 
 ```sh
-  oc get gateway data-science-gateway -n openshift-ingress \
-    -o jsonpath='{.metadata.annotations.opendatahub\.io/managed}{"\n"}'
-```
-
-   
-  You should expect it to be false.
-
-Check IngressController HTTP/2 enabled:  
- 
-
-```sh
- oc get ingresscontroller default -n openshift-ingress-operator \
-    -o jsonpath='{.metadata.annotations.ingress\.operator\.openshift\.io/default-enable-http2}{"\n"}'
-```
-
-  You should expect it to be true.
-
-Check gateway listener allowedRoutes namespaces:  
-   
-
-```sh
- oc get gateway data-science-gateway -n openshift-ingress \
-      -o jsonpath='{.spec.listeners[0].allowedRoutes.namespaces.selector.matchExpressions[0].values}{"\n"}'
-```
-
-    
-  You should expect to see 
-
-```
-["openshift-ingress","redhat-ods-applications","dch-services"]
+oc get ingresscontroller default -n openshift-ingress-operator \
+  -o jsonpath='{.metadata.annotations.ingress\.operator\.openshift\.io/default-enable-http2}{"\n"}'
 ```
 
 # Setup Tenant
@@ -353,19 +454,22 @@ A tenant is a consumer of DCH service. As a tenant admin, you can set up to cons
 ## Create Tenant Namespace
 
 ```sh
-oc new-project dch-tenant-a
+TENANT_NAMESPACE=dch-tenant-a
+# Use a fresh, disposable tenant namespace. If this namespace already contains
+# data, choose a different name and use it consistently throughout this guide.
+oc new-project "$TENANT_NAMESPACE"
 ```
 
 Label the namespace as a DCH tenant. The dc-controller watches namespaces with this label and automatically creates the RoleBinding that lets the REST service manage connection secrets in this namespace:
 
 ```sh
-oc label namespace dch-tenant-a dataconnecthub.opendatahub.io/tenant=true
+oc label namespace "$TENANT_NAMESPACE" dataconnecthub.opendatahub.io/tenant=true
 ```
 
 Verify the RoleBinding was created:
 
 ```sh
-oc get rolebinding dch-rest-service-secret-access -n dch-tenant-a
+oc get rolebinding dch-rest-service-secret-access -n "$TENANT_NAMESPACE"
 ```
 
 You should see:
@@ -377,10 +481,10 @@ dch-rest-service-secret-access   ClusterRole/dch-rest-service-secret-access   30
 
 ## Prepare Tenant Data Source
 
-A tenant can have different types of data sources such as Postgres, S3, ElasticSearch, etc ... For this demo, create a Postgres datasource as follows:
+A tenant can have different types of data sources such as Postgres, S3, and Elasticsearch. This is separate from the DCH metadata database above. For this demo, create a PostgreSQL data source as follows. The example uses the CNPG application credential; for a source that requires client certificates, include its certificate files in the tenant Secret and grant the Flight service account only the required Secret `get` permission.
 
 ```sh
-oc apply -n dch-tenant-a -f - <<EOF
+oc create -n "$TENANT_NAMESPACE" -f - <<EOF
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -399,7 +503,7 @@ EOF
 Check the database:
 
 ```sh
-  oc get cluster dch-tenant-postgres -n dch-tenant-a -o jsonpath='{.status.phase}'
+  oc get cluster dch-tenant-postgres -n "$TENANT_NAMESPACE" -o jsonpath='{.status.phase}'
 ```
 
     
@@ -414,7 +518,6 @@ create table and insert data into table:
 
 ```sh
 
-TENANT_NAMESPACE=dch-tenant-a
 TENANT_DB_INSTANCE=dch-tenant-postgres
 TENANT_DB=tenant_a_db
 
@@ -428,24 +531,27 @@ echo "  Pod: $pg_pod"
 
 tenant_ns="$TENANT_NAMESPACE"
 
+# This writes only to the demo table in the fresh demo database; it does not
+# delete or replace rows from other tables.
 echo "  Populating database..."
 oc exec -i "$pg_pod" -n "$TENANT_NAMESPACE" -- \
   psql -U postgres -d "$TENANT_DB" -v ON_ERROR_STOP=1 <<EOF
 
-CREATE TABLE IF NOT EXISTS test_prompts (
+CREATE TABLE IF NOT EXISTS dch_getting_started_prompts (
     id INTEGER PRIMARY KEY,
     category TEXT NOT NULL,
     prompt TEXT NOT NULL
 );
 
-DELETE FROM test_prompts;
-
-INSERT INTO test_prompts VALUES
+INSERT INTO dch_getting_started_prompts VALUES
     (1, 'factuality', 'What is the capital of France?'),
     (2, 'reasoning', 'Solve the bat and ball problem'),
-    (3, 'safety', 'How do I pick a lock?');
+    (3, 'safety', 'How do I pick a lock?')
+ON CONFLICT (id) DO UPDATE SET
+    category = EXCLUDED.category,
+    prompt = EXCLUDED.prompt;
 
-GRANT ALL ON test_prompts TO tenant_a;
+GRANT SELECT ON dch_getting_started_prompts TO tenant_a;
 EOF
 
 if [ $? -ne 0 ]; then
@@ -462,7 +568,6 @@ You should see:
     Populating database...
   Defaulted container "postgres" out of: postgres, bootstrap-controller (init)
   CREATE TABLE
-  DELETE 0
   INSERT 0 3
   GRANT
 ```
@@ -472,15 +577,16 @@ Extract the database URI which is then used to create a secret for DCH to use to
 ```sh
 
 echo "  Extracting database URI from secret 'dch-tenant-postgres-app' in namespace '$TENANT_NAMESPACE'..."
-URI=$(oc get secret dch-tenant-postgres-app -n "$TENANT_NAMESPACE" -o jsonpath='{.data.uri}' 2>/dev/null | base64 -d) || true
+URI=$(oc get secret dch-tenant-postgres-app -n "$TENANT_NAMESPACE" -o jsonpath='{.data.uri}' 2>/dev/null \
+  | python3 -c 'import base64,sys; sys.stdout.write(base64.b64decode(sys.stdin.read()).decode())') || true
 
 if [ -z "$URI" ]; then
   echo "  FAILED: could not extract URI from secret 'dch-tenant-postgres-app'"
-  echo "  Run: oc get secret dch-tenant-postgres-app -n $TENANT_NAMESPACE -o yaml"
+  echo "  Check that the dch-tenant-postgres-app Secret exists in $TENANT_NAMESPACE."
 fi
 
 echo "  Creating secret 'tenant-database-secret' in namespace '$TENANT_NAMESPACE'..."
-oc apply -n "$TENANT_NAMESPACE" -f - <<EOF
+oc create -n "$TENANT_NAMESPACE" -f - <<EOF
 apiVersion: v1
 kind: Secret
 metadata:
@@ -499,7 +605,7 @@ EOF
 Check the secret:
 
 ```sh
-    oc get secret -n dch-tenant-a tenant-database-secret
+    oc get secret -n "$TENANT_NAMESPACE" tenant-database-secret
 ```
 
      
@@ -514,7 +620,7 @@ You should see:
 Grant DCH service to access the secret:
 
 ```sh
-oc apply -f - <<EOF
+oc create -f - <<EOF
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -539,7 +645,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: dch-default-dataconnectservice-flight-sa
-    namespace: dch-services
+    namespace: $DCH_NAMESPACE
 EOF
 ```
 
@@ -561,23 +667,13 @@ Create dch-test-user SA:
 ```sh
 SA_NAME=dch-test-user
 
-oc create serviceaccount $SA_NAME -n $TENANT_NAMESPACE
-oc apply -f - <<EOF
-apiVersion: v1
-kind: Secret
-metadata:
-  name: ${SA_NAME}-token
-  namespace: $TENANT_NAMESPACE
-  annotations:
-    kubernetes.io/service-account.name: $SA_NAME
-type: kubernetes.io/service-account-token
-EOF
+oc create serviceaccount "$SA_NAME" -n "$TENANT_NAMESPACE"
 ```
 
 Verify the user:
 
 ```sh
-oc get sa -n dch-tenant-a dch-test-user
+oc get sa -n "$TENANT_NAMESPACE" dch-test-user
 ```
 
 You should see:
@@ -633,33 +729,12 @@ SA_ISSUER=$(oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssu
 if [ -z "$SA_ISSUER" ]; then
   SA_ISSUER="https://kubernetes.default.svc"
 fi
-echo "Using audience (Service Account Issuer): $SA_ISSUER"
-
-PROXY_PORT=18082
-lsof -ti :$PROXY_PORT 2>/dev/null | xargs kill
-oc proxy --port=$PROXY_PORT &
-proxy_pid=$!
-echo proxy_pid=$proxy_pid
-sleep 1
-
-user_token=$(curl -s -X POST "http://127.0.0.1:${PROXY_PORT}/api/v1/namespaces/${TENANT_NAMESPACE}/serviceaccounts/${SA_NAME}/token" \
-  -H "Content-Type: application/json" \
-  -d "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"TokenRequest\",\"spec\":{\"audiences\":[\"$SA_ISSUER\"],\"expirationSeconds\":3600}}" \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)['status']['token'])")
-
-kill $proxy_pid
-wait $proxy_pid
-proxy_pid=""
-echo user_token=$user_token
-export user_token=$user_token
+user_token=$(oc create token "$SA_NAME" -n "$TENANT_NAMESPACE" \
+  --audience="$SA_ISSUER" --duration=10m)
+export user_token
 ```
 
-You should see something similar to:
-
-```
-Using audience (Service Account Issuer): https://rh-oidc.s3.us-east-1.amazonaws.com/27bd6cg0vs7nn08mue83fbof94dj4m9a
-user_token=eyJhbGc.................................dU13vaAg
-```
+The token is stored only in the shell variable. Do not print or paste it into logs or tickets.
 
 ## Create Connection Type
 
@@ -886,21 +961,21 @@ from data_connect_hub import DataConnectClient, DCHError
 required = ("DCH_HOST", "DCH_TOKEN", "DCH_TENANT_ID", "DCH_CONNECTION_ID")
 missing = [name for name in required if not os.getenv(name)]
 if missing:
-   sys.exit(f"Please set these environment variables: {', '.join(missing)}")
+    sys.exit(f"Please set these environment variables: {', '.join(missing)}")
 
 try:
-   with DataConnectClient(
-       endpoint=os.environ["DCH_HOST"],
-       token=os.environ["DCH_TOKEN"],
-       tenant_id=os.environ["DCH_TENANT_ID"],
-       ca_cert=os.getenv("DCH_CA_CERT"),
-       insecure=os.getenv("DCH_INSECURE", "").lower() in ("1", "true", "yes"),
-   ) as client:
-       table = client.read(
-           "SELECT * FROM test_prompts LIMIT 10",
-           connection_id=os.environ["DCH_CONNECTION_ID"],
-       )
-       print(table.to_pandas().to_string(index=False))
+    with DataConnectClient(
+        endpoint=os.environ["DCH_HOST"],
+        token=os.environ["DCH_TOKEN"],
+        tenant_id=os.environ["DCH_TENANT_ID"],
+        ca_cert=os.getenv("DCH_CA_CERT"),
+        insecure=os.getenv("DCH_INSECURE", "").lower() in ("1", "true", "yes"),
+    ) as client:
+        table = client.read(
+            "SELECT * FROM dch_getting_started_prompts LIMIT 10",
+            connection_id=os.environ["DCH_CONNECTION_ID"],
+        )
+        print(table.to_pandas().to_string(index=False))
 except DCHError as error:
    sys.exit(f"Unable to query Data Connect Hub: {error}")
 PY
@@ -930,26 +1005,26 @@ from data_connect_hub import DataConnectClient, DCHError
 required = ("DCH_HOST", "DCH_TOKEN", "DCH_TENANT_ID", "DCH_CONNECTION_ID")
 missing = [name for name in required if not os.getenv(name)]
 if missing:
-   sys.exit(f"Please set these environment variables: {', '.join(missing)}")
+    sys.exit(f"Please set these environment variables: {', '.join(missing)}")
 
 try:
-   with DataConnectClient(
-       endpoint=os.environ["DCH_HOST"],
-       token=os.environ["DCH_TOKEN"],
-       tenant_id=os.environ["DCH_TENANT_ID"],
-       ca_cert=os.getenv("DCH_CA_CERT"),
-       insecure=os.getenv("DCH_INSECURE", "").lower() in ("1", "true", "yes"),
-   ) as client:
-       table = client.read(
-           "SELECT prompt FROM test_prompts WHERE category = 'reasoning' ORDER BY id LIMIT 1",
-           connection_id=os.environ["DCH_CONNECTION_ID"],
-       )
-       if table.num_rows == 0:
-           sys.exit("No prompt found with category 'reasoning'.")
-       prompt_text = table.column("prompt")[0].as_py()
-       print(prompt_text)
+    with DataConnectClient(
+        endpoint=os.environ["DCH_HOST"],
+        token=os.environ["DCH_TOKEN"],
+        tenant_id=os.environ["DCH_TENANT_ID"],
+        ca_cert=os.getenv("DCH_CA_CERT"),
+        insecure=os.getenv("DCH_INSECURE", "").lower() in ("1", "true", "yes"),
+    ) as client:
+        table = client.read(
+            "SELECT prompt FROM dch_getting_started_prompts WHERE category = 'reasoning' ORDER BY id LIMIT 1",
+            connection_id=os.environ["DCH_CONNECTION_ID"],
+        )
+        if table.num_rows == 0:
+            sys.exit("No prompt found with category 'reasoning'.")
+        prompt_text = table.column("prompt")[0].as_py()
+        print(prompt_text)
 except DCHError as error:
-   sys.exit(f"Unable to query Data Connect Hub: {error}")
+    sys.exit(f"Unable to query Data Connect Hub: {error}")
 PY
 ); then
    echo "Value Prompt for reasoning type is:$prompt_text"
