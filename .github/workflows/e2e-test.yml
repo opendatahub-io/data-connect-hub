@@ -65,6 +65,9 @@ jobs:
           CI_DISABLED_CONNECTORS: uri
         run: bash hack/ci/run-disabled-connector-test.sh
 
+      - name: Test binary download size limit
+        run: bash hack/ci/run-binary-limit-test.sh
+
       - name: Collect cluster logs
         if: always()
         run: |

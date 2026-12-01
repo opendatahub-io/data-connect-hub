@@ -166,12 +166,16 @@ enabled = false
 connection_timeout_secs = 10
 request_timeout_secs = 30
 read_timeout_secs = 30
+# Maximum bytes per binary download (s3, uri connectors); 0 = unlimited
+max_binary_response_bytes = 10737418240
 
 # Per-connector overrides (optional, inherits from [connectors.default]):
 # [connectors.postgres]
 # connection_timeout_secs = 30
 # request_timeout_secs = 60
 # read_timeout_secs = 30
+# [connectors.s3]
+# max_binary_response_bytes = 0
 ```
 
 #### 3. Start a service

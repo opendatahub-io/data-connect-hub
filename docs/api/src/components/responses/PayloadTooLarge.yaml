@@ -1,0 +1,8 @@
+description: The binary download exceeds the configured size limit
+content:
+  application/json:
+    schema:
+      $ref: "../schemas/ErrorResponse.yaml"
+    example:
+      code: payload_too_large
+      message: "binary download limit exceeded: 'models/model.bin' is 21474836480 bytes, exceeding the binary download limit of 10737418240 bytes"

@@ -88,6 +88,7 @@ openssl x509 -req \
     -extfile "$CERT_TMPDIR/server-ext.cnf" 2>/dev/null
 
 printf 'binary-test-data-for-e2e\n' > "$CERT_TMPDIR/binary.dat"
+printf 'tiny\n' > "$CERT_TMPDIR/tiny.dat"
 
 echo "Generating Parquet test data..."
 "$PYTHON" - "$CERT_TMPDIR/cities.parquet" <<'PY' || { echo "error: failed to generate parquet data" >&2; exit 1; }
@@ -130,6 +131,7 @@ Berlin,Germany,3645000,false' \
 {"name":"Berlin","country":"Germany","population":3645000,"active":false}' \
     --from-file="cities.parquet=$CERT_TMPDIR/cities.parquet" \
     --from-file="binary.dat=$CERT_TMPDIR/binary.dat" \
+    --from-file="tiny.dat=$CERT_TMPDIR/tiny.dat" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
 NGINX_CONFIG=$(cat <<EOF

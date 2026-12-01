@@ -9,6 +9,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 use opendal::{BytesRange, Reader};
 use parquet::arrow::async_reader::{AsyncFileReader, MetadataSuffixFetch, ParquetRecordBatchStreamBuilder};
+use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 
 struct OpendalAsyncReader {
@@ -28,7 +29,7 @@ impl AsyncFileReader for OpendalAsyncReader {
                 .reader
                 .read(range)
                 .await
-                .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+                .map_err(|e| ParquetError::External(Box::new(e)))?;
             Ok(buf.to_bytes())
         }
         .boxed()
@@ -40,7 +41,7 @@ impl AsyncFileReader for OpendalAsyncReader {
                 .reader
                 .fetch(ranges)
                 .await
-                .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+                .map_err(|e| ParquetError::External(Box::new(e)))?;
             Ok(bufs.into_iter().map(|b| b.to_bytes()).collect())
         }
         .boxed()
@@ -67,18 +68,27 @@ impl MetadataSuffixFetch for &mut OpendalAsyncReader {
                 .reader
                 .read(BytesRange::suffix(suffix as u64))
                 .await
-                .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+                .map_err(|e| ParquetError::External(Box::new(e)))?;
             Ok(buf.to_bytes())
         }
         .boxed()
     }
 }
 
+fn map_parquet_error(e: ParquetError, context: &str) -> ConnectorError {
+    if let ParquetError::External(inner) = &e
+        && let Some(opendal_err) = inner.downcast_ref::<opendal::Error>()
+    {
+        return crate::map_opendal_error(opendal_err, context, None);
+    }
+    ConnectorError::IOError(format!("{context}: {e}"))
+}
+
 pub async fn read_parquet_schema(reader: Reader) -> Result<Schema, ConnectorError> {
     let async_reader = OpendalAsyncReader::new(reader);
     let builder = ParquetRecordBatchStreamBuilder::new(async_reader)
         .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to read Parquet metadata: {e}")))?;
+        .map_err(|e| map_parquet_error(e, "Failed to read Parquet metadata"))?;
     Ok(builder.schema().as_ref().clone())
 }
 
@@ -86,13 +96,13 @@ pub async fn read_parquet_batches(reader: Reader, batch_size: usize) -> QueryOut
     let async_reader = OpendalAsyncReader::new(reader);
     let stream = ParquetRecordBatchStreamBuilder::new(async_reader)
         .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to open Parquet reader: {e}")))?
+        .map_err(|e| map_parquet_error(e, "Failed to open Parquet reader"))?
         .with_batch_size(batch_size)
         .build()
-        .map_err(|e| ConnectorError::IOError(format!("Failed to build Parquet reader: {e}")))?;
+        .map_err(|e| map_parquet_error(e, "Failed to build Parquet reader"))?;
 
     Ok(Box::pin(stream.map(|batch| {
-        batch.map_err(|e| ConnectorError::IOError(format!("Parquet read error: {e}")))
+        batch.map_err(|e| map_parquet_error(e, "Parquet read error"))
     })))
 }
 

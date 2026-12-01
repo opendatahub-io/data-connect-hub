@@ -108,9 +108,7 @@ fn build_client(
         .timeout(config.request_timeout());
 
     if let Some(ca_pem) = credentials.get(KEY_CA_CERT) {
-        let cert = reqwest::tls::Certificate::from_pem(ca_pem.as_bytes())
-            .map_err(|e| ConnectorError::ConnectionError(format!("Invalid CA certificate: {e}")))?;
-        builder = builder.add_root_certificate(cert);
+        builder = commons::utils::tls::add_root_certificates(builder, ca_pem)?;
     }
 
     let http = builder
