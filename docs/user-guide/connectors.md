@@ -12,7 +12,9 @@ A connector is a data-source integration that enables Data Connect Hub to connec
 | `milvus` | User provides `URI` with `http://`. Example: `http://host:19530` | User provides `URI` with `https://` and may set a custom CA via `CA_CERT` (optional PEM CA certificate). Example: `https://host:8080` (TLS REST port used by this repository's installation script) | Tabular | • **Input:** Milvus REST API JSON: query, vector search, or get by ID.<br>• **Example:** `{"collectionName":"products","filter":"price > 50"}` | Planned — TLS is the only cryptography involved |
 | `neo4j` | User provides a `neo4j://` URI. Example: `neo4j://host:7687` | User provides a `neo4j+s://` URI and may set a custom CA via `CA_CERT`. Example: `neo4j+s://host:7687` | Tabular | • **Input:** Cypher query.<br>• **Example:** `MATCH (n:Person) RETURN n.name LIMIT 10` | Under evaluation — the Neo4j driver selects its own TLS implementation, which Data Connect Hub cannot currently redirect to the system modules |
 | `s3` | User sets `AWS_S3_ENDPOINT` to an `http://` endpoint. Example: `http://host:9000` | User provides an HTTPS S3 endpoint and may provide a custom PEM CA via `AWS_S3_CA_CERT`. Example: `https://s3.amazonaws.com` | Binary or tabular | • **Input:** S3 object path.<br>• **Tabular formats:** Parquet, CSV, JSON, JSONL — inferred from file extension unless the connection's `format` property is set.<br>• **Example:** `data/events.parquet` | Under evaluation — S3 request signing uses digest algorithms that are not FIPS-approved |
-| `uri` | User provides a base URI with `http://`. Example: `http://host/` | User provides a base URI with `https://` and may set a custom CA via `CA_CERT`. Example: `https://host/` | Binary or tabular | • **Input:** JSON with `path` (required). Optional: `data_path` (nested-array selector for JSON responses), `format` (override auto-detection).<br>• **Tabular formats:** Parquet, CSV, JSON, JSONL — inferred from response `Content-Type` header, then file extension, unless `format` is set.<br>• **Example:** `{"path":"/api/data"}` | Under evaluation — shares the object-storage request-signing stack used by `s3` |
+| `uri` | User provides a base URI with `http://`. Example: `http://host/` | User provides a base URI with `https://` and may set a custom CA via `CA_CERT`. Example: `https://host/` | Binary or tabular | • **Input:** JSON with `path` (required). Optional: `data_path` (nested-array selector for JSON responses), `format` (override auto-detection).<br>• **Tabular formats:** Parquet, CSV, JSON, JSONL — inferred from response `Content-Type` header, then file extension, unless `format` is set.<br>• **Example:** `{"path":"/api/data"}` | Planned — TLS is the only cryptography involved. The connector signs no requests: it authenticates with a bearer token or HTTP Basic header, and buffers responses in memory rather than through the object-storage stack used by `s3` |
+
+> **Note**: Binary downloads from the `s3` and `uri` connectors are subject to a configurable per-download size limit — see [Binary download size limit](#3-binary-download-size-limit).
 
 # 2. Connection Type
 
@@ -36,3 +38,41 @@ A connection type defines the credentials and configuration required to connect 
 | [s3](https://github.com/opendatahub-io/odh-dashboard/blob/main/manifests/base/connection-types/s3.yaml) | Covered by built-in | `s3` | • `AWS_ACCESS_KEY_ID`<br>• `AWS_SECRET_ACCESS_KEY`<br>• `AWS_S3_ENDPOINT`<br>• `AWS_DEFAULT_REGION`<br>• `AWS_S3_BUCKET` | Handled by the built-in S3 connection type; the `s3` ConfigMap is not imported. |
 | [oci-v1](https://github.com/opendatahub-io/odh-dashboard/blob/main/manifests/base/connection-types/oci-v1.yaml) | Covered by built-in | `oci` | • `ACCESS_TYPE`<br>• `.dockerconfigjson`<br>• `OCI_HOST` | Handled by the built-in OCI connection type; the `oci-v1` ConfigMap is not imported. |
 | [uri-v1](https://github.com/opendatahub-io/odh-dashboard/blob/main/manifests/base/connection-types/uri-v1.yaml) | Covered by built-in | `uri` | • `URI` | Handled by the built-in URI connection type; the `uri-v1` ConfigMap is not imported. |
+
+# 3. Binary download size limit
+
+Binary downloads from the `s3` and `uri` connectors — the only connectors that support binary ingestion — are subject to a configurable size limit. The limit is the maximum number of bytes a single download request may return.
+
+| | |
+|---|---|
+| Setting | `maxBinaryResponseBytes` on the DataConnectService CR |
+| Default | `10737418240` (10 GiB) when not set, including ODH-managed deployments |
+| Unlimited | Set `0` to disable the limit |
+| Scope | One binary download request; tabular reads are not affected |
+
+## Configure the limit
+
+Connector configuration is service-level: only a platform admin can change it. Set it on the DataConnectService CR, per connector:
+
+```yaml
+spec:
+  flightService:
+    connectors:
+      - name: s3
+        enabled: true
+        maxBinaryResponseBytes: 1073741824   # 1 GiB
+      - name: uri
+        enabled: true
+        maxBinaryResponseBytes: 0            # unlimited
+```
+
+> **Note**: always include `enabled: true` on a connectors entry — when omitted, `enabled` defaults to `false` and the connector is disabled.
+
+Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the connector on the 10 GiB default. The controller writes the setting into the flight-service configuration and rolls the deployment automatically.
+
+> **Caution**: do not edit the `dch-flight-service-config` ConfigMap directly — dc-controller re-asserts its rendered configuration on every reconcile and overwrites manual edits. Use the CR instead.
+
+## When a download exceeds the limit
+
+- If the size is known before the transfer starts (S3 object stat, URI `HEAD`), the download is rejected with HTTP `413 Content Too Large` and no bytes are transferred.
+- If the size cannot be determined in advance (for example, a URI response without a `Content-Length` header), the transfer is cut off once the limit is reached and the client receives a truncated stream.

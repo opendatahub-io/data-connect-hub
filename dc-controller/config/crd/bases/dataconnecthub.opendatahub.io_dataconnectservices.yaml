@@ -97,6 +97,14 @@ spec:
                             enabled controls whether this connector is available for use.
                             Defaults to false when omitted.
                           type: boolean
+                        maxBinaryResponseBytes:
+                          description: |-
+                            maxBinaryResponseBytes is the maximum size in bytes of a single binary
+                            download served by this connector (e.g. 1073741824). Only the s3 and
+                            uri connectors support binary downloads. 0 means unlimited. Defaults to
+                            the connector's built-in default (10 GiB) when not set.
+                          format: int64
+                          type: integer
                         name:
                           description: name is the connector provider name (e.g. "postgres",
                             "sqlite", "s3", "elasticsearch", "neo4j", "milvus")
@@ -2531,6 +2539,14 @@ spec:
                             enabled controls whether this connector is available for use.
                             Defaults to false when omitted.
                           type: boolean
+                        maxBinaryResponseBytes:
+                          description: |-
+                            maxBinaryResponseBytes is the maximum size in bytes of a single binary
+                            download served by this connector (e.g. 1073741824). Only the s3 and
+                            uri connectors support binary downloads. 0 means unlimited. Defaults to
+                            the connector's built-in default (10 GiB) when not set.
+                          format: int64
+                          type: integer
                         name:
                           description: name is the connector provider name (e.g. "postgres",
                             "sqlite", "s3", "elasticsearch", "neo4j", "milvus")
