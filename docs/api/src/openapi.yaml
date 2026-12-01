@@ -326,7 +326,10 @@ paths:
         The `path` query parameter is connector-specific (for example, an
         object key or a relative URL path). Only connectors that support
         binary reads will return data; unsupported connectors respond
-        with `501`.
+        with `501`. Binary downloads are subject to a configurable size
+        limit; downloads exceeding it are rejected with `413` before any
+        bytes are transferred when the size is known, or cut off once the
+        limit is reached when it is not.
       tags: [connections]
       parameters:
         - name: path
@@ -359,6 +362,8 @@ paths:
           $ref: "components/responses/Forbidden.yaml"
         "404":
           $ref: "components/responses/NotFound.yaml"
+        "413":
+          $ref: "components/responses/PayloadTooLarge.yaml"
         "501":
           $ref: "components/responses/NotImplemented.yaml"
         "503":

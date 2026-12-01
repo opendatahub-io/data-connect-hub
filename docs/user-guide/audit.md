@@ -223,6 +223,13 @@ body was transferred successfully. Use the corresponding Flight
 `download_binary` record to determine the final transfer status and full
 stream duration.
 
+A download rejected because it exceeds the [binary download size
+limit](connectors.md#3-binary-download-size-limit) fails before any bytes are
+transferred: the REST `download` record shows `status_code` `413`, and the
+corresponding Flight `download_binary` record shows the failed transfer. When
+the size cannot be determined in advance, the transfer is cut off once the
+limit is reached and the Flight record shows the aborted stream.
+
 ## What `audit.resource` and `audit.action` values you'll see
 
 Every audit record's `audit.resource` tells you *what kind of thing* was touched,

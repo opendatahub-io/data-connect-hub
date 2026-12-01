@@ -471,6 +471,12 @@ func setConfigMapFlightConnectorSettings(resources []*unstructured.Unstructured,
 				}
 				section["read_timeout_secs"] = int64(duration / time.Second)
 			}
+			if connector.MaxBinaryResponseBytes != nil {
+				if *connector.MaxBinaryResponseBytes < 0 {
+					return fmt.Errorf("connector %s maxBinaryResponseBytes must not be negative", connector.Name)
+				}
+				section["max_binary_response_bytes"] = *connector.MaxBinaryResponseBytes
+			}
 		}
 
 		if err := setConfigMapTOML(obj, config, data); err != nil {

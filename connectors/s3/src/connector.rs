@@ -308,10 +308,20 @@ impl DataReader for S3Reader {
 
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER, storage.object.path = %query.path))]
     async fn can_read_binary(&self, query: Arc<BinaryQuery>) -> Result<(), ConnectorError> {
-        self.operator
+        let metadata = self
+            .operator
             .stat(&query.path)
             .await
             .map_err(|e| map_opendal_error(e, "Cannot read", &query.path))?;
+        if let Some(limit) = self.config.binary_response_limit()
+            && metadata.content_length() > limit
+        {
+            return Err(ConnectorError::ResponseTooLarge(format!(
+                "'{}' is {} bytes, exceeding the binary download limit of {limit} bytes",
+                query.path,
+                metadata.content_length()
+            )));
+        }
         Ok(())
     }
 
@@ -325,6 +335,9 @@ impl DataReader for S3Reader {
             .await
             .map_err(|e| map_opendal_error(e, "Failed to open stream for", &query.path))?;
 
+        let limit = self.config.binary_response_limit();
+        let mut received: u64 = 0;
+
         let stream = async_stream::try_stream! {
             while let Some(buf) = buf_stream
                 .try_next()
@@ -332,6 +345,15 @@ impl DataReader for S3Reader {
                 .map_err(|e| map_opendal_error(e, "Stream read error for", &query.path))?
             {
                 let chunk = buf.to_bytes();
+                if let Some(limit) = limit {
+                    received += chunk.len() as u64;
+                    if received > limit {
+                        Err(ConnectorError::ResponseTooLarge(format!(
+                            "'{}' exceeds the binary download limit of {limit} bytes",
+                            query.path
+                        )))?;
+                    }
+                }
                 let array = BinaryArray::from_vec(vec![&chunk]);
                 let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)])
                     .map_err(|e| ConnectorError::IOError(format!("Failed to create batch: {e}")))?;
@@ -718,6 +740,87 @@ mod tests {
         };
         let query = Arc::new(BinaryQuery::new("does/not/exist.bin".to_string()));
         assert!(reader.can_read_binary(query).await.is_err());
+    }
+
+    fn make_binary_reader(max_binary_response_bytes: u64, chunk_size: usize) -> S3Reader {
+        S3Reader {
+            operator: Operator::new(opendal::services::Memory::default()).unwrap(),
+            format_hint: None,
+            config: ConnectorConfig {
+                max_binary_response_bytes,
+                chunk_size,
+                ..ConnectorConfig::default()
+            },
+            json_cache: Mutex::new(None),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_rejects_object_over_limit() {
+        let reader = make_binary_reader(10, 4096);
+        reader.operator.write("big.bin", vec![0u8; 11]).await.unwrap();
+        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
+        let err = reader.can_read_binary(query).await.unwrap_err();
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(
+            err.message()
+                .contains("exceeding the binary download limit of 10 bytes")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_allows_object_within_limit() {
+        let reader = make_binary_reader(10, 4096);
+        reader.operator.write("small.bin", vec![0u8; 10]).await.unwrap();
+        let query = Arc::new(BinaryQuery::new("small.bin".to_string()));
+        assert!(reader.can_read_binary(query).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_zero_limit_is_unlimited() {
+        let reader = make_binary_reader(0, 4096);
+        reader.operator.write("big.bin", vec![0u8; 4096]).await.unwrap();
+        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
+        assert!(reader.can_read_binary(query).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_cuts_off_stream_over_limit() {
+        let reader = make_binary_reader(4, 2);
+        reader.operator.write("big.bin", vec![7u8; 5]).await.unwrap();
+        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
+        let mut stream = reader.read_binary(query).await.unwrap();
+
+        let mut batches = 0;
+        let result: Result<(), ConnectorError> = async {
+            while stream.try_next().await?.is_some() {
+                batches += 1;
+            }
+            Ok(())
+        }
+        .await;
+        let err = result.unwrap_err();
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(err.message().contains("exceeds the binary download limit of 4 bytes"));
+        assert_eq!(batches, 2, "stream must stop once the limit is exceeded");
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_zero_limit_streams_everything() {
+        let data = vec![7u8; 25];
+        let reader = make_binary_reader(0, 4);
+        reader.operator.write("big.bin", data.clone()).await.unwrap();
+        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
+        let stream = reader.read_binary(query).await.unwrap();
+
+        let mut result = Vec::new();
+        for batch in stream.try_collect::<Vec<_>>().await.unwrap() {
+            let col = batch.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+            for i in 0..col.len() {
+                result.extend_from_slice(col.value(i));
+            }
+        }
+        assert_eq!(result, data);
     }
 
     #[tokio::test]

@@ -137,6 +137,13 @@ type ConnectorConfig struct {
 	// Defaults to the connector's built-in default when not set.
 	// +optional
 	ReadTimeout *metav1.Duration `json:"readTimeout,omitempty"`
+
+	// maxBinaryResponseBytes is the maximum size in bytes of a single binary
+	// download served by this connector (e.g. 1073741824). Only the s3 and
+	// uri connectors support binary downloads. 0 means unlimited. Defaults to
+	// the connector's built-in default (10 GiB) when not set.
+	// +optional
+	MaxBinaryResponseBytes *int64 `json:"maxBinaryResponseBytes,omitempty"`
 }
 
 // Trace configures distributed tracing for the data connect hub services.
