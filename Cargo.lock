@@ -6084,7 +6084,6 @@ dependencies = [
  "futures",
  "mime",
  "moka",
- "opendal",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
