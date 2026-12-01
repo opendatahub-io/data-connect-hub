@@ -1,5 +1,7 @@
 use commons::api::errors::{ConnectorError, MetaStoreError};
+use commons::api::{DCH_ERROR_RESPONSE_TOO_LARGE, X_DCH_ERROR};
 use tonic::Status;
+use tonic::metadata::MetadataValue;
 
 pub(crate) fn map_meta_store_error(e: MetaStoreError) -> Status {
     match e {
@@ -61,7 +63,11 @@ pub(crate) fn map_connector_error(e: ConnectorError) -> Status {
         },
         e @ ConnectorError::ResponseTooLarge(_) => {
             tracing::warn!(error = %e, "connector response exceeds the binary download limit");
-            Status::resource_exhausted(format!("binary download limit exceeded: {}", e.message()))
+            let mut status = Status::resource_exhausted(format!("binary download limit exceeded: {}", e.message()));
+            status
+                .metadata_mut()
+                .insert(X_DCH_ERROR, MetadataValue::from_static(DCH_ERROR_RESPONSE_TOO_LARGE));
+            status
         },
     }
 }
@@ -77,5 +83,9 @@ mod tests {
         ));
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert!(status.message().contains("binary download limit of 10 bytes"));
+        assert_eq!(
+            status.metadata().get(X_DCH_ERROR).and_then(|value| value.to_str().ok()),
+            Some(DCH_ERROR_RESPONSE_TOO_LARGE)
+        );
     }
 }

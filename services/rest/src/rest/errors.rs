@@ -2,6 +2,7 @@ use actix_web::web::{JsonConfig, PathConfig, QueryConfig};
 use actix_web::{HttpResponse, ResponseError, http::StatusCode};
 use commons::api::errors::{ConnectorError, MetaStoreError};
 use commons::api::errors::{CreateSecretErrorKind, SecretStoreError};
+use commons::api::{DCH_ERROR_RESPONSE_TOO_LARGE, X_DCH_ERROR};
 use kube_utils::auth::AuthError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -166,7 +167,16 @@ impl From<tonic::Status> for RestErrorResponse {
             tonic::Code::Unauthenticated => ("unauthenticated", 401),
             tonic::Code::PermissionDenied => ("forbidden", 403),
             tonic::Code::NotFound => ("not_found", 404),
-            tonic::Code::ResourceExhausted => ("payload_too_large", 413),
+            // ResourceExhausted covers more than payload size in gRPC (rate
+            // limits, concurrency caps); only statuses tagged as the binary
+            // download limit by the flight service are a payload problem.
+            tonic::Code::ResourceExhausted => {
+                if is_binary_download_limit(&status) {
+                    ("payload_too_large", 413)
+                } else {
+                    ("resource_exhausted", 429)
+                }
+            },
             tonic::Code::Unavailable => ("connection", 503),
             tonic::Code::Unimplemented => ("unsupported_operation", 501),
             _ => ("flight_service_error", 500),
@@ -177,6 +187,10 @@ impl From<tonic::Status> for RestErrorResponse {
             status: http_status,
         }
     }
+}
+
+fn is_binary_download_limit(status: &tonic::Status) -> bool {
+    status.metadata().get(X_DCH_ERROR).and_then(|value| value.to_str().ok()) == Some(DCH_ERROR_RESPONSE_TOO_LARGE)
 }
 
 fn extraction_error(code: &str, err: actix_web::Error) -> actix_web::Error {
@@ -371,10 +385,22 @@ mod tests {
 
     #[test]
     fn resource_exhausted_flight_status_maps_to_413() {
-        let response = RestErrorResponse::from(tonic::Status::resource_exhausted(
+        let mut status = tonic::Status::resource_exhausted(
             "binary download limit exceeded: 'data/model.bin' is 21 bytes, exceeding the binary download limit of 10 bytes",
-        ));
+        );
+        status.metadata_mut().insert(
+            X_DCH_ERROR,
+            tonic::metadata::MetadataValue::from_static(DCH_ERROR_RESPONSE_TOO_LARGE),
+        );
+        let response = RestErrorResponse::from(status);
         assert_eq!(response.code, "payload_too_large");
         assert_eq!(response.status, 413);
+    }
+
+    #[test]
+    fn untagged_resource_exhausted_flight_status_maps_to_429() {
+        let response = RestErrorResponse::from(tonic::Status::resource_exhausted("message length too large"));
+        assert_eq!(response.code, "resource_exhausted");
+        assert_eq!(response.status, 429);
     }
 }

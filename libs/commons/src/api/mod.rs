@@ -15,6 +15,12 @@ pub const AUTHORIZATION: &str = "authorization";
 pub const X_REMOTE_GROUPS: &str = "x-remote-groups";
 /// X_REQUEST_ID carries the parent REST request ID to internal services.
 pub const X_REQUEST_ID: &str = "x-request-id";
+/// X_DCH_ERROR tags a gRPC status with the DCH-specific failure reason so
+/// the REST service can map it without guessing from the tonic code alone.
+pub const X_DCH_ERROR: &str = "x-dch-error";
+/// X_DCH_ERROR value marking a ResourceExhausted status raised by the
+/// binary download size limit.
+pub const DCH_ERROR_RESPONSE_TOO_LARGE: &str = "response_too_large";
 
 use serde::{Deserialize, Serialize};
 

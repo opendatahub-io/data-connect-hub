@@ -3,13 +3,12 @@
 set -euo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 
-if [[ -z "$CI_BINARY_LIMIT_CONNECTORS" ]]; then
-    echo "=== Skipping binary limit E2E test: CI_BINARY_LIMIT_CONNECTORS is empty ==="
-    exit 0
-fi
+# The e2e test downloads from a uri connection, so the limit is set on the
+# uri connector.
+connector="uri"
 
-if ! has_connector "$CI_BINARY_LIMIT_CONNECTORS"; then
-    echo "ERROR: CI_BINARY_LIMIT_CONNECTORS must be included in CI_ENABLED_CONNECTORS" >&2
+if ! has_connector "$connector"; then
+    echo "ERROR: the binary limit e2e test uses the uri connector; uri must be included in CI_ENABLED_CONNECTORS" >&2
     exit 1
 fi
 
@@ -17,11 +16,11 @@ fi
 # 5 bytes, so a 10 byte limit rejects the first and serves the second.
 limit_bytes=10
 
-echo "=== Setting a ${limit_bytes} byte binary download limit on ${CI_BINARY_LIMIT_CONNECTORS} ==="
+echo "=== Setting a ${limit_bytes} byte binary download limit on ${connector} ==="
 kubectl patch "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
     -n "$CI_SVC_NAMESPACE" \
     --type=merge \
-    -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${CI_BINARY_LIMIT_CONNECTORS}\",\"enabled\":true,\"maxBinaryResponseBytes\":${limit_bytes}}]}}}"
+    -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${connector}\",\"enabled\":true,\"maxBinaryResponseBytes\":${limit_bytes}}]}}}"
 
 generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
     -n "$CI_SVC_NAMESPACE" \
@@ -64,7 +63,7 @@ config_toml=$(kubectl get "configmap/${CI_FLIGHT_SERVICE_NAME}-config" \
     -n "$CI_SVC_NAMESPACE" \
     -o jsonpath='{.data.config\.toml}')
 printf '%s\n' "$config_toml"
-connector="$CI_BINARY_LIMIT_CONNECTORS" expected_limit="$limit_bytes" config_toml="$config_toml" python3 - <<'PY'
+connector="$connector" expected_limit="$limit_bytes" config_toml="$config_toml" python3 - <<'PY'
 import os
 import tomllib
 
@@ -87,7 +86,7 @@ restore_limit() {
     kubectl patch "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
         -n "$CI_SVC_NAMESPACE" \
         --type=merge \
-        -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${CI_BINARY_LIMIT_CONNECTORS}\",\"enabled\":true,\"maxBinaryResponseBytes\":null}]}}}" \
+        -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${connector}\",\"enabled\":true,\"maxBinaryResponseBytes\":null}]}}}" \
         || return 0
     generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
         -n "$CI_SVC_NAMESPACE" \
