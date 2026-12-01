@@ -1,17 +1,80 @@
 package manifests_test
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/kustomize/api/krusty"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
 	"sigs.k8s.io/kustomize/kyaml/kio"
 	"sigs.k8s.io/yaml"
 )
+
+func TestControllerMemoryLimit(t *testing.T) {
+	_, filename, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("could not locate manifest test")
+	}
+	controllerRoot := filepath.Clean(filepath.Join(filepath.Dir(filename), "..", ".."))
+	for _, overlay := range []string{"default", "overlays/openshift", "overlays/xks"} {
+		t.Run(overlay, func(t *testing.T) {
+			kustomizer := krusty.MakeKustomizer(krusty.MakeDefaultOptions())
+			resMap, err := kustomizer.Run(filesys.MakeFsOnDisk(), filepath.Join(controllerRoot, "config", overlay))
+			if err != nil {
+				t.Fatalf("rendering controller manifests: %v", err)
+			}
+			for _, res := range resMap.Resources() {
+				if res.GetKind() != "Deployment" {
+					continue
+				}
+				rendered, err := res.AsYAML()
+				if err != nil {
+					t.Fatalf("serializing controller Deployment: %v", err)
+				}
+				var deployment appsv1.Deployment
+				if err := yaml.Unmarshal(rendered, &deployment); err != nil {
+					t.Fatalf("parsing controller Deployment: %v", err)
+				}
+				for _, container := range deployment.Spec.Template.Spec.Containers {
+					if container.Name != "manager" {
+						continue
+					}
+					for _, env := range container.Env {
+						if env.Name != "GOMEMLIMIT" {
+							continue
+						}
+						if env.Value != "96MiB" || env.ValueFrom != nil {
+							t.Fatalf("controller GOMEMLIMIT = %+v, want literal 96MiB", env)
+						}
+						if container.Resources.Limits.Memory().Cmp(resource.MustParse("128Mi")) != 0 {
+							t.Fatalf("controller memory limit = %s, want 128Mi", container.Resources.Limits.Memory())
+						}
+						if container.Resources.Requests.Memory().Cmp(resource.MustParse("64Mi")) != 0 {
+							t.Fatal("controller memory request must remain 64Mi")
+						}
+						return
+					}
+					t.Fatal("controller must explicitly set GOMEMLIMIT")
+				}
+			}
+			t.Fatal("controller Deployment not found")
+		})
+	}
+	containerfile, err := os.ReadFile(filepath.Join(controllerRoot, "Containerfile.konflux"))
+	if err != nil {
+		t.Fatalf("reading controller Containerfile: %v", err)
+	}
+	_, runtimeStage, ok := strings.Cut(string(containerfile), "FROM ${RUNTIME_BASE_IMAGE}\n")
+	if !ok || !strings.Contains(runtimeStage, "\nENV GOMEMLIMIT=96MiB\n") {
+		t.Fatal("controller runtime image must override inherited GOMEMLIMIT with 96MiB")
+	}
+}
 
 func TestXKSMetricsNetworkPolicyUsesHTTPPort(t *testing.T) {
 	_, filename, _, ok := runtime.Caller(0)
