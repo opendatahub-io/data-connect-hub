@@ -46,7 +46,7 @@ Binary downloads from the `s3` and `uri` connectors — the only connectors that
 | | |
 |---|---|
 | Setting | `maxBinaryResponseBytes` on the DataConnectService CR |
-| Default | `10737418240` (10 GB) when not set, including ODH-managed deployments |
+| Default | `10737418240` (10 GiB) when not set, including ODH-managed deployments |
 | Unlimited | Set `0` to disable the limit |
 | Scope | One binary download request; tabular reads are not affected |
 
@@ -60,7 +60,7 @@ spec:
     connectors:
       - name: s3
         enabled: true
-        maxBinaryResponseBytes: 1073741824   # 1 GB
+        maxBinaryResponseBytes: 1073741824   # 1 GiB
       - name: uri
         enabled: true
         maxBinaryResponseBytes: 0            # unlimited
@@ -68,7 +68,7 @@ spec:
 
 > **Note**: always include `enabled: true` on a connectors entry — when omitted, `enabled` defaults to `false` and the connector is disabled.
 
-Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the connector on the 10 GB default. The controller writes the setting into the flight-service configuration and rolls the deployment automatically.
+Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the connector on the 10 GiB default. The controller writes the setting into the flight-service configuration and rolls the deployment automatically.
 
 > **Caution**: do not edit the `dch-flight-service-config` ConfigMap directly — dc-controller re-asserts its rendered configuration on every reconcile and overwrites manual edits. Use the CR instead.
 

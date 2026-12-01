@@ -141,7 +141,7 @@ type ConnectorConfig struct {
 	// maxBinaryResponseBytes is the maximum size in bytes of a single binary
 	// download served by this connector (e.g. 1073741824). Only the s3 and
 	// uri connectors support binary downloads. 0 means unlimited. Defaults to
-	// the connector's built-in default (10 GB) when not set.
+	// the connector's built-in default (10 GiB) when not set.
 	// +optional
 	MaxBinaryResponseBytes *int64 `json:"maxBinaryResponseBytes,omitempty"`
 }
