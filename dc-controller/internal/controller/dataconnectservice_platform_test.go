@@ -129,5 +129,5 @@ func TestPlatformConfigOnlyEnqueuesSameNamespace(t *testing.T) {
 	// Module-owned configuration establishes cluster-wide placement. Its
 	// creation/deletion must also revalidate applications in other namespaces.
 	requests = r.platformConfigToReconcile(ctx, applicationTestPlatformConfig(platformTestNamespace))
-	require.Len(t, requests, 2)
+	require.Len(t, requests, 3)
 }

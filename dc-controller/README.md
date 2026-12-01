@@ -107,6 +107,38 @@ reconciles applications on changes. Standalone users
 can continue to supply this ConfigMap themselves. Gateway and authentication
 settings can be supplied directly in the application CR spec.
 
+### Capability removal
+
+The coordinated protocol with Feast module operator #61 preserves user-owned
+DataConnectService resources and connection data. The module writes
+`capability.managementState: Removed` plus a fresh
+`dataconnecthub.opendatahub.io/cleanup-request` annotation to its DCH ConfigMap.
+DCH stops provisioning and fences secondary access/migration reconciles, then
+explicitly deletes REST/Flight workloads and application-managed supporting
+resources. It waits for foreground Deployment deletion and managed access grant
+cleanup before releasing application finalizers and the singleton claim.
+
+The DCS keeps its UID/spec and reports `Ready=False`, reason `CapabilityDisabled`,
+phase `Disabled`. PostgreSQL and its connection/type records, administrator
+database configuration and credentials, tenant connection Secrets, user
+connection-type ConfigMaps, namespaces, and CRDs are preserved. Migration sync
+markers and controller initialization seeds are reset for a later enablement.
+
+DCH records the exact request in
+`dataconnecthub.opendatahub.io/cleanup-acknowledged` and releases its ConfigMap
+finalizer (`dataconnecthub.opendatahub.io/capability-cleanup`) only after cleanup.
+The module retains dc-controller/configuration/RBAC until this acknowledgment,
+then stops the controller's pods before removing configuration and controller
+resources. Missing configuration, an invalid management state, a missing request
+token, or an old acknowledgment cannot be treated as successful uninstall.
+Manual configuration deletion without Removed intent does not trigger cleanup.
+The no-application case also acknowledges removal. Re-enabling Managed resumes
+normal application reconciliation against the retained database/credentials.
+
+This protocol fails closed on cleanup errors or an incompatible/unavailable
+controller; it does not automatically time out and abandon finalizers. It must
+be delivered with the matching Feast implementation and tested controller image.
+
 See the [onboarding plan](../docs/dev-guide/dsc-data-onboarding-plan.md) for
 the proposed ownership contract, cross-repository work, and downstream image
 onboarding. The shared-module integration is not yet implemented end to end.

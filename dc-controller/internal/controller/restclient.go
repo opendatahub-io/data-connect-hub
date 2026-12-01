@@ -426,8 +426,13 @@ func (c *httpConnectionTypeClient) RegisterFlightService(ctx context.Context, te
 // NewRestServiceURLResolver returns a URLResolver that discovers the REST service
 // URL by listing DataConnectService CRs and constructing the in-cluster service URL
 // from the singleton CR's namespace.
-func NewRestServiceURLResolver(k8sClient client.Client) URLResolver {
+func NewRestServiceURLResolver(k8sClient client.Reader) URLResolver {
 	return func() (string, error) {
+		if disabled, err := capabilityDisabled(context.Background(), k8sClient); err != nil {
+			return "", err
+		} else if disabled {
+			return "", fmt.Errorf("data connect hub capability is disabled")
+		}
 		selection, err := selectDataConnectService(context.Background(), k8sClient)
 		if err != nil {
 			return "", err

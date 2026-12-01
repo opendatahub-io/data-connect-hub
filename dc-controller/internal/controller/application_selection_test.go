@@ -28,7 +28,9 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
@@ -47,6 +49,10 @@ func applicationTestClient(t *testing.T, objects ...client.Object) client.Client
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, dchv1alpha1.AddToScheme(scheme))
+	for _, gvk := range []schema.GroupVersionKind{httpRouteGVK, referenceGrantGVK, {Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"}} {
+		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		scheme.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &unstructured.UnstructuredList{})
+	}
 	return fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&dchv1alpha1.DataConnectService{}, &appsv1.Deployment{}).
 		WithObjects(objects...).Build()

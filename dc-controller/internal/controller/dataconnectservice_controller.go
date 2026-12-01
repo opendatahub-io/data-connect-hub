@@ -249,6 +249,55 @@ func (r *DataConnectServiceReconciler) readPlatformConfig(ctx context.Context, n
 // +kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
 
 func (r *DataConnectServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if handled, err := r.reconcileApplicationDeletion(ctx, req); handled || err != nil {
+		return ctrl.Result{}, err
+	}
+	if stop, result, err := r.reconcileCapability(ctx); stop || err != nil {
+		return result, err
+	}
+	return r.reconcileApplication(ctx, req)
+}
+
+// Configuration errors or missing configuration must not strand a user who
+// explicitly deletes an application. Establish shared-state ownership without
+// reading platform configuration on this path.
+func (r *DataConnectServiceReconciler) reconcileApplicationDeletion(ctx context.Context, req ctrl.Request) (bool, error) {
+	var cr dchv1alpha1.DataConnectService
+	if err := r.Get(ctx, req.NamespacedName, &cr); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if cr.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	var claim rbacv1.ClusterRole
+	err := reader.Get(ctx, client.ObjectKey{Name: applicationClaimName}, &claim)
+	selected := err == nil && claim.Annotations[applicationOwnerUID] == string(cr.UID)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return true, err
+	}
+	if apierrors.IsNotFound(err) {
+		var deployment appsv1.Deployment
+		err := reader.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: "dch-" + nameRestService}, &deployment)
+		if err == nil {
+			selected = isOwnedBy(&deployment, cr.UID)
+		} else if apierrors.IsNotFound(err) {
+			var list dchv1alpha1.DataConnectServiceList
+			if err := reader.List(ctx, &list); err != nil {
+				return true, err
+			}
+			selected = len(list.Items) == 1
+		} else {
+			return true, err
+		}
+	}
+	return true, r.finalizeApplication(ctx, &cr, selected)
+}
+
+func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	var cr dchv1alpha1.DataConnectService
@@ -440,7 +489,9 @@ func (r *DataConnectServiceReconciler) finalizeApplication(ctx context.Context, 
 	// Rejected CRs from older controller versions may still carry a
 	// finalizer. They must not sweep the active instance's shared state.
 	if selected {
-		r.clearSyncedAnnotations(ctx)
+		if err := r.clearSyncedAnnotations(ctx); err != nil {
+			return err
+		}
 		if err := r.deleteInitDataConnectionTypes(ctx, cr.Namespace); err != nil {
 			return err
 		}
@@ -866,12 +917,14 @@ func (r *DataConnectServiceReconciler) deleteInitDataConnectionTypes(ctx context
 // clearSyncedAnnotations removes the dataconnecthub synced annotation from
 // connection-type ConfigMaps and connection Secrets so they get re-promoted
 // on a future install.
-func (r *DataConnectServiceReconciler) clearSyncedAnnotations(ctx context.Context) {
+func (r *DataConnectServiceReconciler) clearSyncedAnnotations(ctx context.Context) error {
 	log := logf.FromContext(ctx)
+	var cleanupErr error
 
 	var cmList corev1.ConfigMapList
 	if err := r.List(ctx, &cmList, client.HasLabels{labelODHConnectionType}); err != nil {
 		log.Error(err, "failed to list connection-type ConfigMaps for cleanup")
+		cleanupErr = errors.Join(cleanupErr, err)
 	} else {
 		for i := range cmList.Items {
 			cm := &cmList.Items[i]
@@ -880,6 +933,7 @@ func (r *DataConnectServiceReconciler) clearSyncedAnnotations(ctx context.Contex
 				delete(cm.Annotations, annotationDCHSynced)
 				if err := r.Patch(ctx, cm, patch); err != nil {
 					log.Error(err, "failed to clear synced annotation", "configmap", cm.Name, "namespace", cm.Namespace)
+					cleanupErr = errors.Join(cleanupErr, err)
 				}
 			}
 		}
@@ -888,6 +942,7 @@ func (r *DataConnectServiceReconciler) clearSyncedAnnotations(ctx context.Contex
 	var secretList corev1.SecretList
 	if err := r.List(ctx, &secretList, client.HasLabels{labelODHDashboard}); err != nil {
 		log.Error(err, "failed to list connection Secrets for cleanup")
+		cleanupErr = errors.Join(cleanupErr, err)
 	} else {
 		for i := range secretList.Items {
 			s := &secretList.Items[i]
@@ -896,10 +951,12 @@ func (r *DataConnectServiceReconciler) clearSyncedAnnotations(ctx context.Contex
 				delete(s.Annotations, annotationDCHSynced)
 				if err := r.Patch(ctx, s, patch); err != nil {
 					log.Error(err, "failed to clear synced annotation", "secret", s.Name, "namespace", s.Namespace)
+					cleanupErr = errors.Join(cleanupErr, err)
 				}
 			}
 		}
 	}
+	return cleanupErr
 }
 
 func (r *DataConnectServiceReconciler) deleteClusterScopedResources(ctx context.Context, ownerUID types.UID) error {
@@ -1350,6 +1407,11 @@ func (r *DataConnectServiceReconciler) platformConfigToReconcile(ctx context.Con
 				Namespace: list.Items[i].Namespace,
 			},
 		})
+	}
+	if isPlatformManagedConfig(obj) {
+		// A configuration-only request runs capability cleanup/acknowledgment
+		// even when no DataConnectService exists.
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: platformConfigName}})
 	}
 	return requests
 }
