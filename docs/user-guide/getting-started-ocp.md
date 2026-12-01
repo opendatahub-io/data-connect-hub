@@ -81,6 +81,180 @@ Neither platform admin nor tenant admin should be assumed to be a cluster admin 
 
 # Install DCH
 
+Choose one installation path below. RHOAI users should use the DSC-managed path; the standalone Helm path is only for deployments without the RHOAI Data module. Do not run both paths.
+
+## Standalone DCH installation (Helm)
+
+Set the namespaces used by the standalone examples below:
+
+```sh
+export DCH_NAMESPACE=dch-services
+export DCH_ROUTE_NAMESPACE=dch-services
+```
+
+### Install DCH operator
+
+As a cluster admin, you can install the DCH operator as follows:
+
+* Clone the DCH repo into the current directory. You can choose a branch to install. This example chooses `odh-3.6` branch:
+
+  ```sh
+  git clone -b odh-3.6 https://github.com/opendatahub-io/data-connect-hub
+  ```
+
+* Install the DCH operator:
+
+  ```sh
+  cd data-connect-hub
+  helm install dc-controller dc-controller/charts/ --namespace redhat-ods-applications --create-namespace --set serviceCA.enabled=true
+  ```
+
+* Check the operator:
+
+  ```sh
+
+      oc get po -n redhat-ods-applications -l app.kubernetes.io/name=dc-controller
+  ```
+
+  You should see:  
+  ```
+  NAME                                                READY   STATUS    RESTARTS   AGE
+  dc-controller-controller-manager-849cc9b557-5zjdx   1/1     Running   0          100s
+  ```
+
+### Install DCH database
+
+DCH uses a Postgres database to store its metadata. For FIPS compliance, PostgreSQL password authentication is disabled, so the metadata database uses only client-certificate authentication.
+
+* Create the CloudNativePG cluster. CloudNativePG generates the PostgreSQL server certificate and CA automatically:
+  ```sh
+  oc new-project dch-services
+
+  oc apply -n dch-services -f - <<'EOF'
+  apiVersion: postgresql.cnpg.io/v1
+  kind: Cluster
+  metadata:
+    name: dch-postgres
+  spec:
+    instances: 1
+    storage:
+      size: 5Gi
+    bootstrap:
+      initdb:
+        database: dataconnecthub
+        owner: dch
+    postgresql:
+      pg_hba:
+        - hostssl dataconnecthub dch all cert
+  EOF
+  ```
+* Wait for the cluster to become healthy:
+  ```sh
+  oc wait --for=condition=Ready cluster/dch-postgres \
+    -n dch-services --timeout=180s
+  ```
+* Extract the CloudNativePG CA certificate and key:
+  ```sh
+  oc get secret dch-postgres-ca -n dch-services \
+    -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/cnpg-ca.crt
+
+  oc get secret dch-postgres-ca -n dch-services \
+    -o jsonpath='{.data.ca\.key}' | base64 -d > /tmp/cnpg-ca.key
+  ```
+
+* Create a client certificate signed by the CloudNativePG CA. The client certificate’s common name must be exactly `dch`, because PostgreSQL uses that value as the database user name:
+  ```sh
+  openssl req -newkey rsa:3072 -nodes \
+    -keyout client.key \
+    -out client.csr \
+    -subj "/CN=dch"
+
+  openssl x509 -req -sha256 -in client.csr \
+    -CA /tmp/cnpg-ca.crt \
+    -CAkey /tmp/cnpg-ca.key \
+    -CAcreateserial \
+    -out client.crt \
+    -days 365 \
+    -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
+  ```
+
+* Create the REST database secret with the CloudNativePG CA, client certificate, and client key. The PostgreSQL URL has no password and names the three mounted certificate files:
+  ```sh
+  oc create secret generic dch-database-config \
+    --from-literal=secret-config.toml='[database]
+  url = "postgresql://dch@dch-postgres-rw.dch-services.svc.cluster.local:5432/dataconnecthub?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key"' \
+    --from-file=postgresql-ca.crt=/tmp/cnpg-ca.crt \
+    --from-file=postgresql-client.crt=client.crt \
+    --from-file=postgresql-client.key=client.key \
+    -n dch-services
+  ```
+  ```sh
+  oc get secret -n dch-services dch-database-config
+  ```
+
+  You should see:
+  ```
+  NAME                  TYPE     DATA   AGE
+  dch-database-config   Opaque   4      25h
+  ```
+
+### Install DCH services
+
+As a platform admin, you can install DCH services. Currently DCH only supports \`soft tenancy\` where there's only 1 instance of DCH service for the whole cluster. You can install it by running:
+
+```sh
+export tokenReviewAudiences=`oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}'`
+echo "tokenReviewAudiences=$tokenReviewAudiences"
+
+oc apply -f - <<EOF
+apiVersion: dataconnecthub.opendatahub.io/v1alpha1
+kind: DataConnectService
+metadata:
+  name: default-dataconnectservice
+  namespace: dch-services
+spec:
+  restService: {}
+  flightService: {}
+  gateway:
+    name: data-science-gateway
+    namespace: openshift-ingress
+  tokenReviewAudiences:
+    - "https://kubernetes.default.svc"
+    - "$tokenReviewAudiences"
+EOF
+```
+
+ You should see the tokenReviewAudience obtained by the script, for example:  
+ 
+```
+ tokenReviewAudiences=https://rh-oidc.s3.us-east-1.amazonaws.com/27bd6cg0vs7nn08mue83fbof94dj4m9a
+```
+
+You can verify the DataConnectService as follows:
+
+* Verify all pods are up and running:
+
+  ```sh
+  oc get po -n dch-services -l app.kubernetes.io/part-of=data-connect-hub
+  ```
+  
+  You should see:
+  ```
+  NAME                                                     READY   STATUS    RESTARTS   AGE
+  dch-default-dataconnectservice-flight-59d7464d65-qlnkw   1/1     Running   0          3m34s
+  dch-rest-service-b48956f6c-8g5cr                         2/2     Running   0          3m34s
+  ```
+* Verify HttpRoute has been created:
+  ```sh
+  oc get HttpRoutes -n dch-services
+  ```
+
+  You should see:
+  ```
+  NAME                   HOSTNAMES               AGE
+  default-dataconnectservice-route               4m54s
+  ```
+
 ## RHOAI installation through the DSC (recommended)
 
 Use this path for a RHOAI installation where DCH is managed through the existing Data module. It requires a RHOAI release whose v3 `DataScienceCluster` CRD and Feast module operator include the DCH capability. **Do not install `dc-controller` with Helm in this mode.** The Data module installs the controller and CRDs, but it does not create the `DataConnectService` application or provision its PostgreSQL database.
@@ -246,181 +420,6 @@ oc get configmaps -A -l opendatahub.io/connection-type=true \
 oc get secrets -A -l opendatahub.io/dashboard=true \
   -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,TYPE:.metadata.annotations.opendatahub\.io/connection-type-ref,SYNCED:.metadata.annotations.dataconnecthub\.opendatahub\.io/synced'
 ```
-
-<details>
-<summary>Standalone DCH installation without the RHOAI DSC-managed integration</summary>
-
-Set the namespaces used by the standalone examples below:
-
-```sh
-export DCH_NAMESPACE=dch-services
-export DCH_ROUTE_NAMESPACE=dch-services
-```
-
-## Install DCH operator
-
-As a cluster admin, you can install the DCH operator as follows:
-
-* Clone the DCH repo into the current directory. You can choose a branch to install. This example chooses `odh-3.6` branch:
-
-  ```sh
-  git clone -b odh-3.6 https://github.com/opendatahub-io/data-connect-hub
-  ```
-
-* Install the DCH operator:
-
-  ```sh
-  cd data-connect-hub
-  helm install dc-controller dc-controller/charts/ --namespace redhat-ods-applications --create-namespace --set serviceCA.enabled=true
-  ```
-
-* Check the operator:
-
-  ```sh
-
-      oc get po -n redhat-ods-applications -l app.kubernetes.io/name=dc-controller
-  ```
-
-  You should see:  
-  ```
-  NAME                                                READY   STATUS    RESTARTS   AGE
-  dc-controller-controller-manager-849cc9b557-5zjdx   1/1     Running   0          100s
-  ```
-
-## Install DCH database
-
-DCH uses a Postgres database to store its metadata. For FIPS compliance, PostgreSQL password authentication is disabled, so the metadata database uses only client-certificate authentication.
-
-* Create the CloudNativePG cluster. CloudNativePG generates the PostgreSQL server certificate and CA automatically:
-  ```sh
-  oc new-project dch-services
-
-  oc apply -n dch-services -f - <<'EOF'
-  apiVersion: postgresql.cnpg.io/v1
-  kind: Cluster
-  metadata:
-    name: dch-postgres
-  spec:
-    instances: 1
-    storage:
-      size: 5Gi
-    bootstrap:
-      initdb:
-        database: dataconnecthub
-        owner: dch
-    postgresql:
-      pg_hba:
-        - hostssl dataconnecthub dch all cert
-  EOF
-  ```
-* Wait for the cluster to become healthy:
-  ```sh
-  oc wait --for=condition=Ready cluster/dch-postgres \
-    -n dch-services --timeout=180s
-  ```
-* Extract the CloudNativePG CA certificate and key:
-  ```sh
-  oc get secret dch-postgres-ca -n dch-services \
-    -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/cnpg-ca.crt
-
-  oc get secret dch-postgres-ca -n dch-services \
-    -o jsonpath='{.data.ca\.key}' | base64 -d > /tmp/cnpg-ca.key
-  ```
-
-* Create a client certificate signed by the CloudNativePG CA. The client certificate’s common name must be exactly `dch`, because PostgreSQL uses that value as the database user name:
-  ```sh
-  openssl req -newkey rsa:3072 -nodes \
-    -keyout client.key \
-    -out client.csr \
-    -subj "/CN=dch"
-
-  openssl x509 -req -sha256 -in client.csr \
-    -CA /tmp/cnpg-ca.crt \
-    -CAkey /tmp/cnpg-ca.key \
-    -CAcreateserial \
-    -out client.crt \
-    -days 365 \
-    -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
-  ```
-
-* Create the REST database secret with the CloudNativePG CA, client certificate, and client key. The PostgreSQL URL has no password and names the three mounted certificate files:
-  ```sh
-  oc create secret generic dch-database-config \
-    --from-literal=secret-config.toml='[database]
-  url = "postgresql://dch@dch-postgres-rw.dch-services.svc.cluster.local:5432/dataconnecthub?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key"' \
-    --from-file=postgresql-ca.crt=/tmp/cnpg-ca.crt \
-    --from-file=postgresql-client.crt=client.crt \
-    --from-file=postgresql-client.key=client.key \
-    -n dch-services
-  ```
-  ```sh
-  oc get secret -n dch-services dch-database-config
-  ```
-
-  You should see:
-  ```
-  NAME                  TYPE     DATA   AGE
-  dch-database-config   Opaque   4      25h
-  ```
-
-## Install DCH services
-
-As a platform admin, you can install DCH services. Currently DCH only supports \`soft tenancy\` where there's only 1 instance of DCH service for the whole cluster. You can install it by running:
-
-```sh
-export tokenReviewAudiences=`oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}'`
-echo "tokenReviewAudiences=$tokenReviewAudiences"
-
-oc apply -f - <<EOF
-apiVersion: dataconnecthub.opendatahub.io/v1alpha1
-kind: DataConnectService
-metadata:
-  name: default-dataconnectservice
-  namespace: dch-services
-spec:
-  restService: {}
-  flightService: {}
-  gateway:
-    name: data-science-gateway
-    namespace: openshift-ingress
-  tokenReviewAudiences:
-    - "https://kubernetes.default.svc"
-    - "$tokenReviewAudiences"
-EOF
-```
-
- You should see the tokenReviewAudience obtained by the script, for example:  
- 
-```
- tokenReviewAudiences=https://rh-oidc.s3.us-east-1.amazonaws.com/27bd6cg0vs7nn08mue83fbof94dj4m9a
-```
-
-You can verify the DataConnectService as follows:
-
-* Verify all pods are up and running:
-
-  ```sh
-  oc get po -n dch-services -l app.kubernetes.io/part-of=data-connect-hub
-  ```
-  
-  You should see:
-  ```
-  NAME                                                     READY   STATUS    RESTARTS   AGE
-  dch-default-dataconnectservice-flight-59d7464d65-qlnkw   1/1     Running   0          3m34s
-  dch-rest-service-b48956f6c-8g5cr                         2/2     Running   0          3m34s
-  ```
-* Verify HttpRoute has been created:
-  ```sh
-  oc get HttpRoutes -n dch-services
-  ```
-
-  You should see:
-  ```
-  NAME                   HOSTNAMES               AGE
-  default-dataconnectservice-route               4m54s
-  ```
-
-</details>
 
 # Configure Gateway
 
