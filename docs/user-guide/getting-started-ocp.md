@@ -393,6 +393,9 @@ spec:
     initdb:
       database: tenant_a_db
       owner: tenant_a
+  postgresql:
+    pg_hba:
+      - hostssl tenant_a_db tenant_a all cert
 EOF
 ```
 
@@ -467,31 +470,39 @@ You should see:
   GRANT
 ```
 
-Extract the database URI which is then used to create a secret for DCH to use to access this database instance:
+Create a client certificate and secret for DCH to use to access this database instance:
 
 ```sh
 
-echo "  Extracting database URI from secret 'dch-tenant-postgres-app' in namespace '$TENANT_NAMESPACE'..."
-URI=$(oc get secret dch-tenant-postgres-app -n "$TENANT_NAMESPACE" -o jsonpath='{.data.uri}' 2>/dev/null | base64 -d) || true
+echo "  Extracting database CA from secret 'dch-tenant-postgres-ca' in namespace '$TENANT_NAMESPACE'..."
+oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
+  -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/dch-tenant-ca.crt
+oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
+  -o jsonpath='{.data.ca\.key}' | base64 -d > /tmp/dch-tenant-ca.key
 
-if [ -z "$URI" ]; then
-  echo "  FAILED: could not extract URI from secret 'dch-tenant-postgres-app'"
-  echo "  Run: oc get secret dch-tenant-postgres-app -n $TENANT_NAMESPACE -o yaml"
-fi
+openssl req -newkey rsa:3072 -nodes \
+  -keyout /tmp/dch-tenant-client.key \
+  -out /tmp/dch-tenant-client.csr \
+  -subj "/CN=tenant_a"
+
+openssl x509 -req -in /tmp/dch-tenant-client.csr \
+  -CA /tmp/dch-tenant-ca.crt \
+  -CAkey /tmp/dch-tenant-ca.key \
+  -CAcreateserial \
+  -out /tmp/dch-tenant-client.crt \
+  -days 365 \
+  -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
+
+URI=postgresql://tenant_a@dch-tenant-postgres-rw.dch-tenant-a.svc.cluster.local:5432/tenant_a_db?sslmode=verify-full
 
 echo "  Creating secret 'tenant-database-secret' in namespace '$TENANT_NAMESPACE'..."
-oc apply -n "$TENANT_NAMESPACE" -f - <<EOF
-apiVersion: v1
-kind: Secret
-metadata:
-  name: tenant-database-secret
-stringData:
-  DATABASE_URL: "$URI"
-  URI: "$URI"
-  secret-config.toml: |
-    [database]
-    url = "$URI"
-EOF
+oc create secret generic tenant-database-secret \
+  --from-literal="URI=${URI}" \
+  --from-file=CA_CERT=/tmp/dch-tenant-ca.crt \
+  --from-file=CLIENT_CERT=/tmp/dch-tenant-client.crt \
+  --from-file=CLIENT_KEY=/tmp/dch-tenant-client.key \
+  -n "$TENANT_NAMESPACE" \
+  --dry-run=client -o yaml | oc apply -f -
 
 ```
 
@@ -508,7 +519,7 @@ You should see:
 
 ```
   NAME                     TYPE     DATA   AGE
-  tenant-database-secret   Opaque   3      60s
+  tenant-database-secret   Opaque   4      60s
 ```
 
 Grant DCH service to access the secret:
@@ -676,7 +687,24 @@ CT_DATA='{
   {"name":"URI",
    "label":"URL",
    "type":"string",
+   "required":true,
+   "sensitive":true
+  },
+  {"name":"CA_CERT",
+   "label":"CA Certificate",
+   "type":"string",
    "required":true
+  },
+  {"name":"CLIENT_CERT",
+   "label":"Client Certificate",
+   "type":"string",
+   "required":true
+  },
+  {"name":"CLIENT_KEY",
+   "label":"Client Key",
+   "type":"string",
+   "required":true,
+   "sensitive":true
   }],
 "description":"test connection type"
  }'
@@ -703,6 +731,26 @@ You should see something like:
         "name": "URI",
         "label": "URL",
         "required": true,
+        "sensitive": true,
+        "type": "string"
+      },
+      {
+        "name": "CA_CERT",
+        "label": "CA Certificate",
+        "required": true,
+        "type": "string"
+      },
+      {
+        "name": "CLIENT_CERT",
+        "label": "Client Certificate",
+        "required": true,
+        "type": "string"
+      },
+      {
+        "name": "CLIENT_KEY",
+        "label": "Client Key",
+        "required": true,
+        "sensitive": true,
         "type": "string"
       }
     ]
