@@ -46,19 +46,23 @@ impl S3Connector {
     }
 }
 
-fn build_http_transport(ca_cert: &str) -> Result<HttpTransporter, ConnectorError> {
-    let certificates = Certificate::from_pem_bundle(ca_cert.as_bytes())
-        .map_err(|error| ConnectorError::ConfigError(format!("{KEY_CA_CERT} contains invalid PEM data: {error}")))?;
-
-    if certificates.is_empty() {
-        return Err(ConnectorError::ConfigError(format!(
-            "{KEY_CA_CERT} must contain at least one certificate"
-        )));
-    }
-
+fn build_http_transport(ca_cert: Option<&str>) -> Result<HttpTransporter, ConnectorError> {
     let mut client_builder = Client::builder();
-    for certificate in certificates {
-        client_builder = client_builder.add_root_certificate(certificate);
+
+    if let Some(ca_cert) = ca_cert {
+        let certificates = Certificate::from_pem_bundle(ca_cert.as_bytes()).map_err(|error| {
+            ConnectorError::ConfigError(format!("{KEY_CA_CERT} contains invalid PEM data: {error}"))
+        })?;
+
+        if certificates.is_empty() {
+            return Err(ConnectorError::ConfigError(format!(
+                "{KEY_CA_CERT} must contain at least one certificate"
+            )));
+        }
+
+        for certificate in certificates {
+            client_builder = client_builder.add_root_certificate(certificate);
+        }
     }
 
     let client = client_builder
@@ -107,15 +111,20 @@ fn build_operator(
         builder = builder.endpoint(endpoint);
     }
 
-    let mut op = Operator::new(builder).map_err(|e| {
-        tracing::error!(error = %e, "failed to create S3 operator");
-        ConnectorError::ConnectionError(format!("failed to create S3 operator: {e}"))
-    })?;
+    let ca_cert = credentials
+        .get(KEY_CA_CERT)
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty());
+    // OpenDAL installs a process-default transport only with its rustls
+    // feature, which stays off for FIPS, so every operator needs its own.
+    let transport = build_http_transport(ca_cert)?;
 
-    if let Some(ca_cert) = credentials.get(KEY_CA_CERT).filter(|value| !value.trim().is_empty()) {
-        let transport = build_http_transport(ca_cert)?;
-        op = op.with_context(OperationContext::new().with_http_transport(transport));
-    }
+    let op = Operator::new(builder)
+        .map_err(|e| {
+            tracing::error!(error = %e, "failed to create S3 operator");
+            ConnectorError::ConnectionError(format!("failed to create S3 operator: {e}"))
+        })?
+        .with_context(OperationContext::new().with_http_transport(transport));
 
     let op = op.layer(
         TimeoutLayer::new()
