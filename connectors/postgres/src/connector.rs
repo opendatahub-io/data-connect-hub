@@ -57,7 +57,7 @@ fn pg_connect_options(credentials: &HashMap<String, String>) -> Result<PgConnect
 
     let parsed_url = url::Url::parse(url.as_str())
         .map_err(|e| ConnectorError::ConnectionError(format!("invalid PostgreSQL URL: {e}")))?;
-    if parsed_url.password().is_some() {
+    if parsed_url.password().is_some() || parsed_url.query_pairs().any(|(key, _)| key == "password") {
         return Err(ConnectorError::ConnectionError(
             "'URI' must not contain a password; use CLIENT_CERT and CLIENT_KEY instead".to_string(),
         ));
@@ -715,6 +715,19 @@ mod tests {
             (
                 KEY_URI.to_string(),
                 "postgresql://user:secret@localhost/db?sslmode=verify-full".to_string(),
+            ),
+            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+        ]);
+        let error = pg_connect_options(&credentials).unwrap_err();
+        assert!(error.to_string().contains("must not contain a password"));
+    }
+
+    #[test]
+    fn test_query_parameter_password_is_rejected() {
+        let credentials = HashMap::from([
+            (
+                KEY_URI.to_string(),
+                "postgresql://user@localhost/db?sslmode=verify-full&password=secret".to_string(),
             ),
             (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
         ]);
