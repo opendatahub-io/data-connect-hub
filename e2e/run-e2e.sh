@@ -442,13 +442,11 @@ setup_pg_secret() {
         PG_INTERNAL_URL="${DCH_TENANT_PG_URL}"
         local -a args=(--from-literal="URI=${PG_INTERNAL_URL}")
 
-        if [[ -n "${DCH_TENANT_PG_CA_CERT:-}" ]]; then
-            [[ -f "$DCH_TENANT_PG_CA_CERT" ]] || {
-                echo "ERROR: CA cert file not found: $DCH_TENANT_PG_CA_CERT" >&2
-                exit 1
-            }
-            args+=(--from-file="CA_CERT=${DCH_TENANT_PG_CA_CERT}")
-        fi
+        [[ -n "${DCH_TENANT_PG_CA_CERT:-}" && -f "$DCH_TENANT_PG_CA_CERT" && -r "$DCH_TENANT_PG_CA_CERT" ]] || {
+            echo "ERROR: PostgreSQL CA cert file not found or unreadable: ${DCH_TENANT_PG_CA_CERT:-}" >&2
+            exit 1
+        }
+        args+=(--from-file="CA_CERT=${DCH_TENANT_PG_CA_CERT}")
 
         if [[ -n "${DCH_TENANT_PG_CLIENT_CERT:-}" || -n "${DCH_TENANT_PG_CLIENT_KEY:-}" ]]; then
             [[ -f "${DCH_TENANT_PG_CLIENT_CERT:-}" ]] || {

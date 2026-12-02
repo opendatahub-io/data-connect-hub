@@ -77,6 +77,18 @@ if [[ -n "$CLIENT_CERT_PATH" || -n "$CLIENT_KEY_PATH" ]]; then
 fi
 
 POD_NAME="dch-e2e-pg-seed"
+CLIENT_KEY_SECRET_NAME=""
+SEED_TMP=""
+
+cleanup() {
+    rm -f "$SEED_TMP"
+    if [[ -n "$CLIENT_KEY_SECRET_NAME" ]]; then
+        kubectl delete secret "$CLIENT_KEY_SECRET_NAME" \
+            -n "$NAMESPACE" --ignore-not-found >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
 # Proxy the CA env only when we actually have a CA to verify with, so
 # sslmode=require URLs keep working unauthenticated (no PGSSLROOTCERT ->
 # libpq honors sslmode).
@@ -93,7 +105,10 @@ if [[ -n "${CLIENT_CERT_B64:-}" ]]; then
     CLIENT_TLS_ENV_YAML="        - name: E2E_PG_CLIENT_CERT_B64
           value: \"${CLIENT_CERT_B64}\"
         - name: E2E_PG_CLIENT_KEY_B64
-          value: \"${CLIENT_KEY_B64}\"
+          valueFrom:
+            secretKeyRef:
+              name: ${POD_NAME}-client-key
+              key: encoded-key
         - name: PGSSLCERT
           value: /tmp/postgresql-client.crt
         - name: PGSSLKEY
@@ -111,7 +126,6 @@ RUN_AS_USER=$(kubectl get namespace "$NAMESPACE" \
 # Stage the seed script in a temp file to avoid nested heredoc parsing issues
 # on Bash 3.2 (macOS).
 SEED_TMP="$(mktemp)"
-trap 'rm -f "$SEED_TMP"' EXIT
 cat > "$SEED_TMP" <<'SEED'
 # Fail the pod on any unexpected error (commands in "if" conditions are
 # exempt, which the optional pgvector probe below relies on).
@@ -185,6 +199,14 @@ fi
 SEED
 
 kubectl delete pod "$POD_NAME" -n "$NAMESPACE" --ignore-not-found >/dev/null 2>&1 || true
+
+if [[ -n "${CLIENT_KEY_B64:-}" ]]; then
+    CLIENT_KEY_SECRET_NAME="${POD_NAME}-client-key"
+    kubectl create secret generic "$CLIENT_KEY_SECRET_NAME" \
+        -n "$NAMESPACE" \
+        --from-literal="encoded-key=${CLIENT_KEY_B64}" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+fi
 
 kubectl apply -n "$NAMESPACE" -f - <<EOF
 apiVersion: v1
