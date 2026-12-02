@@ -395,6 +395,7 @@ spec:
       owner: tenant_a
   postgresql:
     pg_hba:
+      - hostnossl tenant_a_db tenant_a all reject
       - hostssl tenant_a_db tenant_a all cert
 EOF
 ```
@@ -474,22 +475,27 @@ Create a client certificate and secret for DCH to use to access this database in
 
 ```sh
 
+CERT_DIR="$(mktemp -d)"
+chmod 700 "$CERT_DIR"
+umask 077
+trap 'rm -rf "$CERT_DIR"' EXIT
+
 echo "  Extracting database CA from secret 'dch-tenant-postgres-ca' in namespace '$TENANT_NAMESPACE'..."
 oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
-  -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/dch-tenant-ca.crt
+  -o jsonpath='{.data.ca\.crt}' | base64 -d > "$CERT_DIR/ca.crt"
 oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
-  -o jsonpath='{.data.ca\.key}' | base64 -d > /tmp/dch-tenant-ca.key
+  -o jsonpath='{.data.ca\.key}' | base64 -d > "$CERT_DIR/ca.key"
 
 openssl req -newkey rsa:3072 -nodes \
-  -keyout /tmp/dch-tenant-client.key \
-  -out /tmp/dch-tenant-client.csr \
+  -keyout "$CERT_DIR/client.key" \
+  -out "$CERT_DIR/client.csr" \
   -subj "/CN=tenant_a"
 
-openssl x509 -req -in /tmp/dch-tenant-client.csr \
-  -CA /tmp/dch-tenant-ca.crt \
-  -CAkey /tmp/dch-tenant-ca.key \
+openssl x509 -req -in "$CERT_DIR/client.csr" \
+  -CA "$CERT_DIR/ca.crt" \
+  -CAkey "$CERT_DIR/ca.key" \
   -CAcreateserial \
-  -out /tmp/dch-tenant-client.crt \
+  -out "$CERT_DIR/client.crt" \
   -days 365 \
   -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
 
@@ -498,9 +504,9 @@ URI=postgresql://tenant_a@dch-tenant-postgres-rw.dch-tenant-a.svc.cluster.local:
 echo "  Creating secret 'tenant-database-secret' in namespace '$TENANT_NAMESPACE'..."
 oc create secret generic tenant-database-secret \
   --from-literal="URI=${URI}" \
-  --from-file=CA_CERT=/tmp/dch-tenant-ca.crt \
-  --from-file=CLIENT_CERT=/tmp/dch-tenant-client.crt \
-  --from-file=CLIENT_KEY=/tmp/dch-tenant-client.key \
+  --from-file=CA_CERT="$CERT_DIR/ca.crt" \
+  --from-file=CLIENT_CERT="$CERT_DIR/client.crt" \
+  --from-file=CLIENT_KEY="$CERT_DIR/client.key" \
   -n "$TENANT_NAMESPACE" \
   --dry-run=client -o yaml | oc apply -f -
 
@@ -520,6 +526,18 @@ You should see:
 ```
   NAME                     TYPE     DATA   AGE
   tenant-database-secret   Opaque   4      60s
+```
+
+CloudNativePG can renew its managed CA, and the client certificate has its own
+expiry. The CA and client certificate copied into `tenant-database-secret` do not
+update automatically. After CNPG renews the CA or before the client certificate
+expires, repeat the certificate commands above to extract the current CA, issue a
+new client certificate, and update the Secret. Then restart the Flight deployment
+so existing PostgreSQL connection pools are recreated with the updated credentials:
+
+```sh
+oc rollout restart deployment/flight-service -n dch-services
+oc rollout status deployment/flight-service -n dch-services
 ```
 
 Grant DCH service to access the secret:
