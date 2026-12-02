@@ -35,7 +35,9 @@ milvus-connector = { path = "connectors/milvus" }
 elasticsearch-connector = { path = "connectors/elasticsearch" }
 neo4j-connector = { path = "connectors/neo4j" }
 uri-connector = { path = "connectors/uri" }
-neo4rs = "0.8"
+# default-features = false drops "ring", so Bolt TLS uses the process-default
+# provider (rustls-ossl). Needs the fork patched in below.
+neo4rs = { version = "0.8", default-features = false }
 format-readers = { path = "libs/format-readers" }
 kube-utils = { path = "libs/kube-utils" }
 pg-meta-store = { path = "libs/pg-meta-store" }
@@ -171,5 +173,8 @@ tracing-opentelemetry = "0.33"
 # Drop this section, and the allow-git entry in deny.toml, once the fixes are
 # released upstream: https://github.com/latchset/kryoptic
 [patch.crates-io]
+# 0.8.0 with the hardcoded tokio-rustls "ring" feature made optional; drop
+# this entry, and the allow-git entry in deny.toml, once a release carries it.
+neo4rs = { git = "https://github.com/vishbhat/neo4rs", branch = "v0.8.0-optional-ring" }
 ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
 rustls-ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
