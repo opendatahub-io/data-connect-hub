@@ -136,6 +136,9 @@ func (r *DataConnectServiceReconciler) claimApplication(ctx context.Context, cr 
 			applicationOwnerNamespace: cr.Namespace,
 		},
 	}}
+	// A namespaced DCS cannot own this cluster-scoped claim; UID-guarded
+	// finalizer cleanup releases it instead (covered by TestApplicationClaim).
+	// nosemgrep: go-kubernetes-client-no-owner-reference
 	if err := r.Create(ctx, claim); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return false, fmt.Errorf("reserving DataConnectService singleton: %w", err)

@@ -7,6 +7,10 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: system
 ---
+# Pod-level runAsNonRoot is set below and inherited by the manager container.
+# TestControllerRunsAsNonRoot verifies every controller overlay; the scanner
+# does not recognize the nested pod securityContext in this Deployment.
+# nosemgrep: k8s-missing-security-context-runAsNonRoot
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -16,6 +16,53 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+const kindDeployment = "Deployment"
+
+func TestControllerRunsAsNonRoot(t *testing.T) {
+	_, filename, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("could not locate manifest test")
+	}
+	controllerRoot := filepath.Clean(filepath.Join(filepath.Dir(filename), "..", ".."))
+	for _, overlay := range []string{"default", "overlays/openshift", "overlays/xks"} {
+		t.Run(overlay, func(t *testing.T) {
+			kustomizer := krusty.MakeKustomizer(krusty.MakeDefaultOptions())
+			resMap, err := kustomizer.Run(filesys.MakeFsOnDisk(), filepath.Join(controllerRoot, "config", overlay))
+			if err != nil {
+				t.Fatalf("rendering controller manifests: %v", err)
+			}
+			found := false
+			for _, res := range resMap.Resources() {
+				if res.GetKind() != kindDeployment {
+					continue
+				}
+				found = true
+				rendered, err := res.AsYAML()
+				if err != nil {
+					t.Fatalf("serializing controller Deployment: %v", err)
+				}
+				var deployment appsv1.Deployment
+				if err := yaml.Unmarshal(rendered, &deployment); err != nil {
+					t.Fatalf("parsing controller Deployment: %v", err)
+				}
+				pod := deployment.Spec.Template.Spec
+				if pod.SecurityContext == nil || pod.SecurityContext.RunAsNonRoot == nil || !*pod.SecurityContext.RunAsNonRoot {
+					t.Fatalf("controller Deployment %s must set pod runAsNonRoot=true", deployment.Name)
+				}
+				for _, container := range append(pod.Containers, pod.InitContainers...) {
+					security := container.SecurityContext
+					if security != nil && security.RunAsNonRoot != nil && !*security.RunAsNonRoot {
+						t.Errorf("container %s must not override pod runAsNonRoot=true", container.Name)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("controller Deployment not found")
+			}
+		})
+	}
+}
+
 func TestControllerMemoryLimit(t *testing.T) {
 	_, filename, _, ok := runtime.Caller(0)
 	if !ok {
@@ -30,7 +77,7 @@ func TestControllerMemoryLimit(t *testing.T) {
 				t.Fatalf("rendering controller manifests: %v", err)
 			}
 			for _, res := range resMap.Resources() {
-				if res.GetKind() != "Deployment" {
+				if res.GetKind() != kindDeployment {
 					continue
 				}
 				rendered, err := res.AsYAML()
@@ -150,7 +197,7 @@ func TestServiceMonitorOnlyInOpenShiftOverlay(t *testing.T) {
 		t.Fatalf("openshift overlay ServiceMonitors = %v, want [dch-servicemonitor]", overlayNames)
 	}
 
-	deployments := renderKinds(t, filepath.Join(configRoot, "overlays", "openshift"), "Deployment")
+	deployments := renderKinds(t, filepath.Join(configRoot, "overlays", "openshift"), kindDeployment)
 	if len(deployments) != 2 {
 		t.Fatalf("openshift overlay Deployments = %v, want the two inherited from base", deployments)
 	}
@@ -219,7 +266,7 @@ func TestRestServiceExposesMetricsPort(t *testing.T) {
 					servicePortFound = true
 				}
 			}
-		case "Deployment":
+		case kindDeployment:
 			for _, container := range object.Spec.Template.Spec.Containers {
 				if container.Name != "rest-server" {
 					continue
