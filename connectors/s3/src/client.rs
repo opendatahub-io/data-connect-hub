@@ -413,8 +413,8 @@ mod tests {
             region: "us-east-1".to_string(),
             endpoint: Some(format!("http://{addr}")),
             credentials: Credentials {
-                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
-                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                access_key_id: "test-access-key".to_string(),
+                secret_access_key: "test-secret-key".to_string(),
                 session_token: None,
             },
             ca_cert: None,

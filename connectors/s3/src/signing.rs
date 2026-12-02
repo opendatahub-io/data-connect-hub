@@ -176,15 +176,30 @@ fn canonical_query_string(url: &Url) -> String {
 mod tests {
     use super::*;
 
+    /// The credentials AWS publishes alongside its Signature Version 4
+    /// examples. The known-answer tests below depend on these exact values:
+    /// the signatures AWS documents are derived from them, so substituting a
+    /// placeholder would leave nothing to compare against.
+    ///
+    /// nosemgrep: generic-aws-access-key
+    const EXAMPLE_ACCESS_KEY_ID: &str = "AKIAIOSFODNN7EXAMPLE";
+    const EXAMPLE_SECRET_ACCESS_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+
+    fn example_credentials(session_token: Option<&str>) -> Credentials {
+        Credentials {
+            access_key_id: EXAMPLE_ACCESS_KEY_ID.to_string(),
+            secret_access_key: EXAMPLE_SECRET_ACCESS_KEY.to_string(),
+            session_token: session_token.map(str::to_string),
+        }
+    }
+
+    /// The `Credential=` scope AWS's published examples sign under.
+    fn example_credential_scope() -> String {
+        format!("{EXAMPLE_ACCESS_KEY_ID}/20130524/us-east-1/s3/aws4_request")
+    }
+
     fn example_signer() -> SigV4Signer {
-        SigV4Signer::new(
-            Credentials {
-                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
-                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                session_token: None,
-            },
-            "us-east-1".to_string(),
-        )
+        SigV4Signer::new(example_credentials(None), "us-east-1".to_string())
     }
 
     fn example_timestamp() -> DateTime<Utc> {
@@ -231,9 +246,12 @@ mod tests {
 
         assert_eq!(
             authorization(&signed),
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
-             SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
-             Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}, \
+                 SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
+                 Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7",
+                example_credential_scope()
+            )
         );
     }
 
@@ -265,9 +283,12 @@ mod tests {
 
         assert_eq!(
             authorization(&signed),
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
-             SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
-             Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}, \
+                 SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
+                 Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
+                example_credential_scope()
+            )
         );
     }
 
@@ -303,11 +324,7 @@ mod tests {
     #[test]
     fn session_token_is_signed_and_sent() {
         let signer = SigV4Signer::new(
-            Credentials {
-                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
-                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                session_token: Some("FwoGZXIvYXdzEAnotARealToken".to_string()),
-            },
+            example_credentials(Some("FwoGZXIvYXdzEAnotARealToken")),
             "us-east-1".to_string(),
         );
         let url = Url::parse("https://examplebucket.s3.amazonaws.com/test.txt").unwrap();
@@ -343,22 +360,15 @@ mod tests {
             })
             .unwrap();
 
-        let with = SigV4Signer::new(
-            Credentials {
-                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
-                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                session_token: Some("token".to_string()),
-            },
-            "us-east-1".to_string(),
-        )
-        .sign(Request {
-            method: "GET",
-            url: &url,
-            headers: &[],
-            payload_hash: EMPTY_PAYLOAD_SHA256,
-            timestamp: example_timestamp(),
-        })
-        .unwrap();
+        let with = SigV4Signer::new(example_credentials(Some("token")), "us-east-1".to_string())
+            .sign(Request {
+                method: "GET",
+                url: &url,
+                headers: &[],
+                payload_hash: EMPTY_PAYLOAD_SHA256,
+                timestamp: example_timestamp(),
+            })
+            .unwrap();
 
         assert_ne!(authorization(&without), authorization(&with));
     }
