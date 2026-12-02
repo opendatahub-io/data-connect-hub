@@ -1,5 +1,7 @@
 //! Shared FIPS policy and OpenSSL-backed Rustls provider initialization.
 
+pub mod hash;
+
 use anyhow::Result;
 
 #[allow(unsafe_code)]

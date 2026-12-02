@@ -4668,7 +4668,9 @@ dependencies = [
  "async-stream",
  "async-trait",
  "bytes",
+ "chrono",
  "commons",
+ "fips-utils",
  "format-readers",
  "futures",
  "moka",
@@ -4678,6 +4680,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
