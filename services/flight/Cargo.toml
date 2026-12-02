@@ -71,7 +71,7 @@ metrics-exporter-prometheus = { workspace = true }
 
 [dev-dependencies]
 sqlx = { workspace = true }
-opendal = { workspace = true }
+test-support = { workspace = true }
 parquet = { workspace = true }
 arrow-csv = { workspace = true }
 rcgen = { workspace = true }

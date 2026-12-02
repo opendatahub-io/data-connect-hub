@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use commons::api::errors::ConnectorError;
+use futures::{StreamExt, TryStreamExt};
 use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use url::Url;
@@ -43,6 +44,17 @@ pub struct S3Client {
     endpoint: Url,
     bucket: String,
     signer: SigV4Signer,
+}
+
+/// Written out rather than derived so the signer, which holds the secret
+/// access key and any session token, cannot reach a log through it.
+impl std::fmt::Debug for S3Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Client")
+            .field("endpoint", &self.endpoint.as_str())
+            .field("bucket", &self.bucket)
+            .finish_non_exhaustive()
+    }
 }
 
 impl S3Client {
@@ -101,6 +113,20 @@ impl S3Client {
             .await
     }
 
+    /// Reads an object as a stream of chunks. CSV and JSON Lines are decoded
+    /// incrementally, so they never need the whole object resident.
+    pub async fn get_stream(&self, key: &str) -> Result<format_readers::ByteStream, ConnectorError> {
+        let response = self.get(key, None).await?;
+        let key = key.to_string();
+        Ok(response
+            .bytes_stream()
+            .map_err(move |e| {
+                tracing::error!(path = key, error = %e, "S3 stream read error");
+                ConnectorError::IOError(format!("Stream read error for '{key}'"))
+            })
+            .boxed())
+    }
+
     /// Reads a byte range in full. Parquet needs the bytes in hand rather
     /// than as a stream, since it seeks around the file.
     pub async fn get_range(&self, key: &str, range: ByteRange) -> Result<bytes::Bytes, ConnectorError> {
@@ -111,6 +137,16 @@ impl S3Client {
         })
     }
 
+    /// Confirms the credentials are accepted and the bucket is reachable,
+    /// with a listing capped at zero keys so the cost does not depend on how
+    /// much the bucket holds.
+    pub async fn check(&self) -> Result<(), ConnectorError> {
+        let url = self.list_url("", None, Some(0))?;
+        self.send("GET", &url, &[], ErrorContext::new("S3 connection check failed", None))
+            .await?;
+        Ok(())
+    }
+
     /// Every key under `prefix`, following continuation tokens to the end.
     /// Listing is recursive: no delimiter is sent, so keys are returned flat
     /// rather than rolled up into common prefixes.
@@ -119,7 +155,7 @@ impl S3Client {
         let mut continuation: Option<String> = None;
 
         loop {
-            let url = self.list_url(prefix, continuation.as_deref())?;
+            let url = self.list_url(prefix, continuation.as_deref(), None)?;
             let response = self
                 .send(
                     "GET",
@@ -208,13 +244,16 @@ impl S3Client {
         ))
     }
 
-    fn list_url(&self, prefix: &str, continuation: Option<&str>) -> Result<Url, ConnectorError> {
+    fn list_url(&self, prefix: &str, continuation: Option<&str>, max_keys: Option<u32>) -> Result<Url, ConnectorError> {
         let mut params = vec![("list-type".to_string(), "2".to_string())];
         if !prefix.is_empty() {
             params.push(("prefix".to_string(), prefix.to_string()));
         }
         if let Some(token) = continuation {
             params.push(("continuation-token".to_string(), token.to_string()));
+        }
+        if let Some(max_keys) = max_keys {
+            params.push(("max-keys".to_string(), max_keys.to_string()));
         }
 
         // Encoded with AWS's rules rather than `query_pairs_mut`, which uses
