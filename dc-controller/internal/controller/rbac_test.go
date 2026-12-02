@@ -12,9 +12,16 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+const (
+	verbCreate = "create"
+	verbDelete = "delete"
+	verbGet    = "get"
+	verbPatch  = "patch"
+)
+
 func TestControllerCanManageInitialConnectionTypes(t *testing.T) {
 	role := loadManagerClusterRole(t, filepath.Join("..", "..", "config", "rbac", "role.yaml"))
-	requiredVerbs := map[string]bool{"create": false, "delete": false}
+	requiredVerbs := map[string]bool{verbCreate: false, verbDelete: false}
 	for _, rule := range role.Rules {
 		if len(rule.ResourceNames) != 0 {
 			continue
@@ -38,6 +45,52 @@ func TestControllerCanManageInitialConnectionTypes(t *testing.T) {
 	}
 }
 
+func TestControllerDCSRBACOnlyGrantsRequiredMutations(t *testing.T) {
+	role := loadManagerClusterRole(t, filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	permissions := map[string]map[string]bool{}
+	for _, rule := range role.Rules {
+		if len(rule.ResourceNames) != 0 {
+			continue
+		}
+		for _, group := range rule.APIGroups {
+			if group != "dataconnecthub.opendatahub.io" {
+				continue
+			}
+			for _, resource := range rule.Resources {
+				if permissions[resource] == nil {
+					permissions[resource] = map[string]bool{}
+				}
+				for _, verb := range rule.Verbs {
+					permissions[resource][verb] = true
+				}
+			}
+		}
+	}
+
+	for _, verb := range []string{verbGet, "list", "watch", "update"} {
+		if !permissions["dataconnectservices"][verb] {
+			t.Errorf("controller RBAC must allow %s on dataconnectservices", verb)
+		}
+	}
+	for _, verb := range []string{verbCreate, verbPatch, verbDelete} {
+		if permissions["dataconnectservices"][verb] {
+			t.Errorf("controller RBAC must not allow %s on dataconnectservices", verb)
+		}
+	}
+
+	if !permissions["dataconnectservices/status"]["update"] {
+		t.Error("controller RBAC must allow update on dataconnectservices/status")
+	}
+	for _, verb := range []string{verbGet, verbPatch} {
+		if permissions["dataconnectservices/status"][verb] {
+			t.Errorf("controller RBAC must not allow %s on dataconnectservices/status", verb)
+		}
+	}
+	if !permissions["dataconnectservices/finalizers"]["update"] {
+		t.Error("controller RBAC must allow update on dataconnectservices/finalizers")
+	}
+}
+
 // TestControllerSecretsRuleIsLeastPrivilege pins the secrets verbs of the
 // generated ClusterRole. get/list/watch/patch cover the migration watchers,
 // database-secret validation, and synced-annotation cleanup. create/patch/
@@ -48,8 +101,8 @@ func TestControllerCanManageInitialConnectionTypes(t *testing.T) {
 func TestControllerSecretsRuleIsLeastPrivilege(t *testing.T) {
 	rules := loadManagerClusterRole(t, filepath.Join("..", "..", "config", "rbac", "role.yaml")).Rules
 	want := map[string]bool{
-		"create": true, "delete": true, "get": true,
-		"list": true, "patch": true, "watch": true,
+		verbCreate: true, verbDelete: true, verbGet: true,
+		"list": true, verbPatch: true, "watch": true,
 	}
 	if got := secretsVerbs(rules); !reflect.DeepEqual(got, want) {
 		t.Errorf("controller secrets verbs = %v, want exactly %v", got, want)

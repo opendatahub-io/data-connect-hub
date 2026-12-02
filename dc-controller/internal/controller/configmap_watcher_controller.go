@@ -61,6 +61,8 @@ type ConfigMapWatcherReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;update;patch
 
 func (r *ConfigMapWatcherReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	capabilityCleanupFence.RLock()
+	defer capabilityCleanupFence.RUnlock()
 	log := logf.FromContext(ctx)
 
 	var cm corev1.ConfigMap

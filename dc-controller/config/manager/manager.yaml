@@ -7,6 +7,10 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: system
 ---
+# Pod-level runAsNonRoot is set below and inherited by the manager container.
+# TestControllerRunsAsNonRoot verifies every controller overlay; the scanner
+# does not recognize the nested pod securityContext in this Deployment.
+# nosemgrep: k8s-missing-security-context-runAsNonRoot
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -70,6 +74,9 @@ spec:
           name: health
           protocol: TCP
         env:
+        # Leave headroom for memory outside the Go runtime under the 256Mi limit.
+        - name: GOMEMLIMIT
+          value: 192MiB
         - name: CONTROLLER_NAMESPACE
           valueFrom:
             fieldRef:
@@ -103,10 +110,10 @@ spec:
         resources:
           limits:
             cpu: 500m
-            memory: 128Mi
+            memory: 256Mi
           requests:
             cpu: 10m
-            memory: 64Mi
+            memory: 128Mi
         volumeMounts: []
       volumes: []
       serviceAccountName: manager

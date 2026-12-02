@@ -125,4 +125,9 @@ func TestPlatformConfigOnlyEnqueuesSameNamespace(t *testing.T) {
 		{NamespacedName: client.ObjectKey{Name: managedName, Namespace: platformTestNamespace}},
 		{NamespacedName: client.ObjectKey{Name: "standalone", Namespace: otherNamespace}},
 	}, requests)
+
+	// Module-owned configuration establishes cluster-wide placement. Its
+	// creation/deletion must also revalidate applications in other namespaces.
+	requests = r.platformConfigToReconcile(ctx, applicationTestPlatformConfig(platformTestNamespace))
+	require.Len(t, requests, 3)
 }
