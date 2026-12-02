@@ -3,16 +3,31 @@ use k8s_openapi::api::authorization::v1::{ResourceAttributes, SubjectAccessRevie
 use kube::api::PostParams;
 use kube::{Api, Client};
 use moka::future::Cache;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use ossl::digest::{DigestAlg, OsslDigest};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-fn hash_token(token: &str) -> i64 {
-    let mut hasher = DefaultHasher::new();
-    token.hash(&mut hasher);
-    hasher.finish() as i64
+/// hash_token derives the token-cache key from a bearer token. The token is
+/// hashed rather than stored so the cache never retains raw credentials for
+/// the cache TTL, and SHA-256 is used because the key must be
+/// collision-resistant: two distinct tokens sharing a key would be served
+/// each other's TokenReview result. The digest is computed by the same
+/// process-wide OpenSSL library context rustls uses, so on a FIPS-mode host
+/// it is served by the validated FIPS provider rather than a statically
+/// linked Rust implementation.
+fn hash_token(token: &str) -> Result<[u8; 32], AuthError> {
+    let mut digest = OsslDigest::new(rustls_ossl::osslctx(), DigestAlg::Sha2_256, None)
+        .map_err(|e| AuthError::Internal(format!("initializing SHA-256 failed: {e}")))?;
+    digest
+        .update(token.as_bytes())
+        .map_err(|e| AuthError::Internal(format!("hashing token failed: {e}")))?;
+    let mut key = [0u8; 32];
+    digest
+        .finalize(&mut key)
+        .map_err(|e| AuthError::Internal(format!("finalizing token hash failed: {e}")))?;
+    Ok(key)
 }
 
 #[derive(Error, Debug, Clone)]
@@ -35,16 +50,24 @@ pub struct AuthInfo {
     pub groups: Vec<String>,
 }
 
+/// KubeAuthClient authenticates bearer tokens via TokenReview and authorizes
+/// requests via SubjectAccessReview, caching both for the configured TTL.
+/// Rejected tokens are cached too, so revocations may take up to the TTL to
+/// take effect.
 pub struct KubeAuthClient {
     client: Client,
     token_review_audiences: Vec<String>,
-    token_cache: Cache<i64, Result<AuthInfo, AuthError>>,
+    /// Keyed by a SHA-256 digest of the bearer token; both successful and
+    /// failed TokenReview results are cached.
+    token_cache: Cache<[u8; 32], Result<AuthInfo, AuthError>>,
     sar_cache: Cache<String, bool>,
 }
 
 const API_GROUP: &str = "dataconnecthub.opendatahub.io";
 
 impl KubeAuthClient {
+    /// new builds a client from an existing kube Client. `cache_ttl` bounds
+    /// how long authentication and authorization results are cached.
     pub fn new(client: Client, cache_ttl: Duration, token_review_audiences: Vec<String>) -> Self {
         Self {
             client,
@@ -54,16 +77,22 @@ impl KubeAuthClient {
         }
     }
 
+    /// try_default builds a client from the in-cluster or kubeconfig
+    /// environment.
     pub async fn try_default(cache_ttl: Duration, token_review_audiences: Vec<String>) -> Result<Self, kube::Error> {
         let client = Client::try_default().await?;
         Ok(Self::new(client, cache_ttl, token_review_audiences))
     }
 
+    /// authenticate resolves a bearer token to the authenticated user via
+    /// TokenReview, requiring a matching audience when audiences are
+    /// configured. Results, including rejections, are cached for the
+    /// configured TTL.
     pub async fn authenticate(&self, token: &str) -> Result<AuthInfo, AuthError> {
         let client = self.client.clone();
         let token_owned = token.to_string();
         let audiences = self.token_review_audiences.clone();
-        let cache_key = hash_token(token);
+        let cache_key = hash_token(token)?;
 
         self.token_cache
             .try_get_with(cache_key, async move {
@@ -424,5 +453,26 @@ mod tests {
         assert!(secret_key.starts_with("secret:"));
         assert!(resource_key.starts_with("resource:"));
         assert_ne!(secret_key, resource_key);
+    }
+
+    #[test]
+    fn token_cache_key_is_sha256_of_token() {
+        // Pinning the algorithm matters: a weaker or truncated digest would
+        // reintroduce token cache collisions, where one token would be
+        // served another token's TokenReview result.
+        assert_eq!(
+            super::hash_token("a").expect("OpenSSL SHA-256"),
+            [
+                0xca, 0x97, 0x81, 0x12, 0xca, 0x1b, 0xbd, 0xca, 0xfa, 0xc2, 0x31, 0xb3, 0x9a, 0x23, 0xdc, 0x4d, 0xa7,
+                0x86, 0xef, 0xf8, 0x14, 0x7c, 0x4e, 0x72, 0xb9, 0x80, 0x77, 0x85, 0xaf, 0xee, 0x48, 0xbb
+            ]
+        );
+    }
+
+    #[test]
+    fn token_cache_keys_differ_for_distinct_tokens() {
+        let first = super::hash_token("token-a").expect("OpenSSL SHA-256");
+        let second = super::hash_token("token-b").expect("OpenSSL SHA-256");
+        assert_ne!(first, second);
     }
 }

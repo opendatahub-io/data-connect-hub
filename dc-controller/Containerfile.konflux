@@ -22,6 +22,9 @@ RUN if [ -f /cachi2/cachi2.env ]; then . /cachi2/cachi2.env; fi && \
 FROM ${RUNTIME_BASE_IMAGE}
 WORKDIR /
 
+# Override inherited Go limits and leave headroom under the 256Mi deployment limit.
+ENV GOMEMLIMIT=192MiB
+
 COPY --from=builder --chown=root:root --chmod=0555 /workspace/manager .
 COPY config/ /manifests/
 

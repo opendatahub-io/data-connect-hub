@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -36,8 +37,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -131,6 +134,7 @@ var _ = Describe("DataConnectService Controller", func() {
 	}
 
 	cleanupOperatorResources := func() {
+		_ = k8sClient.Delete(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: applicationClaimName}})
 		var idcts dchv1alpha1.InitDataConnectionTypeList
 		if err := k8sClient.List(ctx, &idcts, client.InNamespace(targetNamespace)); err == nil {
 			for i := range idcts.Items {
@@ -182,6 +186,7 @@ var _ = Describe("DataConnectService Controller", func() {
 		ExpectWithOffset(1, k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: targetNamespace}, deploy)).To(Succeed())
 		deploy.Status.Replicas = *deploy.Spec.Replicas
 		deploy.Status.ReadyReplicas = *deploy.Spec.Replicas
+		deploy.Status.AvailableReplicas = *deploy.Spec.Replicas
 		deploy.Status.UpdatedReplicas = *deploy.Spec.Replicas
 		deploy.Status.ObservedGeneration = deploy.Generation
 		ExpectWithOffset(1, k8sClient.Status().Update(ctx, deploy)).To(Succeed())
@@ -342,6 +347,107 @@ var _ = Describe("DataConnectService Controller", func() {
 			}
 			Expect(ready).NotTo(BeNil())
 			Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+		})
+
+		It("should report loss of deployment health and recover without a spec change", func() {
+			reconcileUntilReady()
+			var deployment appsv1.Deployment
+			key := types.NamespacedName{Name: np + nameRestService, Namespace: targetNamespace}
+			Expect(k8sClient.Get(ctx, key, &deployment)).To(Succeed())
+			deployment.Status.ReadyReplicas = 0
+			deployment.Status.AvailableReplicas = 0
+			Expect(k8sClient.Status().Update(ctx, &deployment)).To(Succeed())
+
+			_, err := reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
+			Expect(err).NotTo(HaveOccurred())
+			var cr dchv1alpha1.DataConnectService
+			Expect(k8sClient.Get(ctx, crKey, &cr)).To(Succeed())
+			Expect(cr.Status.Phase).To(Equal("Error"))
+			Expect(cr.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", conditionTypeReady), HaveField("Status", metav1.ConditionFalse),
+				HaveField("Reason", "WaitingForDeployments"))))
+			Expect(cr.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", conditionTypeDegraded), HaveField("Status", metav1.ConditionTrue))))
+
+			simulateDeploymentReady(key.Name)
+			_, err = reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, crKey, &cr)).To(Succeed())
+			Expect(cr.Status.Phase).To(Equal("Ready"))
+			Expect(cr.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", conditionTypeDegraded), HaveField("Status", metav1.ConditionFalse))))
+		})
+
+		It("should reconcile deployment health events without waiting for the periodic resync", func() {
+			reconcileUntilReady()
+			manager, err := ctrl.NewManager(cfg, ctrl.Options{
+				Scheme: k8sClient.Scheme(), Metrics: metricsserver.Options{BindAddress: "0"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			r := reconciler()
+			r.Client = manager.GetClient()
+			r.APIReader = manager.GetAPIReader()
+			Expect(r.SetupWithManager(manager)).To(Succeed())
+			managerCtx, stop := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() { done <- manager.Start(managerCtx) }()
+			defer func() {
+				stop()
+				Eventually(done, 10*time.Second).Should(Receive(BeNil()))
+			}()
+			Expect(manager.GetCache().WaitForCacheSync(managerCtx)).To(BeTrue())
+
+			var deployment appsv1.Deployment
+			key := client.ObjectKey{Name: flightResourceName, Namespace: targetNamespace}
+			Expect(k8sClient.Get(ctx, key, &deployment)).To(Succeed())
+			deployment.Status.ReadyReplicas = 0
+			deployment.Status.AvailableReplicas = 0
+			Expect(k8sClient.Status().Update(ctx, &deployment)).To(Succeed())
+			Eventually(func() string {
+				var cr dchv1alpha1.DataConnectService
+				Expect(k8sClient.Get(ctx, crKey, &cr)).To(Succeed())
+				return cr.Status.Phase
+			}, 5*time.Second, 100*time.Millisecond).Should(Equal("Error"))
+
+			simulateDeploymentReady(key.Name)
+			Eventually(func() string {
+				var cr dchv1alpha1.DataConnectService
+				Expect(k8sClient.Get(ctx, crKey, &cr)).To(Succeed())
+				return cr.Status.Phase
+			}, 5*time.Second, 100*time.Millisecond).Should(Equal("Ready"))
+		})
+
+		It("should reject a second instance without changing shared RBAC or cleaning up the active instance", func() {
+			reconcileUntilReady()
+			var role rbacv1.ClusterRole
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: np + "read"}, &role)).To(Succeed())
+			originalVersion := role.ResourceVersion
+			other := &dchv1alpha1.DataConnectService{ObjectMeta: metav1.ObjectMeta{Name: "another-instance", Namespace: targetNamespace}}
+			Expect(k8sClient.Create(ctx, other)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, other) })
+			_, err := reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(other)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), other)).To(Succeed())
+			Expect(other.Finalizers).NotTo(ContainElement(finalizerName))
+			Expect(other.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", conditionTypeReady), HaveField("Status", metav1.ConditionFalse),
+				HaveField("Reason", "MultipleInstancesNotSupported"))))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&role), &role)).To(Succeed())
+			Expect(role.ResourceVersion).To(Equal(originalVersion))
+
+			// An older controller may already have put a finalizer on a rejected
+			// CR. Deleting it must not sweep built-in types or shared RBAC.
+			controllerutil.AddFinalizer(other, finalizerName)
+			Expect(k8sClient.Update(ctx, other)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, other)).To(Succeed())
+			_, err = reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(other)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&role), &role)).To(Succeed())
+			var types dchv1alpha1.InitDataConnectionTypeList
+			Expect(k8sClient.List(ctx, &types, client.InNamespace(targetNamespace))).To(Succeed())
+			Expect(types.Items).NotTo(BeEmpty())
+			var claim rbacv1.ClusterRole
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: applicationClaimName}, &claim)).To(Succeed())
 		})
 
 		It("should set the CR as controller owner of created InitDataConnectionTypes", func() {
@@ -839,6 +945,8 @@ var _ = Describe("DataConnectService Controller", func() {
 			Expect(errors.IsNotFound(err)).To(BeTrue())
 			Expect(k8sClient.List(ctx, &idcts, client.InNamespace(targetNamespace))).To(Succeed())
 			Expect(idcts.Items).To(BeEmpty())
+			err = k8sClient.Get(ctx, client.ObjectKey{Name: applicationClaimName}, &rbacv1.ClusterRole{})
+			Expect(errors.IsNotFound(err)).To(BeTrue())
 		})
 
 		It("should keep the finalizer when InitDataConnectionType deletion fails", func() {
@@ -856,6 +964,7 @@ var _ = Describe("DataConnectService Controller", func() {
 
 			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
 			Expect(controllerutil.ContainsFinalizer(cr, finalizerName)).To(BeTrue())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: applicationClaimName}, &rbacv1.ClusterRole{})).To(Succeed())
 		})
 	})
 
