@@ -182,6 +182,25 @@ async fn read_ca_cert(config: &ServerConfig) -> Result<Option<Vec<u8>>, anyhow::
     }
 }
 
+/// cors_policy returns the CORS policy applied to every route.
+///
+/// The policy is deliberately wildcard-open. Authentication is enforced by
+/// kube-rbac-proxy in front of the service, not by CORS, and browsers never
+/// auto-attach the proxy's bearer tokens to cross-site requests, so hostile
+/// JavaScript cannot make an authenticated call regardless. send_wildcard
+/// without supports_credentials is the credential-proof variant: browsers
+/// refuse credentialed responses when Access-Control-Allow-Origin is `*`.
+/// The one proxy-unauthenticated route, /health, returns only a static
+/// string. Restricting origins is not practical because browser clients
+/// reach the service through gateway hostnames that differ per cluster.
+fn cors_policy() -> Cors {
+    Cors::default()
+        .allow_any_origin()
+        .send_wildcard()
+        .allow_any_method()
+        .allow_any_header()
+}
+
 #[actix_web::main]
 async fn main() -> Result<()> {
     let crypto_status = fips_utils::install_crypto_provider()?;
@@ -257,11 +276,7 @@ async fn main() -> Result<()> {
 
     let server = HttpServer::new(move || {
         let service = service.clone();
-        let cors = Cors::default()
-            .allow_any_origin()
-            .send_wildcard()
-            .allow_any_method()
-            .allow_any_header();
+        let cors = cors_policy();
 
         App::new()
             .wrap(cors)
@@ -293,7 +308,8 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_db_url, redact_sensitive_fields};
+    use super::{cors_policy, redact_db_url, redact_sensitive_fields};
+    use actix_web::{App, HttpResponse, web};
 
     #[test]
     fn test_redact_sensitive_fields_masks_nested_secrets() {
@@ -367,5 +383,37 @@ mod tests {
             redact_db_url("postgresql://user:pass@host:5432/db?a:b@c"),
             "postgresql://user:***@host:5432/db?a:b@c"
         );
+    }
+
+    #[actix_web::test]
+    async fn cors_policy_is_credential_proof() {
+        // The wildcard policy is safe only without credentials: browsers
+        // refuse credentialed responses when Access-Control-Allow-Origin is
+        // `*`. Pin both headers so a future supports_credentials() addition
+        // or policy change fails here instead of shipping silently.
+        let app = actix_web::test::init_service(
+            App::new()
+                .wrap(cors_policy())
+                .route("/health", web::get().to(|| async { HttpResponse::Ok().finish() })),
+        )
+        .await;
+
+        let preflight = actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::OPTIONS)
+            .uri("/health")
+            .insert_header(("Origin", "https://evil.example"))
+            .insert_header(("Access-Control-Request-Method", "GET"))
+            .to_request();
+
+        let response = actix_web::test::call_service(&app, preflight).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("*")
+        );
+        assert!(response.headers().get("access-control-allow-credentials").is_none());
     }
 }
