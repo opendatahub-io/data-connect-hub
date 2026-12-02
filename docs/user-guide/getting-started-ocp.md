@@ -21,7 +21,7 @@ Do not create a duplicate CNPG subscription if it is already installed. Keep cre
 
 ## 1. Enable the Data capabilities
 
-Run commands in order and stop on errors. Keep these variables in the same shell session. If DCH already uses a custom infrastructure namespace, use that namespace instead; do not move a Managed application.
+Run commands in order and stop on errors. Keep these variables in the same shell session. RHOAI defaults the DCH infrastructure namespace to `redhat-dch-infra` when it is omitted from the DSC. If DCH already uses a custom infrastructure namespace, set `DCH_NAMESPACE` to that namespace instead. To use a different namespace for a new or Removed capability, set it in the DSC before enabling DCH; do not move a Managed application.
 
 ```sh
 export DCH_NAMESPACE=redhat-dch-infra
@@ -34,13 +34,14 @@ export WORK_DIR="$(mktemp -d)"
 On an existing DSC, enable Feature Store, Data Registry and DCH without replacing other component settings:
 
 ```sh
-oc patch dsc default-dsc --type=merge -p "$(jq -n --arg ns "$DCH_NAMESPACE" '{spec:{components:{data:{featureStore:{managementState:"Managed"},dataRegistry:{managementState:"Managed"},dataConnectHub:{managementState:"Managed",namespace:$ns}}}}}')"
+oc patch dsc default-dsc --type=merge \
+  -p '{"spec":{"components":{"data":{"featureStore":{"managementState":"Managed"},"dataRegistry":{"managementState":"Managed"},"dataConnectHub":{"managementState":"Managed"}}}}}'
 ```
 
 If no DSC exists, create this minimal configuration instead:
 
 ```sh
-oc create -f - <<YAML
+oc create -f - <<'YAML'
 apiVersion: datasciencecluster.opendatahub.io/v3
 kind: DataScienceCluster
 metadata:
@@ -54,7 +55,6 @@ spec:
         managementState: Managed
       dataConnectHub:
         managementState: Managed
-        namespace: ${DCH_NAMESPACE}
 YAML
 ```
 
@@ -195,6 +195,17 @@ oc get pods -n "$DCH_NAMESPACE"
 
 Healthy baseline: all three capabilities Managed, DataReady=True, DCS Ready=True and Degraded=False, with observed generations current. Database/application failures are reported on the DCS; DataReady can remain True while the controllers are healthy.
 
+Changes to `dch-database-config` do not trigger an immediate workload rollout. If REST or Flight has not picked up updated database settings, a platform administrator can restart the workloads and check their rollouts and DCS status:
+
+```sh
+oc rollout restart deployment/dch-rest-service \
+  deployment/dch-default-dataconnectservice-flight -n "$DCH_NAMESPACE"
+oc rollout status deployment/dch-rest-service -n "$DCH_NAMESPACE" --timeout=5m
+oc rollout status deployment/dch-default-dataconnectservice-flight -n "$DCH_NAMESPACE" --timeout=5m
+oc wait --for=condition=Ready dataconnectservice/default-dataconnectservice \
+  -n "$DCH_NAMESPACE" --timeout=5m
+```
+
 ## 5. Configure a tenant and sample data source
 
 A tenant is a namespace whose users share DCH connections. Use a fresh namespace for this example; if `dch-tenant-a` already contains data, choose another name.
@@ -203,6 +214,8 @@ A tenant is a namespace whose users share DCH connections. Use a fresh namespace
 export TENANT_NAMESPACE=dch-tenant-a
 oc create namespace "$TENANT_NAMESPACE"
 oc label namespace "$TENANT_NAMESPACE" dataconnecthub.opendatahub.io/tenant=true
+oc wait --for=create rolebinding/dch-rest-service-secret-access \
+  -n "$TENANT_NAMESPACE" --timeout=2m
 oc get rolebinding dch-rest-service-secret-access -n "$TENANT_NAMESPACE"
 ```
 
