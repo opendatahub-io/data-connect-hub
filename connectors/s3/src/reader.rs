@@ -34,8 +34,9 @@ impl S3AsyncFileReader {
         Self { client, key }
     }
 
-    /// Carries the [`ConnectorError`] through Parquet's error type so the
-    /// actionable S3 message survives; `format_readers` unwraps it again.
+    /// Carries the [`ConnectorError`](commons::api::errors::ConnectorError)
+    /// through Parquet's error type so the actionable S3 message survives;
+    /// `format_readers` unwraps it again.
     async fn fetch(&self, range: ByteRange) -> parquet::errors::Result<Bytes> {
         self.client
             .get_range(&self.key, range)
