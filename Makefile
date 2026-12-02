@@ -152,7 +152,7 @@ test-integration:
 # unit stubs do not verify signatures and so cannot catch a bad one.
 test-s3-live:
 	hack/run-s3-test-backend.sh up
-	set -a; eval "$$(hack/run-s3-test-backend.sh env)"; set +a; \
+	hack/run-s3-test-backend.sh run \
 		cargo test -p s3-connector --test live_s3_test -- --ignored $(_NOCAPTURE)
 
 test-s3-live-down:

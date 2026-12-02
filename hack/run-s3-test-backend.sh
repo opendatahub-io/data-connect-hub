@@ -7,12 +7,15 @@
 # that rejects bad ones can tell a correct signature from a well-formed one.
 #
 # Usage:
-#   hack/run-s3-test-backend.sh up      # start and seed, print the exports
-#   hack/run-s3-test-backend.sh down    # remove the container and network
+#   hack/run-s3-test-backend.sh up           # start and seed the backend
+#   hack/run-s3-test-backend.sh run CMD...   # run CMD with the env set
+#   hack/run-s3-test-backend.sh env          # print the exports
+#   hack/run-s3-test-backend.sh down         # remove container and network
 #
-# Then:
-#   eval "$(hack/run-s3-test-backend.sh env)"
-#   cargo test -p s3-connector --test live_s3_test
+# For example:
+#   hack/run-s3-test-backend.sh up
+#   hack/run-s3-test-backend.sh run cargo test -p s3-connector \
+#       --test live_s3_test -- --ignored
 
 set -euo pipefail
 
@@ -92,19 +95,32 @@ i=0; while [ $i -lt 1001 ]; do echo x > /tmp/pages/obj-$(printf %05d $i).csv; i=
 aws $E s3 sync /tmp/pages s3://'"${BUCKET}"'/pages/ >/dev/null
 ' >&2
 
-    echo "ready. run:" >&2
-    print_env
+    echo "ready." >&2
     ;;
 down)
     "$RUNTIME" rm -f "$CONTAINER" >/dev/null 2>&1 || true
     "$RUNTIME" network rm "$NETWORK" >/dev/null 2>&1 || true
     echo "removed" >&2
     ;;
+run)
+    shift
+    if [[ $# -eq 0 ]]; then
+        echo "usage: $0 run COMMAND [ARGS...]" >&2
+        exit 1
+    fi
+    # Exported, then exec'd with the command as arguments, so no part of
+    # this is re-parsed as shell.
+    export DCH_S3_TEST_ENDPOINT="http://127.0.0.1:${PORT}"
+    export DCH_S3_TEST_BUCKET="$BUCKET"
+    export DCH_S3_TEST_ACCESS_KEY="$ACCESS_KEY"
+    export DCH_S3_TEST_SECRET_KEY="$SECRET_KEY"
+    exec "$@"
+    ;;
 env)
     print_env
     ;;
 *)
-    echo "usage: $0 {up|down|env}" >&2
+    echo "usage: $0 {up|run|env|down}" >&2
     exit 1
     ;;
 esac

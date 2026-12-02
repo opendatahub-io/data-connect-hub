@@ -412,11 +412,8 @@ mod tests {
     fn make_credentials() -> HashMap<String, String> {
         HashMap::from([
             (KEY_BUCKET.to_string(), "test-bucket".to_string()),
-            (KEY_ACCESS_KEY_ID.to_string(), "AKIAIOSFODNN7EXAMPLE".to_string()),
-            (
-                KEY_SECRET_ACCESS_KEY.to_string(),
-                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-            ),
+            (KEY_ACCESS_KEY_ID.to_string(), "test-access-key".to_string()),
+            (KEY_SECRET_ACCESS_KEY.to_string(), "test-secret-key".to_string()),
             (KEY_REGION.to_string(), "us-east-1".to_string()),
         ])
     }
