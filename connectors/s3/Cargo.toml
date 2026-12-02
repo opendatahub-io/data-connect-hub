@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
-commons = { workspace = true }
+commons = { workspace = true, features = ["reqwest"] }
 format-readers = { workspace = true, features = ["opendal"] }
 arrow = { workspace = true }
 tokio = { workspace = true }
@@ -25,6 +25,9 @@ reqwest-opendal = { workspace = true }
 fips-utils = { workspace = true }
 chrono = { workspace = true }
 url = { workspace = true }
+reqwest = { workspace = true }
+quick-xml = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 opendal = { workspace = true, features = ["services-fs"] }
