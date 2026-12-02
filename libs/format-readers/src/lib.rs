@@ -16,7 +16,9 @@ use opendal::Reader;
 pub use csv::{read_csv_batches_bytes, read_csv_schema_bytes};
 pub use json::{read_json_batches, read_json_schema};
 pub use jsonl::{read_jsonl_batches_bytes, read_jsonl_schema_bytes};
-pub use parquet::{read_parquet_batches_bytes, read_parquet_schema_bytes};
+pub use parquet::{
+    read_parquet_batches_bytes, read_parquet_batches_from, read_parquet_schema_bytes, read_parquet_schema_from,
+};
 
 #[cfg(feature = "opendal")]
 pub use csv::{read_csv_batches, read_csv_schema};

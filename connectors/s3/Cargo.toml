@@ -28,6 +28,7 @@ url = { workspace = true }
 reqwest = { workspace = true }
 quick-xml = { workspace = true }
 serde = { workspace = true }
+parquet = { workspace = true }
 
 [dev-dependencies]
 opendal = { workspace = true, features = ["services-fs"] }

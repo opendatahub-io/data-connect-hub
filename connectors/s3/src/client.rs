@@ -101,6 +101,16 @@ impl S3Client {
             .await
     }
 
+    /// Reads a byte range in full. Parquet needs the bytes in hand rather
+    /// than as a stream, since it seeks around the file.
+    pub async fn get_range(&self, key: &str, range: ByteRange) -> Result<bytes::Bytes, ConnectorError> {
+        let response = self.get(key, Some(range)).await?;
+        response.bytes().await.map_err(|e| {
+            tracing::error!(path = key, error = %e, "failed to read the S3 response body");
+            ConnectorError::IOError(format!("Failed to read '{key}'"))
+        })
+    }
+
     /// Every key under `prefix`, following continuation tokens to the end.
     /// Listing is recursive: no delimiter is sent, so keys are returned flat
     /// rather than rolled up into common prefixes.
@@ -239,21 +249,29 @@ impl<'a> ErrorContext<'a> {
 
 /// A byte range for a partial read, as `Range: bytes=…`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ByteRange {
-    pub start: u64,
-    /// Inclusive end. `None` reads to the end of the object.
-    pub end: Option<u64>,
+pub enum ByteRange {
+    /// `bytes=start-end`, with an inclusive end. `None` reads to the end of
+    /// the object.
+    Offset { start: u64, end: Option<u64> },
+    /// `bytes=-n`, the last `n` bytes. Reading a Parquet footer without
+    /// knowing the object length needs this form.
+    Suffix(u64),
 }
 
 impl ByteRange {
     pub fn new(start: u64, end: Option<u64>) -> Self {
-        Self { start, end }
+        Self::Offset { start, end }
+    }
+
+    pub fn suffix(length: u64) -> Self {
+        Self::Suffix(length)
     }
 
     fn to_header(self) -> String {
-        match self.end {
-            Some(end) => format!("bytes={}-{end}", self.start),
-            None => format!("bytes={}-", self.start),
+        match self {
+            Self::Suffix(length) => format!("bytes=-{length}"),
+            Self::Offset { start, end: Some(end) } => format!("bytes={start}-{end}"),
+            Self::Offset { start, end: None } => format!("bytes={start}-"),
         }
     }
 }

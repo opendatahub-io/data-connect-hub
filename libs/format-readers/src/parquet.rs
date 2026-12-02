@@ -141,6 +141,11 @@ fn map_parquet_error(e: ParquetError, context: &str) -> ConnectorError {
     // Parquet reads through an `AsyncFileReader`, so a storage failure reaches
     // here wrapped as `External`. Unwrapping it keeps the actionable S3
     // message instead of reporting every refusal as a generic IO error.
+    if let ParquetError::External(inner) = &e
+        && let Some(connector_err) = inner.downcast_ref::<ConnectorError>()
+    {
+        return connector_err.clone();
+    }
     #[cfg(feature = "opendal")]
     if let ParquetError::External(inner) = &e
         && let Some(opendal_err) = inner.downcast_ref::<opendal::Error>()
@@ -160,6 +165,17 @@ pub async fn read_parquet_schema_bytes(data: Bytes) -> Result<Schema, ConnectorE
     parquet_schema(BytesAsyncReader::new(data)).await
 }
 
+/// Read a Parquet schema through any random-access reader.
+///
+/// Connectors that fetch byte ranges themselves — object storage over plain
+/// HTTP, for instance — supply their own [`AsyncFileReader`] here rather than
+/// buffering the whole object to use [`read_parquet_schema_bytes`].
+pub async fn read_parquet_schema_from<R: AsyncFileReader + Unpin + Send + 'static>(
+    reader: R,
+) -> Result<Schema, ConnectorError> {
+    parquet_schema(reader).await
+}
+
 async fn parquet_schema<R: AsyncFileReader + Unpin + Send + 'static>(reader: R) -> Result<Schema, ConnectorError> {
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
@@ -175,6 +191,15 @@ pub async fn read_parquet_batches(reader: Reader, batch_size: usize) -> QueryOut
 /// Decode Parquet record batches from a response already held in memory.
 pub async fn read_parquet_batches_bytes(data: Bytes, batch_size: usize) -> QueryOutput {
     parquet_batches(BytesAsyncReader::new(data), batch_size).await
+}
+
+/// Decode Parquet record batches through any random-access reader. The
+/// counterpart to [`read_parquet_schema_from`].
+pub async fn read_parquet_batches_from<R: AsyncFileReader + Unpin + Send + 'static>(
+    reader: R,
+    batch_size: usize,
+) -> QueryOutput {
+    parquet_batches(reader, batch_size).await
 }
 
 async fn parquet_batches<R: AsyncFileReader + Unpin + Send + 'static>(reader: R, batch_size: usize) -> QueryOutput {
