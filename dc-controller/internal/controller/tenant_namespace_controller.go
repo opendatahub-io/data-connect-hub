@@ -109,6 +109,8 @@ type TenantNamespaceReconciler struct {
 // Reconcile ensures the tenant-local RoleBinding matches the namespace's
 // tenant label and the live DataConnectService instance.
 func (r *TenantNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	capabilityCleanupFence.RLock()
+	defer capabilityCleanupFence.RUnlock()
 	var ns corev1.Namespace
 	if err := r.Get(ctx, client.ObjectKey{Name: req.Name}, &ns); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -117,7 +119,11 @@ func (r *TenantNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	cr, found, err := firstDataConnectService(ctx, r.Client)
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	cr, found, err := firstDataConnectService(ctx, reader)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -289,7 +295,11 @@ func (r *DataConnectServiceReconciler) deleteTenantRoleBindings(ctx context.Cont
 	log := logf.FromContext(ctx)
 
 	var bindings rbacv1.RoleBindingList
-	if err := r.APIReader.List(ctx, &bindings, client.MatchingLabels{labelManagedBy: managedByDCHService}); err != nil {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.List(ctx, &bindings, client.MatchingLabels{labelManagedBy: managedByDCHService}); err != nil {
 		return fmt.Errorf("listing DCH RoleBindings for cleanup: %w", err)
 	}
 
@@ -307,21 +317,19 @@ func (r *DataConnectServiceReconciler) deleteTenantRoleBindings(ctx context.Cont
 	return cleanupErr
 }
 
-// firstDataConnectService returns the first DataConnectService that is not
+// firstDataConnectService returns the selected DataConnectService unless it is
 // being deleted. DCH runs one service instance per cluster; the tenant
 // reconciler only grants permissions while a live instance exists.
 func firstDataConnectService(ctx context.Context, reader client.Reader) (*dchv1alpha1.DataConnectService, bool, error) {
-	var list dchv1alpha1.DataConnectServiceList
-	if err := reader.List(ctx, &list); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, false, nil
-		}
+	if disabled, err := capabilityDisabled(ctx, reader); disabled || err != nil {
 		return nil, false, err
 	}
-	for i := range list.Items {
-		if list.Items[i].DeletionTimestamp.IsZero() {
-			return &list.Items[i], true, nil
-		}
+	selection, err := selectDataConnectService(ctx, reader)
+	if err != nil {
+		return nil, false, err
+	}
+	if selection.Service != nil && selection.Service.DeletionTimestamp.IsZero() {
+		return selection.Service, true, nil
 	}
 	return nil, false, nil
 }

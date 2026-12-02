@@ -216,7 +216,7 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	restURLResolver := controller.NewRestServiceURLResolver(mgr.GetClient())
+	restURLResolver := controller.NewRestServiceURLResolver(mgr.GetAPIReader())
 
 	globalNamespaceConfig, err := controller.NewGlobalNamespaceConfig(controller.PlatformAuthCRDAvailable(cfg))
 	if err != nil {
@@ -289,8 +289,9 @@ func main() {
 
 	if globalNamespaceConfig.Enabled {
 		if err := (&controller.GlobalNamespaceReconciler{
-			Client: mgr.GetClient(),
-			Config: globalNamespaceConfig,
+			APIReader: mgr.GetAPIReader(),
+			Client:    mgr.GetClient(),
+			Config:    globalNamespaceConfig,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create controller", "controller", "globalnamespace")
 			os.Exit(1)

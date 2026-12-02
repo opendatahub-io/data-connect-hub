@@ -55,6 +55,8 @@ type SecretWatcherReconciler struct {
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;patch
 
 func (r *SecretWatcherReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	capabilityCleanupFence.RLock()
+	defer capabilityCleanupFence.RUnlock()
 	log := logf.FromContext(ctx)
 
 	var secret corev1.Secret
