@@ -147,6 +147,8 @@ kubectl create rolebinding team-alpha-analysts-data-access \
 
 To grant every ServiceAccount in a namespace, such as workbenches or pipelines running in `team-alpha`, use the group `system:serviceaccounts:team-alpha`.
 
+Group names must not contain the `|` character. kube-rbac-proxy joins the caller's group names in the `x-remote-groups` header separated by `|`, and the REST service splits that header on the same separator, so a group name containing `|` is indistinguishable from several groups. If your identity provider lets users create and name groups, a user in a group named `oidc:x|secret-readers` would be reviewed as a member of `secret-readers`. Keep `|` out of group names in your identity provider.
+
 The export endpoint (`PUT /connections/{id}/exports/secrets/{secret_name}`) requires the caller to have `create` access to Secrets in the tenant namespace. Bind the predefined `dch-secret-export` ClusterRole:
 
 ```bash
