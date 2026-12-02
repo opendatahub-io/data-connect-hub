@@ -201,6 +201,49 @@ mod tests {
             .expect("authorization header")
     }
 
+    /// Known-answer test from the AWS documentation, "GET Bucket (List
+    /// Objects)" under Signature Version 4 signing examples.
+    ///
+    /// This is the vector that matters most for this connector: every
+    /// listing, pagination and connection check signs a canonical query
+    /// string, and nothing else proves that construction is right. The stub
+    /// servers in the test suite do not verify signatures, so without a
+    /// published answer here a wrong query canonicalization would pass every
+    /// other test and fail against every real endpoint.
+    #[test]
+    fn list_objects_matches_aws_published_signature() {
+        let url = Url::parse("https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J").unwrap();
+
+        // Asserted separately from the signature: this form is unambiguous in
+        // the specification, so a mismatch here localises the fault to query
+        // canonicalization rather than to the signing key or the digest.
+        assert_eq!(canonical_query_string(&url), "max-keys=2&prefix=J");
+
+        let signed = example_signer()
+            .sign(Request {
+                method: "GET",
+                url: &url,
+                headers: &[],
+                payload_hash: EMPTY_PAYLOAD_SHA256,
+                timestamp: example_timestamp(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            authorization(&signed),
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
+             SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
+             Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        );
+    }
+
+    /// A parameter with no value canonicalises as `name=`, not as `name`.
+    #[test]
+    fn canonical_query_string_keeps_valueless_parameters() {
+        let url = Url::parse("https://b.s3.amazonaws.com/?acl").unwrap();
+        assert_eq!(canonical_query_string(&url), "acl=");
+    }
+
     /// Known-answer test from the AWS documentation, "GET Object" under
     /// Signature Version 4 signing examples. The expected signature is
     /// published by AWS, so this pins canonicalization end to end rather than
