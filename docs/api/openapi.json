@@ -429,7 +429,7 @@
       "post": {
         "operationId": "testCredentials",
         "summary": "Test credentials against a data source",
-        "description": "Tests the provided credentials by attempting to connect to the data source without creating any resources. You can use `/test/credentials` to test the credentials first. Once the test is successful, you can use `/connections` to create a connection.\n",
+        "description": "Tests the provided credentials by attempting to connect to the data source without creating any resources. You can use `/test/credentials` to test the credentials first. Once the test is successful, you can use `/connections` to create a connection. Returns `502` with `connection_check_failed` when the data source cannot be reached or rejects the credentials.\n",
         "tags": [
           "test"
         ],
@@ -458,6 +458,9 @@
           },
           "422": {
             "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
           }
         }
       }
