@@ -102,16 +102,16 @@ spec:
         requestTimeout: 5m
 ```
 
-Omitting the settings leaves the connector on the 30-second defaults.
+Omitting `requestTimeout` leaves the connector on the 30-second default.
 
-> **Caution**: these limits are session defaults applied by the connector. A database role can lower or raise its own `statement_timeout` within a session, so treat them as guardrails against accidental resource exhaustion rather than a hard security boundary. For limits a session cannot override, enforce `statement_timeout` at the role level on the PostgreSQL server — see [Credential least privilege](#5-credential-least-privilege).
+> **Caution**: this limit is a session default applied by the connector. A database role can lower, raise, or disable its own `statement_timeout` within a session, so treat it as a guardrail against accidental resource exhaustion rather than a hard security boundary. A hard maximum requires an independent enforcement mechanism outside the client session.
 
 # 5. Credential least privilege
 
 Data Connect Hub executes queries verbatim under the database role stored in the connection's credentials; it does not parse, rewrite, or restrict them beyond the timeouts above. For PostgreSQL connections this means:
 
 - **Reads are bounded by the database role.** Anyone who can query a connection through Data Connect Hub can read exactly what that connection's role can read. Grant the role `SELECT` only on the schemas and tables the connection is meant to expose.
-- **Writes are rejected.** Queries run inside a read-only transaction, so `INSERT`, `UPDATE`, `DELETE`, and DDL fail regardless of the role's privileges. Non-transactional side effects (for example `pg_sleep` or functions that reach other systems) are not blocked by read-only mode.
+- **Writes to non-temporary tables are rejected.** Queries run inside a read-only transaction, so `INSERT`, `UPDATE`, `DELETE`, and DDL affecting non-temporary tables fail regardless of the role's privileges. PostgreSQL may permit modifications to existing temporary tables in a read-only transaction. Non-transactional side effects (for example `pg_sleep` or functions that reach other systems) are not blocked by read-only mode.
 - **Avoid privileged roles.** A connection whose credentials have `SUPERUSER` — or otherwise access to system catalogs such as `pg_authid` — exposes that data to everyone who can query the connection. Provision a dedicated role per connection, without `SUPERUSER`, `CREATEROLE`, or ownership of the tables it reads.
 
 Recommended role setup:
@@ -120,6 +120,8 @@ Recommended role setup:
 CREATE ROLE dch_reader LOGIN;
 GRANT USAGE ON SCHEMA my_schema TO dch_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA my_schema TO dch_reader;
-ALTER DEFAULT PRIVILEGES IN SCHEMA my_schema GRANT SELECT ON TABLES TO dch_reader;
-ALTER ROLE dch_reader SET statement_timeout = '5min';  -- server-enforced; the session cannot raise it
+ALTER DEFAULT PRIVILEGES FOR ROLE app_owner IN SCHEMA my_schema
+GRANT SELECT ON TABLES TO dch_reader;
+-- Repeat with FOR ROLE for each role that creates tables in this schema.
+ALTER ROLE dch_reader SET statement_timeout = '5min';  -- session default, not a maximum
 ```
