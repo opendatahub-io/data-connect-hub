@@ -65,5 +65,5 @@ class TestDisabledConnector:
         assert binary_error.value.status_code == 500
         error_body = json.loads(binary_error.value.body)
         assert error_body["code"] == "flight_service_error"
-        assert error_body["message"] == "connector configuration error"
+        assert error_body["message"] == "The Flight service request failed"
         assert disabled_connector not in error_body["message"]
