@@ -112,6 +112,27 @@ mod tests {
     }
 
     #[test]
+    fn auth_header_fields_enabled_in_proxy_deployment() {
+        // resolve_identity trusts x-remote-user and x-remote-groups only
+        // because the proxy overwrites both on every authenticated request,
+        // which --auth-header-fields-enabled turns on. Without the flag the
+        // proxy stops injecting the headers and client-sent values reach the
+        // service unmodified.
+        const DEPLOYMENT: &str = include_str!("../../../config/base/rest-service/deployment.yaml");
+        const FLAG: &str = "--auth-header-fields-enabled";
+
+        let count = DEPLOYMENT
+            .lines()
+            .filter(|line| line.trim().trim_start_matches("- ").trim_matches('"') == FLAG)
+            .count();
+
+        assert_eq!(
+            count, 1,
+            "{FLAG} must be set exactly once in the rest-service deployment",
+        );
+    }
+
+    #[test]
     fn resolve_identity_uses_remote_user() {
         assert_eq!(
             resolve_identity(Some("proxy-user"), None),

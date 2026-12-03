@@ -1,6 +1,7 @@
 //! Test-only helpers shared by DCH crates. Depend on this crate only from
 //! `[dev-dependencies]`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
@@ -90,9 +91,65 @@ fn new_ca(common_name: &str) -> (rcgen::Certificate, KeyPair) {
     (cert, key)
 }
 
-/// Read one HTTP/1.1 request, including a `content-length` body, so the
-/// response is not cut off by a reset from unread request bytes.
-async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<()> {
+/// A canned response served by [`spawn_http_server`].
+#[derive(Clone)]
+pub struct CannedHttpResponse {
+    pub status: u16,
+    /// Response headers, for example `("content-length", "21")`. Omit
+    /// `content-length` to serve a body of unknown length that ends when the
+    /// server closes the connection.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Start a plain-HTTP server on `127.0.0.1` serving the given canned responses
+/// by request path. Every request receives a clone of the response registered
+/// for its path; unknown paths get `404 Not Found`. `HEAD` requests receive the
+/// headers without the body. Each connection is closed after one response.
+pub async fn spawn_http_server(responses: HashMap<String, CannedHttpResponse>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+    let addr = listener.local_addr().expect("test server address");
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let responses = responses.clone();
+            tokio::spawn(async move {
+                let Ok((method, path)) = read_request_line(&mut tcp).await else {
+                    return;
+                };
+                let lookup_path = path.trim_start_matches('/').to_string();
+                let response = responses.get(&lookup_path).cloned().unwrap_or(CannedHttpResponse {
+                    status: 404,
+                    headers: vec![("content-length".to_string(), "0".to_string())],
+                    body: Vec::new(),
+                });
+                let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason(response.status));
+                for (name, value) in &response.headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("connection: close\r\n\r\n");
+                if tcp.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                if method != "HEAD" && !response.body.is_empty() {
+                    let _ = tcp.write_all(&response.body).await;
+                }
+                let _ = tcp.shutdown().await;
+            });
+        }
+    });
+    format!("http://127.0.0.1:{}/", addr.port())
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Unknown",
+    }
+}
+
+/// Read one HTTP/1.1 request and return its method and path.
+async fn read_request_line<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<(String, String)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -105,8 +162,15 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<(
             break pos + 4;
         }
     };
-    let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+    let headers = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = headers.lines();
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let target = parts.next().unwrap_or_default().to_string();
+    let path = target.split('?').next().unwrap_or_default().to_string();
     let body_len = headers
+        .to_ascii_lowercase()
         .lines()
         .find_map(|line| line.strip_prefix("content-length:"))
         .and_then(|value| value.trim().parse::<usize>().ok())
@@ -119,5 +183,11 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<(
         }
         remaining = remaining.saturating_sub(n);
     }
-    Ok(())
+    Ok((method, path))
+}
+
+/// Read one HTTP/1.1 request, including a `content-length` body, so the
+/// response is not cut off by a reset from unread request bytes.
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<()> {
+    read_request_line(stream).await.map(|_| ())
 }

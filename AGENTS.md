@@ -6,6 +6,8 @@ working with code in this repository.
 ## Requirements
 
 - Rust stable 1.96+
+- OpenSSL 3.2+ (required at build time by the `ossl` FIPS fork; the Makefile
+  falls back to a conda/Homebrew prefix when the system OpenSSL is older)
 - `cargo-audit` and `cargo-deny` (supply chain checks, used by `make audit`)
 - Go 1.23+ (for dc-controller)
 - Python 3.11+ (for SDK)
@@ -31,7 +33,7 @@ make lint-samples   # clippy + fmt check the custom-connector sample
 Run a single test:
 
 ```console
-cargo test -p commons -- test_name
+cargo test -p commons --all-features -- test_name
 cargo test -p postgres-connector -- test_name
 cargo test -p sqlite-connector -- test_name
 cargo test -p flight-service -- test_name

@@ -287,7 +287,7 @@ paths:
       operationId: downloadBinary
       summary: Download binary data from a connection
       description: |
-        Streams binary data (files, objects) from a data connection. The `path` query parameter is connector-specific (for example, an object key or a relative URL path). Only connectors that support binary reads will return data; unsupported connectors respond with `501`.
+        Streams binary data (files, objects) from a data connection. The `path` query parameter is connector-specific (for example, an object key or a relative URL path). Only connectors that support binary reads will return data; unsupported connectors respond with `501`. Binary downloads are subject to a configurable size limit; downloads exceeding it are rejected with `413` before any bytes are transferred when the size is known, or cut off once the limit is reached when it is not.
       tags:
         - connections
       parameters:
@@ -321,6 +321,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '501':
           $ref: '#/components/responses/NotImplemented'
         '503':
@@ -330,7 +332,7 @@ paths:
       operationId: testCredentials
       summary: Test credentials against a data source
       description: |
-        Tests the provided credentials by attempting to connect to the data source without creating any resources. You can use `/test/credentials` to test the credentials first. Once the test is successful, you can use `/connections` to create a connection.
+        Tests the provided credentials by attempting to connect to the data source without creating any resources. You can use `/test/credentials` to test the credentials first. Once the test is successful, you can use `/connections` to create a connection. Returns `502` with `connection_check_failed` when the data source cannot be reached or rejects the credentials.
       tags:
         - test
       requestBody:
@@ -350,6 +352,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '422':
           $ref: '#/components/responses/UnprocessableEntity'
+        '502':
+          $ref: '#/components/responses/BadGateway'
   /connection-types:
     get:
       operationId: listConnectionTypes
@@ -1018,6 +1022,15 @@ components:
           example:
             code: connection_check_failed
             message: 550e8400-e29b-41d4-a716-446655440000
+    PayloadTooLarge:
+      description: The binary download exceeds the configured size limit
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: payload_too_large
+            message: 'binary download limit exceeded: ''models/model.bin'' is 21474836480 bytes, exceeding the binary download limit of 10737418240 bytes'
     NotImplemented:
       description: Operation not supported by this connector
       content:

@@ -69,6 +69,7 @@ type GlobalNamespaceReconciler struct {
 	// RoleBindings reads the RoleBindings this controller manages. Set up
 	// by SetupWithManager as a cache limited to managed bindings.
 	RoleBindings client.Reader
+	APIReader    client.Reader
 }
 
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
@@ -80,15 +81,22 @@ type GlobalNamespaceReconciler struct {
 // which satisfies RBAC escalation prevention for these RoleBindings.
 
 func (r *GlobalNamespaceReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	capabilityCleanupFence.RLock()
+	defer capabilityCleanupFence.RUnlock()
 	log := logf.FromContext(ctx)
 
-	var services dchv1alpha1.DataConnectServiceList
-	if err := r.List(ctx, &services); err != nil {
-		return ctrl.Result{}, fmt.Errorf("listing DataConnectService: %w", err)
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
 	}
-	active := slices.DeleteFunc(slices.Clone(services.Items), func(cr dchv1alpha1.DataConnectService) bool {
-		return !cr.DeletionTimestamp.IsZero()
-	})
+	service, found, err := firstDataConnectService(ctx, reader)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	var active []dchv1alpha1.DataConnectService
+	if found {
+		active = append(active, *service)
+	}
 	if len(active) == 0 {
 		// Nothing to serve. RoleBindings cannot carry an owner reference to
 		// the namespaced DataConnectService because they live in other

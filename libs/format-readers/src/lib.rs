@@ -1,19 +1,68 @@
 mod csv;
 mod json;
 mod jsonl;
+#[cfg(feature = "opendal")]
+mod opendal_error;
 mod parquet;
 
+use bytes::Bytes;
 use commons::api::connector::QueryOutput;
 use commons::api::errors::ConnectorError;
-use futures::TryStreamExt;
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
+#[cfg(feature = "opendal")]
 use opendal::Reader;
 
-pub use csv::{read_csv_batches, read_csv_schema};
+pub use csv::{read_csv_batches_bytes, read_csv_schema_bytes};
 pub use json::{read_json_batches, read_json_schema};
+pub use jsonl::{read_jsonl_batches_bytes, read_jsonl_schema_bytes};
+pub use parquet::{read_parquet_batches_bytes, read_parquet_schema_bytes};
+
+#[cfg(feature = "opendal")]
+pub use csv::{read_csv_batches, read_csv_schema};
+#[cfg(feature = "opendal")]
 pub use jsonl::{read_jsonl_batches, read_jsonl_schema};
+#[cfg(feature = "opendal")]
+pub use opendal_error::map_opendal_error;
+#[cfg(feature = "opendal")]
 pub use parquet::{read_parquet_batches, read_parquet_schema};
 
+/// How much of a reader to pull before inferring a schema. Only the streaming
+/// path samples: a response already in memory is inferred in full, since
+/// sampling it would save no I/O.
+#[cfg(any(feature = "opendal", test))]
 const MAX_SCHEMA_SAMPLE: usize = 1_048_576;
+
+/// The single input the format decoders consume.
+///
+/// Both sources of tabular data reduce to this: an object-storage reader
+/// yielding chunks as they arrive, and a response already buffered in memory.
+/// Keeping the decoders behind one type means the chunk-boundary handling
+/// below is written once, and lets the in-memory path avoid `opendal` -- and
+/// the statically linked cryptography it carries -- entirely.
+pub(crate) type ByteStream = BoxStream<'static, Result<Bytes, ConnectorError>>;
+
+/// Present an in-memory buffer as a single-chunk [`ByteStream`].
+pub(crate) fn bytes_stream(data: Bytes) -> ByteStream {
+    futures::stream::once(async move { Ok(data) }).boxed()
+}
+
+/// Present an `opendal` reader as a [`ByteStream`].
+#[cfg(feature = "opendal")]
+pub(crate) async fn reader_stream(reader: Reader, format: &str) -> Result<ByteStream, ConnectorError> {
+    let owned = format.to_owned();
+    let stream = reader
+        .into_stream(..)
+        .await
+        .map_err(|e| map_opendal_error(&e, &format!("Failed to open {format} stream"), None))?;
+
+    Ok(stream
+        .map(move |result| match result {
+            Ok(buffer) => Ok(buffer.to_bytes()),
+            Err(e) => Err(map_opendal_error(&e, &format!("{owned} stream read error"), None)),
+        })
+        .boxed())
+}
 
 enum Decoder {
     Csv(Box<arrow_csv::reader::Decoder>),
@@ -36,20 +85,10 @@ impl Decoder {
     }
 }
 
-async fn decode_stream(reader: Reader, mut decoder: Decoder, format: &str) -> QueryOutput {
-    let mut buf_stream = reader
-        .into_stream(..)
-        .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to open {format} stream: {e}")))?;
-
+async fn decode_stream(mut byte_stream: ByteStream, mut decoder: Decoder, format: &str) -> QueryOutput {
     let format = format.to_owned();
     let stream = async_stream::try_stream! {
-        while let Some(buf) = buf_stream
-            .try_next()
-            .await
-            .map_err(|e| ConnectorError::IOError(format!("{format} stream read error: {e}")))?
-        {
-            let chunk = buf.to_bytes();
+        while let Some(chunk) = byte_stream.try_next().await? {
             let mut offset = 0;
             while offset < chunk.len() {
                 let consumed = decoder
@@ -86,24 +125,21 @@ async fn decode_stream(reader: Reader, mut decoder: Decoder, format: &str) -> Qu
     Ok(Box::pin(stream))
 }
 
-async fn read_sample(reader: Reader) -> Result<Vec<u8>, ConnectorError> {
-    let mut buf_stream = reader
-        .into_stream(..)
-        .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to open stream: {e}")))?;
-
+#[cfg(feature = "opendal")]
+async fn read_sample(mut byte_stream: ByteStream) -> Result<Vec<u8>, ConnectorError> {
     let mut buf = Vec::new();
     let mut hit_limit = false;
-    while let Some(chunk) = buf_stream
-        .try_next()
-        .await
-        .map_err(|e| ConnectorError::IOError(format!("Stream read error: {e}")))?
-    {
-        buf.extend_from_slice(&chunk.to_bytes());
-        if buf.len() >= MAX_SCHEMA_SAMPLE {
+    while let Some(chunk) = byte_stream.try_next().await? {
+        // Bounded before the copy, not after: an in-memory source yields the
+        // whole response as a single chunk, so appending first would copy and
+        // then infer a schema over all of it rather than over the sample.
+        let remaining = MAX_SCHEMA_SAMPLE - buf.len();
+        if chunk.len() >= remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
             hit_limit = true;
             break;
         }
+        buf.extend_from_slice(&chunk);
     }
 
     // Only truncate to the last complete line when we stopped due to the

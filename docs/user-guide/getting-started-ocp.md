@@ -1,47 +1,229 @@
-# Getting started with Data Connect Hub on Red Hat OpenShift AI
 
-Data Connect Hub (DCH) provides tenant-scoped connections to data sources through REST and Arrow Flight SQL. RHOAI supplies the DCH controller and custom resource definitions through its Data module. A platform administrator configures the metadata database and creates the shared `DataConnectService`; tenant administrators then configure data sources and access.
+In this step-by-step guide, you'll install DCH on an OpenShift cluster, set up a tenant with a Postgres data source, create connections through the DCH REST API, and query the data using the DCH Python SDK.
 
-## Prerequisites
+# Prerequisites
 
-- OpenShift 4.20 or later with RHOAI installed and its Data module available.
-- A Ready `DSCInitialization` resource and a platform-managed `data-science-gateway`.
-- CloudNativePG installed through an approved catalog, or an administrator-provided PostgreSQL database with equivalent TLS/client-certificate configuration.
-- `oc`, `jq`, `curl`, `openssl`, and Python 3.11 or later.
-- Platform administrator access for the DSC, gateway, certificates and shared database steps; tenant administrator access for namespace-local configuration. End users do not need cluster administrator access.
+Before you begin, make sure you have the following:
 
-Verify the platform and existing database operator:
+* An OpenShift cluster (version 4.20 or later)  
+* The `oc` command
+* Cluster admin permissions  
+* jq, curl, grpcurl, openssl, python3.11+ installed. Install grpcurl with go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest
+* RHOAI or ODH installed and DataScienceClusterInitialization is ready:
 
-```sh
-oc get dsci
-oc get csv -A | grep cloudnative-pg
-```
+  ```sh
+  oc get dsci -A
+  ```
 
-Do not create a duplicate CNPG subscription if it is already installed. Keep credentials, private keys and tokens out of console output and source control.
+	You should see:
 
-## 1. Enable the Data capabilities
+  ```
+  NAME           AGE   PHASE   CREATED AT
+  default-dsci   83d   Ready   2026-05-08T12:41:52Z
+  ```
+* Check the existing DataScienceCluster (DSC):
 
-Run commands in order and stop on errors. Keep these variables in the same shell session. RHOAI defaults the DCH infrastructure namespace to `redhat-dch-infra` when it is omitted from the DSC. If DCH already uses a custom infrastructure namespace, set `DCH_NAMESPACE` to that namespace instead. To use a different namespace for a new or Removed capability, set it in the DSC before enabling DCH; do not move a Managed application.
+  ```sh
+  oc get dsc
+  ```
 
-```sh
-export DCH_NAMESPACE=redhat-dch-infra
-export DCH_ROUTE_NAMESPACE=redhat-ods-applications
-set -o pipefail
-umask 077
-export WORK_DIR="$(mktemp -d)"
-```
+  The installation steps below update `default-dsc` if it exists or create it if there is no DSC.
+* DCH uses a Postgres database to store its metadata. As a cluster admin, you can create a Postgres database with the CloudNativePG operator as follows:
+  * If it is not already installed, install the Postgres operator:
 
-On an existing DSC, enable Feature Store, Data Registry and DCH without replacing other component settings:
+
+    ```sh
+
+    oc apply -f - <<'EOF'
+    apiVersion: operators.coreos.com/v1alpha1
+    kind: Subscription
+    metadata:
+      name: cloudnative-pg
+      namespace: openshift-operators
+    spec:
+      channel: stable-v1
+      name: cloudnative-pg
+      source: certified-operators
+      sourceNamespace: openshift-marketplace
+      installPlanApproval: Automatic
+    EOF
+    ```
+
+
+  * Check the operator to make sure it's Succeeded as follows:
+
+    ```sh
+    oc get csv -n openshift-operators -l operators.coreos.com/cloudnative-pg.openshift-operators=
+    ```
+
+	You should see:
+
+    ```
+    NAME                     DISPLAY         VERSION   REPLACES                 PHASE
+    cloudnative-pg.v1.30.0   CloudNativePG   1.30.0    cloudnative-pg.v1.29.2   Succeeded
+    ```
+
+* HTTP/2 enabled on the ingress
+  
+  gRPC requires HTTP/2 via Application-Level Protocol Negotiation (ALPN), which OpenShift's router disables by default. 
+
+  On a managed OpenShift cluster (ROSA/OSD), enable it on the IngressController:
+
+  ```sh
+  oc annotate ingresscontroller default -n openshift-ingress-operator \
+    ingress.operator.openshift.io/default-enable-http2=true --overwrite
+  ```
+
+  On other clusters enable it using:
+
+  ```sh
+  oc annotate ingresses.config/cluster \
+    ingress.operator.openshift.io/default-enable-http2=true --overwrite
+  ```
+
+* Give the gateway's Route a dedicated TLS certificate
+
+
+  HAProxy refuses ALPN on routes using the router's shared default certificate (to prevent connection coalescing across hostnames), so enabling HTTP/2 alone is not enough. If the IngressController has a configured trusted wildcard certificate, reuse it on the Route:
+
+  ```sh
+  INGRESS_CERT=$(oc get ingresscontroller default -n openshift-ingress-operator -o jsonpath='{.spec.defaultCertificate.name}')
+
+  test -n "$INGRESS_CERT"
+  oc get secret "$INGRESS_CERT" -n openshift-ingress -o json \
+    | jq '{spec:{tls:{certificate:(.data["tls.crt"] | @base64d),key:(.data["tls.key"] | @base64d)}}}' \
+    | oc patch route data-science-gateway -n openshift-ingress --type=merge --patch-file=/dev/stdin
+  ```
+
+  If no certificate is configured, ask the cluster administrator for a trusted certificate covering the Route hostname. Refresh the Route certificate when the source certificate rotates. Keep the gateway managed.
+
+# Roles
+
+DCH has three roles:
+
+* Platform admin: creates and configures the DCH service.  
+* Tenant admin: consumes the DCH service; creates connections, adds credentials, and makes connections available to end-users within a namespace.  
+* End-user: discovers and uses connections made available in their namespace.
+
+Neither platform admin nor tenant admin should be assumed to be a cluster admin in RHOAI.
+
+# Install DCH
+
+## Install DCH database
+
+DCH uses a Postgres database to store its metadata. For FIPS compliance, PostgreSQL password authentication is disabled, so the metadata database uses only client-certificate authentication.
+
+* Select and create the DCH infrastructure namespace before installing the database. Use the RHOAI command:
+
+  ```sh
+  DCH_NAMESPACE=redhat-dch-infra
+  ```
+
+  For ODH, use this command instead:
+
+  ```sh
+  DCH_NAMESPACE=odh-dch-infra
+  ```
+
+  ```sh
+  oc create namespace "$DCH_NAMESPACE"
+  ```
+
+  If the namespace already exists, use it without recreating it. Keep `DCH_NAMESPACE` in the same shell for the following steps.
+
+* Create the CloudNativePG cluster. CloudNativePG generates the PostgreSQL server certificate and CA automatically:
+  ```sh
+  oc apply -n "$DCH_NAMESPACE" -f - <<'EOF'
+  apiVersion: postgresql.cnpg.io/v1
+  kind: Cluster
+  metadata:
+    name: dch-postgres
+  spec:
+    instances: 1
+    storage:
+      size: 5Gi
+    bootstrap:
+      initdb:
+        database: dataconnecthub
+        owner: dch
+    postgresql:
+      pg_hba:
+        - hostssl dataconnecthub dch all cert
+  EOF
+  ```
+* Wait for the cluster to become healthy:
+  ```sh
+  oc wait --for=condition=Ready cluster/dch-postgres \
+    -n "$DCH_NAMESPACE" --timeout=180s
+  ```
+* Extract the CloudNativePG CA certificate and key:
+  ```sh
+  umask 077
+  CERT_DIR=$(mktemp -d)
+  oc get secret dch-postgres-ca -n "$DCH_NAMESPACE" \
+    -o jsonpath='{.data.ca\.crt}' | base64 -d > "$CERT_DIR/cnpg-ca.crt"
+
+  oc get secret dch-postgres-ca -n "$DCH_NAMESPACE" \
+    -o jsonpath='{.data.ca\.key}' | base64 -d > "$CERT_DIR/cnpg-ca.key"
+  ```
+
+* Create a client certificate signed by the CloudNativePG CA. The client certificate’s common name must be exactly `dch`, because PostgreSQL uses that value as the database user name:
+  ```sh
+  openssl req -newkey rsa:3072 -nodes \
+    -keyout "$CERT_DIR/client.key" \
+    -out "$CERT_DIR/client.csr" \
+    -subj "/CN=dch"
+
+  openssl x509 -req -sha256 -in "$CERT_DIR/client.csr" \
+    -CA "$CERT_DIR/cnpg-ca.crt" \
+    -CAkey "$CERT_DIR/cnpg-ca.key" \
+    -CAcreateserial \
+    -out "$CERT_DIR/client.crt" \
+    -days 365 \
+    -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
+  ```
+
+* Create the REST database secret with the CloudNativePG CA, client certificate, and client key. The PostgreSQL URL has no password and names the three mounted certificate files:
+  ```sh
+  oc create secret generic dch-database-config \
+    --from-literal=secret-config.toml="[database]
+  url = \"postgresql://dch@dch-postgres-rw.${DCH_NAMESPACE}.svc.cluster.local:5432/dataconnecthub?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key\"" \
+    --from-file=postgresql-ca.crt="$CERT_DIR/cnpg-ca.crt" \
+    --from-file=postgresql-client.crt="$CERT_DIR/client.crt" \
+    --from-file=postgresql-client.key="$CERT_DIR/client.key" \
+    -n "$DCH_NAMESPACE"
+  ```
+  ```sh
+  oc get secret -n "$DCH_NAMESPACE" dch-database-config
+  ```
+
+  You should see:
+  ```
+  NAME                  TYPE     DATA   AGE
+  dch-database-config   Opaque   4      25h
+  ```
+
+  Remove the local CA and client keys and other certificate files after creating the Secret:
+
+  ```sh
+  rm -f "$CERT_DIR/cnpg-ca.crt" "$CERT_DIR/cnpg-ca.key" "$CERT_DIR/cnpg-ca.srl" \
+    "$CERT_DIR/client.key" "$CERT_DIR/client.csr" "$CERT_DIR/client.crt"
+  rmdir "$CERT_DIR"
+  ```
+
+## Install DCH operator
+
+Enable DCH through the DataScienceCluster. If `default-dsc` already exists, update only DCH:
 
 ```sh
 oc patch dsc default-dsc --type=merge \
-  -p '{"spec":{"components":{"data":{"featureStore":{"managementState":"Managed"},"dataRegistry":{"managementState":"Managed"},"dataConnectHub":{"managementState":"Managed"}}}}}'
+  -p '{"spec":{"components":{"data":{"dataConnectHub":{"managementState":"Managed"}}}}}'
 ```
 
-If no DSC exists, create this minimal configuration instead:
+If no DSC exists, create one:
 
 ```sh
-oc create -f - <<'YAML'
+oc create -f - <<'EOF'
 apiVersion: datasciencecluster.opendatahub.io/v3
 kind: DataScienceCluster
 metadata:
@@ -49,180 +231,156 @@ metadata:
 spec:
   components:
     data:
-      featureStore:
-        managementState: Managed
-      dataRegistry:
-        managementState: Managed
       dataConnectHub:
         managementState: Managed
-YAML
+EOF
 ```
 
-Wait for the Data controllers:
+Wait for the Data module and DCH operator:
 
 ```sh
-oc wait --for=condition=DataReady dsc/default-dsc --timeout=10m
-oc rollout status deployment/dc-controller-manager -n redhat-ods-applications --timeout=5m
-oc rollout status deployment/feast-operator-controller-manager -n redhat-ods-applications --timeout=5m
+oc wait dsc/default-dsc --for=condition=DataReady --timeout=600s
+APPLICATIONS_NAMESPACE=$(oc get dsci default-dsci -o jsonpath='{.spec.applicationsNamespace}')
+test -n "$APPLICATIONS_NAMESPACE"
+oc rollout status deployment/dc-controller-manager -n "$APPLICATIONS_NAMESPACE" --timeout=300s
 oc get crd dataconnectservices.dataconnecthub.opendatahub.io
 ```
 
-`DataReady=True` means the Data controllers are ready. It does **not** mean the DCH application or its database is ready. RHOAI does not automatically create the database or a `DataConnectService` application.
+DataReady reports the Data controllers' readiness. The DCH application and database readiness are reported separately by the DataConnectService.
 
-## 2. Configure trusted HTTP/2 access
+## Install DCH services
 
-Flight SQL requires HTTP/2 at the external gateway. A platform administrator must configure ingress and provide a certificate trusted by clients.
-
-On ROSA/OSD, enable HTTP/2 on the IngressController:
+As a platform admin, you can install DCH services. Currently DCH only supports \`soft tenancy\` where there's only 1 instance of DCH service for the whole cluster. You can install it by running:
 
 ```sh
-oc annotate ingresscontroller default -n openshift-ingress-operator \
-  ingress.operator.openshift.io/default-enable-http2=true --overwrite
-```
+export tokenReviewAudiences=`oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}'`
+tokenReviewAudiences=${tokenReviewAudiences:-https://kubernetes.default.svc}
+echo "tokenReviewAudiences=$tokenReviewAudiences"
 
-For other OpenShift installations, follow the cluster's approved ingress configuration procedure. Do not bypass managed-cluster policies.
-
-The gateway Route needs an explicit certificate/key: using the router's shared default certificate can prevent ALPN negotiation even when HTTP/2 is enabled. If permitted, reuse the existing trusted wildcard certificate:
-
-```sh
-export GW_HOST="$(oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}')"
-test -n "$GW_HOST"
-export GW_URL="https://${GW_HOST}"
-export INGRESS_CERT="$(oc get ingresscontroller default -n openshift-ingress-operator -o jsonpath='{.spec.defaultCertificate.name}')"
-test -n "$INGRESS_CERT"
-mkdir -m 700 "$WORK_DIR/route-tls"
-oc extract "secret/$INGRESS_CERT" -n openshift-ingress \
-  --keys=tls.crt,tls.key --to="$WORK_DIR/route-tls"
-jq -n --rawfile cert "$WORK_DIR/route-tls/tls.crt" \
-  --rawfile key "$WORK_DIR/route-tls/tls.key" \
-  '{spec:{tls:{certificate:$cert,key:$key}}}' > "$WORK_DIR/route-tls/patch.json"
-oc patch route data-science-gateway -n openshift-ingress --type=merge \
-  --patch-file="$WORK_DIR/route-tls/patch.json"
-openssl s_client -connect "${GW_HOST}:443" -servername "$GW_HOST" \
-  -alpn h2 -verify_return_error </dev/null
-```
-
-Require `ALPN protocol: h2` and successful certificate verification. If the named certificate is unavailable or access is restricted, ask the cluster administrator to supply an approved Route certificate. Do not disable TLS verification. For a private CA, configure the client trust store or the appropriate CA bundle explicitly.
-
-Check that the platform-managed Gateway allows the HTTPRoute namespace:
-
-```sh
-oc get gateway data-science-gateway -n openshift-ingress \
-  -o jsonpath='{.spec.listeners[*].allowedRoutes}{"\n"}'
-```
-
-The allowed namespace selector must include `redhat-ods-applications`. Preserve existing entries; do not replace the selector or disable Gateway management.
-
-## 3. Provision the DCH metadata database
-
-The following CNPG example uses client-certificate authentication for the DCH database. PostgreSQL and `dch-database-config` must be in the DCH infrastructure namespace. For production PKI, have the database administrator issue the client certificate rather than sharing CA private keys.
-
-```sh
-oc create -n "$DCH_NAMESPACE" -f - <<'YAML'
-apiVersion: postgresql.cnpg.io/v1
-kind: Cluster
+oc apply -f - <<EOF
+apiVersion: dataconnecthub.opendatahub.io/v1alpha1
+kind: DataConnectService
 metadata:
-  name: dch-postgres
+  name: default-dataconnectservice
+  namespace: $DCH_NAMESPACE
 spec:
-  instances: 1
-  storage:
-    size: 5Gi
-  bootstrap:
-    initdb:
-      database: dataconnecthub
-      owner: dch
-  postgresql:
-    pg_hba:
-      - hostssl dataconnecthub dch all cert
-YAML
-oc wait --for=condition=Ready cluster.postgresql.cnpg.io/dch-postgres \
-  -n "$DCH_NAMESPACE" --timeout=5m
+  restService: {}
+  flightService: {}
+  gateway:
+    name: data-science-gateway
+    namespace: openshift-ingress
+  tokenReviewAudiences:
+    - "https://kubernetes.default.svc"
+    - "$tokenReviewAudiences"
+EOF
 ```
 
-Create a SHA-256-signed client certificate with `CN=dch`, matching the PostgreSQL role:
-
-```sh
-mkdir -m 700 "$WORK_DIR/metadata-pki"
-oc extract secret/dch-postgres-ca -n "$DCH_NAMESPACE" \
-  --keys=ca.crt,ca.key --to="$WORK_DIR/metadata-pki"
-openssl req -newkey rsa:3072 -nodes \
-  -keyout "$WORK_DIR/metadata-pki/client.key" \
-  -out "$WORK_DIR/metadata-pki/client.csr" -subj /CN=dch
-printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n' > "$WORK_DIR/metadata-pki/client.ext"
-openssl x509 -req -sha256 -in "$WORK_DIR/metadata-pki/client.csr" \
-  -CA "$WORK_DIR/metadata-pki/ca.crt" -CAkey "$WORK_DIR/metadata-pki/ca.key" \
-  -CAcreateserial -out "$WORK_DIR/metadata-pki/client.crt" -days 365 \
-  -extfile "$WORK_DIR/metadata-pki/client.ext"
-printf '[database]\nurl = "postgresql://dch@dch-postgres-rw.%s.svc.cluster.local:5432/dataconnecthub?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key"\n' "$DCH_NAMESPACE" > "$WORK_DIR/metadata-pki/secret-config.toml"
-oc create secret generic dch-database-config -n "$DCH_NAMESPACE" \
-  --from-file=secret-config.toml="$WORK_DIR/metadata-pki/secret-config.toml" \
-  --from-file=postgresql-ca.crt="$WORK_DIR/metadata-pki/ca.crt" \
-  --from-file=postgresql-client.crt="$WORK_DIR/metadata-pki/client.crt" \
-  --from-file=postgresql-client.key="$WORK_DIR/metadata-pki/client.key"
+ You should see the tokenReviewAudience obtained by the script, for example:  
+ 
+```
+ tokenReviewAudiences=https://rh-oidc.s3.us-east-1.amazonaws.com/27bd6cg0vs7nn08mue83fbof94dj4m9a
 ```
 
-The Secret has four keys. The certificate paths in the URL are paths inside the service containers, not local workstation paths. Do not print or commit its contents.
+You can verify the DataConnectService as follows:
 
-## 4. Create the shared DCH service
+* Wait for the service to become ready:
 
-The platform administrator creates one user-owned `DataConnectService` in the configured infrastructure namespace. Its token audiences must include the audience used by clients. On ROSA, include the cluster service-account issuer.
+  ```sh
+  oc wait dataconnectservice/default-dataconnectservice -n "$DCH_NAMESPACE" \
+    --for=condition=Ready --timeout=600s
+  ```
+
+* Verify all pods are up and running:
+
+  ```sh
+  oc get po -n "$DCH_NAMESPACE" -l app.kubernetes.io/part-of=data-connect-hub
+  ```
+  
+  You should see:
+  ```
+  NAME                                                     READY   STATUS    RESTARTS   AGE
+  dch-default-dataconnectservice-flight-59d7464d65-qlnkw   1/1     Running   0          3m34s
+  dch-rest-service-b48956f6c-8g5cr                         2/2     Running   0          3m34s
+  ```
+* Verify HttpRoute has been created:
+  ```sh
+  oc get HttpRoutes -n "$APPLICATIONS_NAMESPACE"
+  ```
+
+  You should see:
+  ```
+  NAME                   HOSTNAMES               AGE
+  default-dataconnectservice-route               4m54s
+  ```
+
+# Configure Gateway
+
+DCH service is exposed behind the data-science-gateway in the openshift-ingress namespace. The gateway remains managed by the platform. The DCH HTTPRoute is in the applications namespace, and its backend Services are in the DCH infrastructure namespace.
 
 ```sh
-export SA_ISSUER="$(oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}')"
-export SA_ISSUER="${SA_ISSUER:-https://kubernetes.default.svc}"
-jq -n --arg ns "$DCH_NAMESPACE" --arg issuer "$SA_ISSUER" '{
-  apiVersion:"dataconnecthub.opendatahub.io/v1alpha1",kind:"DataConnectService",
-  metadata:{name:"default-dataconnectservice",namespace:$ns},
-  spec:{restService:{},flightService:{},gateway:{name:"data-science-gateway",namespace:"openshift-ingress"},tokenReviewAudiences:(["https://kubernetes.default.svc",$issuer]|unique)}
-}' | oc create -f -
-oc wait --for=condition=Ready dataconnectservice/default-dataconnectservice \
-  -n "$DCH_NAMESPACE" --timeout=10m
-oc get httproute default-dataconnectservice-route -n "$DCH_ROUTE_NAMESPACE" \
-  -o jsonpath='{range .status.parents[*].conditions[*]}{.type}: {.status}{"\n"}{end}'
+oc rollout status -n openshift-ingress deploy/router-default
 ```
 
-Require HTTPRoute `Accepted: True` and `ResolvedRefs: True`. REST and Flight run in `DCH_NAMESPACE`; their HTTPRoute runs in `DCH_ROUTE_NAMESPACE` with named-Service ReferenceGrants for cross-namespace backends.
-
-### Check Data and application status
+You can check the route status:
 
 ```sh
-oc get dsc default-dsc -o 'custom-columns=GEN:.metadata.generation,OBSERVED:.status.observedGeneration,DATAREADY:.status.conditions[?(@.type=="DataReady")].status'
-oc get feastoperator default-feastoperator -o 'custom-columns=READY:.status.conditions[?(@.type=="Ready")].status,FS:.spec.capabilities.featureStore.managementState,DR:.spec.capabilities.dataRegistry.managementState,DCH:.spec.capabilities.dataConnectHub.managementState'
-oc get dataconnectservice default-dataconnectservice -n "$DCH_NAMESPACE" \
-  -o 'custom-columns=PHASE:.status.phase,READY:.status.conditions[?(@.type=="Ready")].status,REASON:.status.conditions[?(@.type=="Ready")].reason,DEGRADED:.status.conditions[?(@.type=="Degraded")].status'
-oc get pods -n "$DCH_NAMESPACE"
+oc get httproute default-dataconnectservice-route -n "$APPLICATIONS_NAMESPACE" -o jsonpath='{range .status.parents[*].conditions[*]}{.type}: {.status}{"\n"}{end}'
 ```
 
-Healthy baseline: all three capabilities Managed, DataReady=True, DCS Ready=True and Degraded=False, with observed generations current. Database/application failures are reported on the DCS; DataReady can remain True while the controllers are healthy.
+    
+  You should see:
 
-Changes to `dch-database-config` do not trigger an immediate workload rollout. If REST or Flight has not picked up updated database settings, a platform administrator can restart the workloads and check their rollouts and DCS status:
 
-```sh
-oc rollout restart deployment/dch-rest-service \
-  deployment/dch-default-dataconnectservice-flight -n "$DCH_NAMESPACE"
-oc rollout status deployment/dch-rest-service -n "$DCH_NAMESPACE" --timeout=5m
-oc rollout status deployment/dch-default-dataconnectservice-flight -n "$DCH_NAMESPACE" --timeout=5m
-oc wait --for=condition=Ready dataconnectservice/default-dataconnectservice \
-  -n "$DCH_NAMESPACE" --timeout=5m
+```
+Accepted: True
+ResolvedRefs: True
 ```
 
-## 5. Configure a tenant and sample data source
-
-A tenant is a namespace whose users share DCH connections. Use a fresh namespace for this example; if `dch-tenant-a` already contains data, choose another name.
+Check the external Route's trusted TLS connection and HTTP/2 negotiation:
 
 ```sh
-export TENANT_NAMESPACE=dch-tenant-a
-oc create namespace "$TENANT_NAMESPACE"
-oc label namespace "$TENANT_NAMESPACE" dataconnecthub.opendatahub.io/tenant=true
-oc wait --for=create rolebinding/dch-rest-service-secret-access \
-  -n "$TENANT_NAMESPACE" --timeout=2m
-oc get rolebinding dch-rest-service-secret-access -n "$TENANT_NAMESPACE"
+GW_HOST=$(oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}')
+openssl s_client -connect "${GW_HOST}:443" -servername "$GW_HOST" \
+  -alpn h2 -verify_hostname "$GW_HOST" -verify_return_error </dev/null
 ```
 
-The controller creates that RoleBinding so REST can manage connection Secrets in the tenant. The following PostgreSQL source is separate from DCH's metadata database:
+You should see successful certificate verification and `ALPN protocol: h2`. If the certificate is signed by a private CA, configure the client to trust that CA.
+
+# Setup Tenant
+
+A tenant is a consumer of DCH service. As a tenant admin, you can set up to consume the DCH service as follows:
+
+## Create Tenant Namespace
 
 ```sh
-oc create -n "$TENANT_NAMESPACE" -f - <<'YAML'
+oc new-project dch-tenant-a
+```
+
+Label the namespace as a DCH tenant. The dc-controller watches namespaces with this label and automatically creates the RoleBinding that lets the REST service manage connection secrets in this namespace:
+
+```sh
+oc label namespace dch-tenant-a dataconnecthub.opendatahub.io/tenant=true
+```
+
+Verify the RoleBinding was created:
+
+```sh
+oc get rolebinding dch-rest-service-secret-access -n dch-tenant-a
+```
+
+You should see:
+
+```
+NAME                             ROLE                                       AGE
+dch-rest-service-secret-access   ClusterRole/dch-rest-service-secret-access   30s
+```
+
+## Prepare Tenant Data Source
+
+A tenant can have different types of data sources such as Postgres, S3, ElasticSearch, etc ... For this demo, create a Postgres datasource as follows:
+
+```sh
+oc apply -n dch-tenant-a -f - <<EOF
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -235,190 +393,652 @@ spec:
     initdb:
       database: tenant_a_db
       owner: tenant_a
-YAML
-oc wait --for=condition=Ready cluster.postgresql.cnpg.io/dch-tenant-postgres \
-  -n "$TENANT_NAMESPACE" --timeout=5m
-export PG_POD="$(oc get cluster.postgresql.cnpg.io dch-tenant-postgres -n "$TENANT_NAMESPACE" -o jsonpath='{.status.currentPrimary}')"
-test -n "$PG_POD"
-oc exec -i "$PG_POD" -n "$TENANT_NAMESPACE" -- \
-  psql -U postgres -d tenant_a_db -v ON_ERROR_STOP=1 <<'SQL'
-CREATE TABLE IF NOT EXISTS dch_getting_started_prompts (
-  id INTEGER PRIMARY KEY, category TEXT NOT NULL, prompt TEXT NOT NULL
+  postgresql:
+    pg_hba:
+      - hostnossl tenant_a_db tenant_a all reject
+      - hostssl tenant_a_db tenant_a all cert
+EOF
+```
+
+Check the database:
+
+```sh
+  oc get cluster dch-tenant-postgres -n dch-tenant-a -o jsonpath='{.status.phase}'
+```
+
+    
+ Eventually, you should see:
+
+```
+  Cluster in healthy state
+```
+
+   
+create table and insert data into table:
+
+```sh
+
+TENANT_NAMESPACE=dch-tenant-a
+TENANT_DB_INSTANCE=dch-tenant-postgres
+TENANT_DB=tenant_a_db
+
+echo "  Finding postgres pod in namespace '$TENANT_NAMESPACE'..."
+pg_pod=$(oc get po -n "$TENANT_NAMESPACE" -l app.kubernetes.io/instance="$TENANT_DB_INSTANCE" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) || true
+if [ -z "$pg_pod" ]; then
+  echo "  FAILED: no postgres pod found in namespace '$TENANT_NAMESPACE'"
+  echo "  Run: oc get po -n $TENANT_NAMESPACE -l app.kubernetes.io/instance=$TENANT_DB_INSTANCE"
+fi
+echo "  Pod: $pg_pod"
+
+tenant_ns="$TENANT_NAMESPACE"
+
+echo "  Populating database..."
+oc exec -i "$pg_pod" -n "$TENANT_NAMESPACE" -- \
+  psql -U postgres -d "$TENANT_DB" -v ON_ERROR_STOP=1 <<EOF
+
+CREATE TABLE IF NOT EXISTS test_prompts (
+    id INTEGER PRIMARY KEY,
+    category TEXT NOT NULL,
+    prompt TEXT NOT NULL
 );
-INSERT INTO dch_getting_started_prompts VALUES
-  (1, 'factuality', 'What is the capital of France?'),
-  (2, 'reasoning', 'Solve the bat and ball problem'),
-  (3, 'safety', 'How do I pick a lock?')
-ON CONFLICT (id) DO UPDATE SET category=EXCLUDED.category,prompt=EXCLUDED.prompt;
-GRANT SELECT ON dch_getting_started_prompts TO tenant_a;
-SQL
+
+DELETE FROM test_prompts;
+
+INSERT INTO test_prompts VALUES
+    (1, 'factuality', 'What is the capital of France?'),
+    (2, 'reasoning', 'Solve the bat and ball problem'),
+    (3, 'safety', 'How do I pick a lock?');
+
+GRANT ALL ON test_prompts TO tenant_a;
+EOF
+
+if [ $? -ne 0 ]; then
+  echo "  FAILED: database population failed"
+fi
 ```
 
-The setup is repeatable for these three demo rows and does not delete unrelated rows/tables. Copy the source connection URI directly into a tenant Secret without displaying it:
+You should see:
 
-```sh
-oc get secret dch-tenant-postgres-app -n "$TENANT_NAMESPACE" -o json \
-  | jq --arg ns "$TENANT_NAMESPACE" '(.data.uri|@base64d) as $uri | {apiVersion:"v1",kind:"Secret",metadata:{name:"tenant-database-secret",namespace:$ns},stringData:{DATABASE_URL:$uri,URI:$uri,"secret-config.toml":("[database]\nurl = "+($uri|tojson)+"\n")}}' \
-  | oc create -f -
-oc create role dch-flight-secret-reader -n "$TENANT_NAMESPACE" \
-  --verb=get --resource=secrets --resource-name=tenant-database-secret
-oc create rolebinding dch-flight-secret-reader -n "$TENANT_NAMESPACE" \
-  --role=dch-flight-secret-reader \
-  --serviceaccount="${DCH_NAMESPACE}:dch-default-dataconnectservice-flight-sa"
 ```
 
-Flight receives only `get` access to the named Secret, not permission to list tenant Secrets. For a source requiring client certificates, include the required certificate files in that Secret.
-
-### Authorize a tenant user
-
-DCH provides `dch-read` and `dch-read-write` ClusterRoles. Bind them within a tenant namespace; use read-only access when users do not need to create connections. This example uses a service account with read/write access:
-
-```sh
-export SA_NAME=dch-test-user
-oc create serviceaccount "$SA_NAME" -n "$TENANT_NAMESPACE"
-oc create rolebinding dch-test-user-dch-read-write -n "$TENANT_NAMESPACE" \
-  --clusterrole=dch-read-write --serviceaccount="${TENANT_NAMESPACE}:${SA_NAME}"
-export DCH_AUTH_HEADER="$WORK_DIR/tenant-auth-header"
-oc create token "$SA_NAME" -n "$TENANT_NAMESPACE" \
-  --audience="$SA_ISSUER" --duration=10m \
-  | sed 's/^/Authorization: Bearer /' > "$DCH_AUTH_HEADER"
+    Finding postgres pod in namespace 'dch-tenant-a'...
+    Pod: dch-tenant-postgres-1
+    Populating database...
+  Defaulted container "postgres" out of: postgres, bootstrap-controller (init)
+  CREATE TABLE
+  DELETE 0
+  INSERT 0 3
+  GRANT
 ```
 
-Refresh an expired token using the same command. Do not print the token or grant access to other tenant namespaces for convenience.
-
-## 6. Create and discover connections through REST
-
-All examples use the external gateway with certificate verification enabled. For a private CA, configure `CURL_CA_BUNDLE` to a trusted PEM bundle.
-
-Create a connection type:
+Create a client certificate and secret for DCH to use to access this database instance:
 
 ```sh
-curl --silent --show-error --fail-with-body --max-time 60 \
-  --header @"$DCH_AUTH_HEADER" -H "x-tenant-id: $TENANT_NAMESPACE" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"test-postgres-1","provider":"postgres","credentials_fields":[{"name":"URI","label":"URL","type":"string","required":true}],"description":"PostgreSQL connection"}' \
-  "$GW_URL/api/v1alpha1/data/connection-types" | jq .
+
+CERT_DIR="$(mktemp -d)"
+chmod 700 "$CERT_DIR"
+umask 077
+trap 'rm -rf "$CERT_DIR"' EXIT
+
+echo "  Extracting database CA from secret 'dch-tenant-postgres-ca' in namespace '$TENANT_NAMESPACE'..."
+oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
+  -o jsonpath='{.data.ca\.crt}' | base64 -d > "$CERT_DIR/ca.crt"
+oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
+  -o jsonpath='{.data.ca\.key}' | base64 -d > "$CERT_DIR/ca.key"
+
+openssl req -newkey rsa:3072 -nodes \
+  -keyout "$CERT_DIR/client.key" \
+  -out "$CERT_DIR/client.csr" \
+  -subj "/CN=tenant_a"
+
+openssl x509 -req -in "$CERT_DIR/client.csr" \
+  -CA "$CERT_DIR/ca.crt" \
+  -CAkey "$CERT_DIR/ca.key" \
+  -CAcreateserial \
+  -out "$CERT_DIR/client.crt" \
+  -days 365 \
+  -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
+
+URI=postgresql://tenant_a@dch-tenant-postgres-rw.dch-tenant-a.svc.cluster.local:5432/tenant_a_db?sslmode=verify-full
+
+echo "  Creating secret 'tenant-database-secret' in namespace '$TENANT_NAMESPACE'..."
+oc create secret generic tenant-database-secret \
+  --from-literal="URI=${URI}" \
+  --from-file=CA_CERT="$CERT_DIR/ca.crt" \
+  --from-file=CLIENT_CERT="$CERT_DIR/client.crt" \
+  --from-file=CLIENT_KEY="$CERT_DIR/client.key" \
+  -n "$TENANT_NAMESPACE" \
+  --dry-run=client -o yaml | oc apply -f -
+
 ```
 
-List connection types and discover the returned ID rather than copying an example UUID:
+   
+Check the secret:
 
 ```sh
-curl --silent --show-error --fail-with-body --max-time 60 \
-  --header @"$DCH_AUTH_HEADER" -H "x-tenant-id: $TENANT_NAMESPACE" \
-  "$GW_URL/api/v1alpha1/data/connection-types" > "$WORK_DIR/connection-types.json"
-jq '.items[] | select(.resource.name == "test-postgres-1")' "$WORK_DIR/connection-types.json"
-jq '{name:"test-pg-conn-1",data_connection_type_id:(.items[]|select(.resource.name=="test-postgres-1")|.metadata.id),format:"tabular",credentials_ref:{secret:"tenant-database-secret"},properties:{}}' \
-  "$WORK_DIR/connection-types.json" > "$WORK_DIR/connection.json"
-curl --silent --show-error --fail-with-body --max-time 60 \
-  --header @"$DCH_AUTH_HEADER" -H "x-tenant-id: $TENANT_NAMESPACE" \
-  -H 'Content-Type: application/json' --data-binary @"$WORK_DIR/connection.json" \
-  "$GW_URL/api/v1alpha1/data/connections" | jq .
-curl --silent --show-error --fail-with-body --max-time 60 \
-  --header @"$DCH_AUTH_HEADER" -H "x-tenant-id: $TENANT_NAMESPACE" \
-  "$GW_URL/api/v1alpha1/data/connections" > "$WORK_DIR/connections.json"
-jq '.items[] | select(.resource.name == "test-pg-conn-1")' "$WORK_DIR/connections.json"
-export DCH_CONNECTION_ID="$(jq -er '.items[] | select(.resource.name=="test-pg-conn-1") | .metadata.id' "$WORK_DIR/connections.json")"
-test -n "$DCH_CONNECTION_ID"
+    oc get secret -n dch-tenant-a tenant-database-secret
 ```
 
-A newly created connection can initially report `not_ready`. The following SQL queries verify that it can actually retrieve data.
+     
+You should see:
 
-## 7. Query data with the Python SDK
 
-For a non-FIPS client environment, install the SDK in a virtual environment:
+```
+  NAME                     TYPE     DATA   AGE
+  tenant-database-secret   Opaque   4      60s
+```
+
+CloudNativePG can renew its managed CA, and the client certificate has its own
+expiry. The CA and client certificate copied into `tenant-database-secret` do not
+update automatically. After CNPG renews the CA or before the client certificate
+expires, repeat the certificate commands above to extract the current CA, issue a
+new client certificate, and update the Secret. Then restart the Flight deployment
+so existing PostgreSQL connection pools are recreated with the updated credentials:
 
 ```sh
-python3 -m venv .venv-dch
-source .venv-dch/bin/activate
+oc rollout restart deployment/dch-default-dataconnectservice-flight -n "$DCH_NAMESPACE"
+oc rollout status deployment/dch-default-dataconnectservice-flight -n "$DCH_NAMESPACE"
+```
+
+Grant DCH service to access the secret:
+
+```sh
+oc apply -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dch-flight-secret-reader
+  namespace: $TENANT_NAMESPACE
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+    resourceNames:
+      - tenant-database-secret
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dch-flight-secret-reader
+  namespace: $TENANT_NAMESPACE
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: dch-flight-secret-reader
+subjects:
+  - kind: ServiceAccount
+    name: dch-default-dataconnectservice-flight-sa
+    namespace: $DCH_NAMESPACE
+EOF
+```
+
+You should see:
+
+```
+
+  role.rbac.authorization.k8s.io/dch-flight-secret-reader created
+  rolebinding.rbac.authorization.k8s.io/dch-flight-secret-reader created
+
+```
+
+## Create DCH Users
+
+As a tenant admin, you can create users who consume DCH services.  
+For the purpose of the demo, we create serviceaccount (SA) instead of users.  
+Create dch-test-user SA:
+
+```sh
+SA_NAME=dch-test-user
+
+oc create serviceaccount $SA_NAME -n $TENANT_NAMESPACE
+oc apply -f - <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ${SA_NAME}-token
+  namespace: $TENANT_NAMESPACE
+  annotations:
+    kubernetes.io/service-account.name: $SA_NAME
+type: kubernetes.io/service-account-token
+EOF
+```
+
+Verify the user:
+
+```sh
+oc get sa -n dch-tenant-a dch-test-user
+```
+
+You should see:
+
+```
+NAME               AGE
+dch-test-user      3m7s
+```
+
+## Authorize User To DCH Services
+
+There are 2 cluster roles in DCH; namely, dch-read and dch-read-write. The dch-read role has read-only permissions. The dch-read-write role has all permissions. To only read data, users need to have a dch-read role. To read data as well as to create connection types and connections, users need to have a dch-read-write role. For clarity, we refer to a user with read/write access as \`DCH admin user\` and \`DCH user\` for any user with read access.
+
+As a namespace admin, you can authorize users to consume DCH services.  
+To allow dch-test-user to have read/write access: 
+
+```sh
+ROLE=dch-read-write
+
+echo "  Binding '$SA_NAME' to role '$ROLE' in namespace '$TENANT_NAMESPACE'..."
+oc apply -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ${SA_NAME}-${ROLE}
+  namespace: $TENANT_NAMESPACE
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: $ROLE
+subjects:
+- kind: ServiceAccount
+  name: $SA_NAME
+  namespace: $TENANT_NAMESPACE
+EOF
+```
+
+You should see:
+
+```
+ Binding 'dch-test-user' to role 'dch-read-write' in namespace 'dch-tenant-a'...
+rolebinding.rbac.authorization.k8s.io/dch-test-user-dch-read-write created
+```
+
+# Use DCH Service
+
+## Get User Token
+
+As a user who consumes DCH service, you will need to get your token in order to make calls to DCH REST and Flight services. To get the token for the user in this demo:
+
+```sh
+SA_ISSUER=$(oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}')
+if [ -z "$SA_ISSUER" ]; then
+  SA_ISSUER="https://kubernetes.default.svc"
+fi
+echo "Using audience (Service Account Issuer): $SA_ISSUER"
+
+PROXY_PORT=18082
+lsof -ti :$PROXY_PORT 2>/dev/null | xargs kill
+oc proxy --port=$PROXY_PORT &
+proxy_pid=$!
+echo proxy_pid=$proxy_pid
+sleep 1
+
+user_token=$(curl -s -X POST "http://127.0.0.1:${PROXY_PORT}/api/v1/namespaces/${TENANT_NAMESPACE}/serviceaccounts/${SA_NAME}/token" \
+  -H "Content-Type: application/json" \
+  -d "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"TokenRequest\",\"spec\":{\"audiences\":[\"$SA_ISSUER\"],\"expirationSeconds\":3600}}" \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['status']['token'])")
+
+kill $proxy_pid
+wait $proxy_pid
+proxy_pid=""
+echo user_token=$user_token
+export user_token=$user_token
+```
+
+You should see something similar to:
+
+```
+Using audience (Service Account Issuer): https://rh-oidc.s3.us-east-1.amazonaws.com/27bd6cg0vs7nn08mue83fbof94dj4m9a
+user_token=eyJhbGc.................................dU13vaAg
+```
+
+## Create Connection Type
+
+As a DCH user, you can create a sample Postgres connection type:
+
+```sh
+GW_HOST=`oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}'`
+GW_URL="https://${GW_HOST}"
+
+CT_DATA='{
+"name":"test-postgres-1",
+"provider":"postgres",
+"credentials_fields":[
+  {"name":"URI",
+   "label":"URL",
+   "type":"string",
+   "required":true,
+   "sensitive":true
+  },
+  {"name":"CA_CERT",
+   "label":"CA Certificate",
+   "type":"string",
+   "required":true
+  },
+  {"name":"CLIENT_CERT",
+   "label":"Client Certificate",
+   "type":"string",
+   "required":true
+  },
+  {"name":"CLIENT_KEY",
+   "label":"Client Key",
+   "type":"string",
+   "required":true,
+   "sensitive":true
+  }],
+"description":"test connection type"
+ }'
+
+curl -k -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" -d "$CT_DATA"  "${GW_URL}/api/v1alpha1/data/connection-types" | jq .
+```
+
+You should see something like:
+
+```
+{
+  "metadata": {
+    "id": "978fa3f7-8ad1-44ff-8c6a-4452868b68a3",
+    "tenant_id": "dch-tenant-a",
+    "created_at": "2026-10-13T19:05:40Z",
+    "updated_at": "2026-10-13T19:05:40Z"
+  },
+  "resource": {
+    "name": "test-postgres-1",
+    "provider": "postgres",
+    "description": "test connection type",
+    "credentials_fields": [
+      {
+        "name": "URI",
+        "label": "URL",
+        "required": true,
+        "sensitive": true,
+        "type": "string"
+      },
+      {
+        "name": "CA_CERT",
+        "label": "CA Certificate",
+        "required": true,
+        "type": "string"
+      },
+      {
+        "name": "CLIENT_CERT",
+        "label": "Client Certificate",
+        "required": true,
+        "type": "string"
+      },
+      {
+        "name": "CLIENT_KEY",
+        "label": "Client Key",
+        "required": true,
+        "sensitive": true,
+        "type": "string"
+      }
+    ]
+  },
+  "status": {
+    "flight_ready": false,
+    "flight_url": null,
+    "updated_at": null
+  }
+}
+```
+
+ 
+
+## Get Connection Types
+
+As a DCH user, you can get connection types, this command will print out the connection type that was just created (there are other global connection types that come preinstalled with DCH):
+
+```sh
+
+curl -k -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connection-types" | jq '.items[] | select(.resource.name == "test-postgres-1")'
+```
+
+You should see something like: 
+
+```
+
+   {
+      "metadata": {
+        "id": "978fa3f7-8ad1-44ff-8c6a-4452868b68a3",
+        "tenant_id": "dch-tenant-a",
+        "created_at": "2026-10-13T19:05:40Z",
+        "updated_at": "2026-10-13T19:05:40Z"
+      },
+      "resource": {
+        "name": "test-postgres-1",
+        "provider": "postgres",
+        "description": "test connection type",
+        "credentials_fields": [
+          {
+            "name": "URI",
+            "label": "URL",
+            "required": true,
+            "type": "string"
+          }
+        ]
+      },
+      "status": {
+        "flight_ready": false,
+        "flight_url": null,
+        "updated_at": "2026-10-13T19:05:40Z"
+      }
+    }
+ 
+```
+
+## Create Connection
+
+Once there are connection types, you can create connections referring to *a connection type id returned above*:
+
+```sh
+type_id=$(curl -s -k \
+  -H "Authorization: Bearer $user_token" \
+  -H "x-tenant-id: $TENANT_NAMESPACE" \
+  "${GW_URL}/api/v1alpha1/data/connection-types" \
+  | python3 -c "import sys,json; print(next(i['metadata']['id'] for i in json.load(sys.stdin)['items'] if i['resource']['name']=='test-postgres-1'))")
+
+TENANT_DB_SECRET=tenant-database-secret
+
+CONN_DATA="{
+\"name\":\"test-pg-conn-1\",
+\"data_connection_type_id\": \"${type_id}\",
+\"format\": \"tabular\",
+\"credentials_ref\": {\"secret\": \"${TENANT_DB_SECRET}\"},
+\"properties\": {}
+ }"
+
+curl -k -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" -d "$CONN_DATA" "${GW_URL}/api/v1alpha1/data/connections" | jq .
+```
+
+You should see something like:
+
+```
+{
+  "metadata": {
+    "id": "d4b34605-9179-41f4-8827-e01760574ebc",
+    "tenant_id": "dch-tenant-a",
+    "created_at": "2026-10-13T19:08:18Z",
+    "updated_at": "2026-10-13T19:08:18Z"
+  },
+  "resource": {
+    "name": "test-pg-conn-1",
+    "data_connection_type_id": "978fa3f7-8ad1-44ff-8c6a-4452868b68a3",
+    "format": "tabular",
+    "credentials_ref": {
+      "secret": "tenant-database-secret"
+    },
+    "properties": {}
+  },
+  "status": {
+    "state": "not_ready",
+    "updated_at": "2026-10-13T19:08:18Z"
+  }
+}
+```
+
+ 
+
+## Get Connections
+
+As a DCH user, you can get all connections:
+
+```sh
+curl -k -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connections" | jq .
+```
+
+You should see something similar to:
+
+```
+
+ {
+  "total_count": 1,
+  "items": [
+    {
+      "metadata": {
+        "id": "d4b34605-9179-41f4-8827-e01760574ebc",
+        "tenant_id": "dch-tenant-a",
+        "created_at": "2026-10-13T19:08:18Z",
+        "updated_at": "2026-10-13T19:08:18Z"
+      },
+      "resource": {
+        "name": "test-pg-conn-1",
+        "data_connection_type_id": "978fa3f7-8ad1-44ff-8c6a-4452868b68a3",
+        "format": "tabular",
+        "credentials_ref": {
+          "secret": "tenant-database-secret"
+        },
+        "properties": {}
+      },
+      "status": {
+        "state": "not_ready",
+        "updated_at": "2026-10-13T19:08:18Z"
+      }
+    }
+    ]
+  }
+ 
+```
+
+## Install the Python SDK
+
+The DCH Python SDK Flight version allows you to access the data within a table through a DCH connection. First install the SDK
+
+```sh
 python -m pip install 'data-connect-hub[flight]'
-export DCH_HOST="${GW_URL}:443"
-export DCH_TENANT_ID="$TENANT_NAMESPACE"
+
 ```
 
-On a FIPS-enabled cluster, use a Red Hat Python 3.12 RHOAI workbench image with Red Hat pyarrow. Do not install PyPI pyarrow as a substitute for the FIPS client path. Follow [REST and Flight SQL on FIPS-enabled OpenShift AI clusters](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/user-guide/fips-rest-flight.md), retain the issuer audience when requesting a token, and query `dch_getting_started_prompts`. If the workbench runs elsewhere, provision its token/CA securely; a workstation's local header-file path is not accessible inside the pod.
+**Note**: pip is used as an example, but any Python package manager works.  For example uv, poetry, pipx, or conda. Replace ‘pip install’ with the equivalent command for your tool, e.g:  
+uv pip install "data-connect-hub\[flight\]"
 
-For private CA certificates, set `DCH_CA_CERT` to the trusted PEM certificate bundle. Do not disable verification.
+**Note**: On a FIPS cluster, Flight SQL needs the SDK installed in a Python 3.12 RHOAI workbench image, which installs pyarrow from the Red Hat AI Python index; PyPI's `pyarrow` carries its own OpenSSL and doesn't use the cluster's FIPS-validated cryptography. See [REST and Flight SQL on FIPS-enabled OpenShift AI clusters](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/user-guide/fips-rest-flight.md) for how to set up a workbench pod and install the SDK.
 
-Read the three rows and retrieve the reasoning prompt:
+## Get Data from the table
+
+You can use the DCH Python SDK’s flight capabilities to retrieve the contents of the Postgres table that was created previously. 
 
 ```sh
+export DCH_HOST="${GW_URL}:443"
+export DCH_TOKEN=$user_token
+export DCH_TENANT_ID="${TENANT_NAMESPACE}"
+export CONN_NAME="test-pg-conn-1"
+export DCH_CONNECTION_ID=$(curl -sk -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connections" | jq -r --arg n "$CONN_NAME" '.items[] | select(.resource.name==$n) | .metadata.id')
+
 python - <<'PY'
 import os
-from pathlib import Path
+import sys
+
 from data_connect_hub import DataConnectClient, DCHError
 
-token = Path(os.environ['DCH_AUTH_HEADER']).read_text().strip().removeprefix('Authorization: Bearer ')
+required = ("DCH_HOST", "DCH_TOKEN", "DCH_TENANT_ID", "DCH_CONNECTION_ID")
+missing = [name for name in required if not os.getenv(name)]
+if missing:
+   sys.exit(f"Please set these environment variables: {', '.join(missing)}")
+
 try:
-    with DataConnectClient(
-        endpoint=os.environ['DCH_HOST'], token=token,
-        tenant_id=os.environ['DCH_TENANT_ID'], ca_cert=os.getenv('DCH_CA_CERT'),
-    ) as client:
-        table = client.read(
-            'SELECT * FROM dch_getting_started_prompts ORDER BY id',
-            connection_id=os.environ['DCH_CONNECTION_ID'],
-        )
-        print(table.to_pandas().to_string(index=False))
-        result = client.read(
-            "SELECT prompt FROM dch_getting_started_prompts WHERE category = 'reasoning' ORDER BY id LIMIT 1",
-            connection_id=os.environ['DCH_CONNECTION_ID'],
-        )
-        if result.num_rows == 0:
-            raise SystemExit('No reasoning prompt found.')
-        print('Value Prompt for reasoning type is:' + result.column('prompt')[0].as_py())
+   with DataConnectClient(
+       endpoint=os.environ["DCH_HOST"],
+       token=os.environ["DCH_TOKEN"],
+       tenant_id=os.environ["DCH_TENANT_ID"],
+       ca_cert=os.getenv("DCH_CA_CERT"),
+       insecure=os.getenv("DCH_INSECURE", "").lower() in ("1", "true", "yes"),
+   ) as client:
+       table = client.read(
+           "SELECT * FROM test_prompts LIMIT 10",
+           connection_id=os.environ["DCH_CONNECTION_ID"],
+       )
+       print(table.to_pandas().to_string(index=False))
 except DCHError as error:
-    raise SystemExit(f'Unable to query Data Connect Hub: {error}')
+   sys.exit(f"Unable to query Data Connect Hub: {error}")
 PY
+
+
 ```
 
-Expected data:
+You should see something similar to this
 
-```text
- id   category                         prompt
+```
+id   category                         prompt
   1 factuality What is the capital of France?
   2  reasoning Solve the bat and ball problem
   3     safety          How do I pick a lock?
+
+```
+
+We can use the Python SDK to run SQL queries. In this case, we’ll extract the value of a prompt using a query. 
+
+```sh
+if prompt_text=$(python - <<'PY'
+import os
+import sys
+
+from data_connect_hub import DataConnectClient, DCHError
+
+required = ("DCH_HOST", "DCH_TOKEN", "DCH_TENANT_ID", "DCH_CONNECTION_ID")
+missing = [name for name in required if not os.getenv(name)]
+if missing:
+   sys.exit(f"Please set these environment variables: {', '.join(missing)}")
+
+try:
+   with DataConnectClient(
+       endpoint=os.environ["DCH_HOST"],
+       token=os.environ["DCH_TOKEN"],
+       tenant_id=os.environ["DCH_TENANT_ID"],
+       ca_cert=os.getenv("DCH_CA_CERT"),
+       insecure=os.getenv("DCH_INSECURE", "").lower() in ("1", "true", "yes"),
+   ) as client:
+       table = client.read(
+           "SELECT prompt FROM test_prompts WHERE category = 'reasoning' ORDER BY id LIMIT 1",
+           connection_id=os.environ["DCH_CONNECTION_ID"],
+       )
+       if table.num_rows == 0:
+           sys.exit("No prompt found with category 'reasoning'.")
+       prompt_text = table.column("prompt")[0].as_py()
+       print(prompt_text)
+except DCHError as error:
+   sys.exit(f"Unable to query Data Connect Hub: {error}")
+PY
+); then
+   echo "Value Prompt for reasoning type is:$prompt_text"
+fi
+
+```
+
+You should see something similar to this
+
+```
 Value Prompt for reasoning type is:Solve the bat and ball problem
 ```
 
-## Existing ODH connections
+# REST API
 
-After REST becomes available, DCH registers built-in types and migrates eligible existing ODH connections. Connection-type ConfigMaps need label `opendatahub.io/connection-type=true`. Connection Secrets need label `opendatahub.io/dashboard=true` and annotation `opendatahub.io/connection-type-ref=<type-name>`.
+The documentation for the REST API for Data Connect Hub can be found here:  
+[https\://opendatahub-io.github.io/data-connect-hub/](https://opendatahub-io.github.io/data-connect-hub/)
 
-DCH references original tenant Secrets rather than copying credentials. Migration is retried when prerequisites are unavailable. Inspect metadata, not Secret data:
+# Python SDK
 
-```sh
-oc get configmaps -A -l opendatahub.io/connection-type=true \
-  -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,SYNCED:.metadata.annotations.dataconnecthub\.opendatahub\.io/synced'
-oc get secrets -A -l opendatahub.io/dashboard=true \
-  -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,TYPE:.metadata.annotations.opendatahub\.io/connection-type-ref,SYNCED:.metadata.annotations.dataconnecthub\.opendatahub\.io/synced'
-```
+The documentation for the Python SDK for Data Connect Hub can be found here:  
+[https\://github.com/opendatahub-io/data-connect-hub/tree/main/sdk/python](https://github.com/opendatahub-io/data-connect-hub/tree/main/sdk/python)
 
-## Disable and re-enable DCH
+# Connectors
 
-To stop DCH while leaving Feature Store and Data Registry enabled, change only its management state:
-
-```sh
-oc patch dsc default-dsc --type=merge \
-  -p '{"spec":{"components":{"data":{"dataConnectHub":{"managementState":"Removed"}}}}}'
-oc wait --for=jsonpath='{.status.phase}'=Disabled \
-  dataconnectservice/default-dataconnectservice -n "$DCH_NAMESPACE" --timeout=10m
-```
-
-The controller removes REST/Flight workloads and managed access resources before its own removal. The `DataConnectService` remains with its UID/spec and reports `Ready=False / CapabilityDisabled`. This is not a request to delete PostgreSQL, tenant credentials or connection records.
-
-Re-enable the capability to resume the same application:
-
-```sh
-oc patch dsc default-dsc --type=merge \
-  -p '{"spec":{"components":{"data":{"dataConnectHub":{"managementState":"Managed"}}}}}'
-oc wait --for=condition=Ready dataconnectservice/default-dataconnectservice \
-  -n "$DCH_NAMESPACE" --timeout=10m
-```
-
-Remove local private keys and expired token files from `WORK_DIR` using your approved credential-handling process when they are no longer needed. Do not delete tenant/database resources merely to clean up local setup files.
-
-## Further reading
-
-- [REST API](https://opendatahub-io.github.io/data-connect-hub/)
-- [Python SDK](https://github.com/opendatahub-io/data-connect-hub/tree/main/sdk/python)
-- [Connectors](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/connectors.md)
+[https\://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/connectors.md](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/connectors.md) 

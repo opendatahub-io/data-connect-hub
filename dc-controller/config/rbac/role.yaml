@@ -8,7 +8,6 @@ rules:
   - ""
   resources:
   - configmaps
-  - secrets
   - serviceaccounts
   - services
   verbs:
@@ -26,6 +25,17 @@ rules:
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
   - watch
 - apiGroups:
   - apps
@@ -81,28 +91,16 @@ rules:
   resources:
   - dataconnectservices
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
   - update
   - watch
 - apiGroups:
   - dataconnecthub.opendatahub.io
   resources:
   - dataconnectservices/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - dataconnecthub.opendatahub.io
-  resources:
   - dataconnectservices/status
-  - initdataconnections/status
-  - initdataconnectiontypes/status
   verbs:
-  - get
-  - patch
   - update
 - apiGroups:
   - dataconnecthub.opendatahub.io
@@ -118,6 +116,15 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - dataconnecthub.opendatahub.io
+  resources:
+  - initdataconnections/status
+  - initdataconnectiontypes/status
+  verbs:
+  - get
+  - patch
+  - update
 - apiGroups:
   - dataconnecthub.opendatahub.io
   resources:

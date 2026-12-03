@@ -1029,9 +1029,12 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "test-support",
  "thiserror 2.0.21",
+ "tokio",
  "tonic",
  "tracing",
  "tracing-opentelemetry",
@@ -1791,6 +1794,7 @@ dependencies = [
  "parquet",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2783,6 +2787,8 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "moka",
+ "ossl",
+ "rustls-ossl",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -3975,9 +3981,10 @@ dependencies = [
  "futures",
  "moka",
  "serde_json",
- "sqlx 0.8.6",
+ "sqlx 0.9.0",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -4435,6 +4442,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tonic",
@@ -5123,6 +5131,7 @@ version = "0.9.0"
 source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
 dependencies = [
  "base64 0.22.1",
+ "bigdecimal",
  "bytes",
  "cfg-if",
  "chrono",
@@ -5275,6 +5284,7 @@ name = "sqlx-mysql"
 version = "0.9.0"
 source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
 dependencies = [
+ "bigdecimal",
  "bitflags 2.13.2",
  "byteorder",
  "bytes",
@@ -5343,6 +5353,7 @@ version = "0.9.0"
 source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
 dependencies = [
  "atoi 2.0.0",
+ "bigdecimal",
  "bitflags 2.13.2",
  "byteorder",
  "chrono",
@@ -5355,6 +5366,7 @@ dependencies = [
  "itoa",
  "log",
  "memchr",
+ "num-bigint 0.4.8",
  "serde",
  "serde_json",
  "smallvec",
@@ -6080,7 +6092,6 @@ dependencies = [
  "futures",
  "mime",
  "moka",
- "opendal",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

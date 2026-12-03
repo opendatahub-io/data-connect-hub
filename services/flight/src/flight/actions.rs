@@ -120,7 +120,7 @@ impl DataIngestionService {
 
         let resolver = InlineCredsResolver::new(credentials.clone());
 
-        connector
+        let reader = connector
             .get_reader(
                 &DataConnectionResource {
                     metadata: ResourceMetadata {
@@ -143,6 +143,8 @@ impl DataIngestionService {
             )
             .await
             .map_err(map_connector_error)?;
+
+        reader.check_connection().await.map_err(map_connector_error)?;
 
         let result = arrow_flight::Result {
             body: Vec::new().into(),

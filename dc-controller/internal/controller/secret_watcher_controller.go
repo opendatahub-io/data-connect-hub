@@ -37,19 +37,26 @@ const (
 )
 
 // SecretWatcherReconciler watches ODH connection Secrets
-// (labelled opendatahub.io/dashboard: "true") and migrates them
-// to DCH connections via the REST API. The credential data is
-// never stored — only a secret_ref pointing to the original Secret.
-// It is a one-shot per Secret: once synced, an annotation is set.
+// (labelled opendatahub.io/dashboard: "true") and migrates those
+// annotated opendatahub.io/connection-type-ref to DCH connections
+// via the REST API. The credential data is never stored — only a
+// credentials_ref pointing to the original Secret. It is a one-shot
+// per Secret: once migrated, the dataconnecthub.opendatahub.io/synced
+// annotation is set and the Secret is skipped on future reconciles.
 type SecretWatcherReconciler struct {
 	client.Client
 	Scheme     *runtime.Scheme
 	RestClient ConnectionMigrationClient
 }
 
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;update;patch
+// Label filtering happens client-side in the watch predicate, so the
+// cache requires cluster-wide list/watch on Secrets. get fetches the
+// Secret in each reconcile and patch records the synced annotation.
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;patch
 
 func (r *SecretWatcherReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	capabilityCleanupFence.RLock()
+	defer capabilityCleanupFence.RUnlock()
 	log := logf.FromContext(ctx)
 
 	var secret corev1.Secret
