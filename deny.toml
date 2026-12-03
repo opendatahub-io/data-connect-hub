@@ -135,4 +135,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/loicmarchal/kryoptic",
     "https://github.com/praxis-proxy/sqlx",
+    # Fork of neo4j-labs/neo4rs making the rustls ring feature optional.
+    "https://github.com/opendatahub-io/neo4rs",
 ]
