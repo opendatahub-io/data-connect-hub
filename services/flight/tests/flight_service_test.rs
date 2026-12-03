@@ -429,11 +429,7 @@ async fn test_disabled_connector_rejects_tabular_read() {
         .unwrap_err();
 
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert!(
-        error
-            .message()
-            .contains("no connector registered for provider 'sqlite'")
-    );
+    assert_eq!(error.message(), "connector configuration error");
 }
 
 #[tokio::test]
@@ -465,9 +461,5 @@ async fn test_disabled_connector_rejects_binary_download() {
         .unwrap_err();
 
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert!(
-        error
-            .message()
-            .contains("no connector registered for provider 'sqlite'")
-    );
+    assert_eq!(error.message(), "connector configuration error");
 }
