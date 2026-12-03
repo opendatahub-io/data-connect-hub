@@ -18,8 +18,11 @@ use commons::api::connector::FlightConnector;
 use commons::utils::config::ConnectorConfig;
 use moka::future::Cache;
 use sqlx::Acquire;
-use sqlx::postgres::{PgConnectOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgRow, PgSslMode};
+use sqlx::{AssertSqlSafe, SqlSafeStr};
 use sqlx::{Column, Executor, PgPool, Row, Statement, TypeInfo};
+use sqlx_fips as sqlx;
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 use tracing::info;
@@ -29,6 +32,8 @@ use crate::pgvector;
 const PG_READ_ONLY_SQL_TRANSACTION: &str = "25006";
 const KEY_URI: &str = "URI";
 const KEY_CA_CERT: &str = "CA_CERT";
+const KEY_CLIENT_CERT: &str = "CLIENT_CERT";
+const KEY_CLIENT_KEY: &str = "CLIENT_KEY";
 
 pub(crate) fn map_sqlx_error(e: sqlx::Error) -> ConnectorError {
     if let sqlx::Error::Database(ref db_err) = e
@@ -42,6 +47,60 @@ pub(crate) fn map_sqlx_error(e: sqlx::Error) -> ConnectorError {
 pub struct PgConnector {
     pools: Cache<String, PgPool>,
     config: ConnectorConfig,
+}
+
+fn pg_connect_options(credentials: &HashMap<String, String>) -> Result<PgConnectOptions, ConnectorError> {
+    let url = credentials
+        .get(KEY_URI)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_URI}' credential is required")))?;
+
+    let parsed_url = url::Url::parse(url.as_str())
+        .map_err(|e| ConnectorError::ConnectionError(format!("invalid PostgreSQL URL: {e}")))?;
+    if parsed_url.password().is_some() || parsed_url.query_pairs().any(|(key, _)| key == "password") {
+        return Err(ConnectorError::ConnectionError(
+            "'URI' must not contain a password; use CLIENT_CERT and CLIENT_KEY instead".to_string(),
+        ));
+    }
+
+    let mut options = PgConnectOptions::from_str(url.as_str())
+        .map_err(|e| ConnectorError::ConnectionError(format!("invalid PostgreSQL URL: {e}")))?;
+
+    if !matches!(options.get_ssl_mode(), PgSslMode::VerifyFull) {
+        return Err(ConnectorError::ConnectionError(
+            "'URI' must set sslmode=verify-full".to_string(),
+        ));
+    }
+
+    let ca_cert = credentials
+        .get(KEY_CA_CERT)
+        .filter(|cert| !cert.is_empty())
+        .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_CA_CERT}' credential is required")))?;
+    options = options.ssl_root_cert_from_pem(ca_cert.as_bytes().to_vec());
+
+    let client_cert = credentials.get(KEY_CLIENT_CERT).filter(|cert| !cert.is_empty());
+    let client_key = credentials.get(KEY_CLIENT_KEY).filter(|key| !key.is_empty());
+
+    match (client_cert, client_key) {
+        (Some(cert), Some(key)) => {
+            options = options
+                .ssl_client_cert_from_pem(cert.as_bytes())
+                .ssl_client_key_from_pem(key.as_bytes());
+        },
+        (None, None) => {},
+        (Some(_), None) => {
+            return Err(ConnectorError::ConnectionError(format!(
+                "'{KEY_CLIENT_CERT}' and '{KEY_CLIENT_KEY}' must be provided together"
+            )));
+        },
+        (None, Some(_)) => {
+            return Err(ConnectorError::ConnectionError(format!(
+                "'{KEY_CLIENT_CERT}' and '{KEY_CLIENT_KEY}' must be provided together"
+            )));
+        },
+    }
+
+    Ok(options)
 }
 
 const PROVIDER: &str = "postgres";
@@ -89,16 +148,7 @@ impl FlightConnector for PgConnector {
             .pools
             .try_get_with(cache_key, async {
                 let credentials = credentials_resolver.resolve(data_connection).await?;
-                let url = credentials
-                    .get(KEY_URI)
-                    .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_URI}' credential is required")))?;
-
-                let mut options = PgConnectOptions::from_str(url.as_str())
-                    .map_err(|e| ConnectorError::ConnectionError(format!("invalid PostgreSQL URL: {e}")))?;
-
-                if let Some(ca_cert) = credentials.get(KEY_CA_CERT) {
-                    options = options.ssl_root_cert_from_pem(ca_cert.as_bytes().to_vec());
-                }
+                let options = pg_connect_options(&credentials)?;
 
                 sqlx::pool::PoolOptions::<sqlx::Postgres>::new()
                     .acquire_timeout(connection_timeout)
@@ -127,7 +177,11 @@ impl DataReader for PgReader {
 
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER))]
     async fn schema(&self, query: &str) -> Result<Arc<Query>, ConnectorError> {
-        let statement = self.pool.prepare(query).await.map_err(map_sqlx_error)?;
+        let statement = self
+            .pool
+            .prepare(AssertSqlSafe(query.to_string()).into_sql_str())
+            .await
+            .map_err(map_sqlx_error)?;
 
         let fields: Vec<Field> = statement
             .columns()
@@ -154,7 +208,7 @@ impl DataReader for PgReader {
                 .map_err(map_sqlx_error)?;
 
             {
-                let mut rows = sqlx::query(query.as_str()).fetch(&mut *tx);
+                let mut rows = sqlx::query(AssertSqlSafe(query)).fetch(&mut *tx);
                 let mut chunk = Vec::with_capacity(batch_size);
 
                 while let Some(row) = rows.next().await {
@@ -231,7 +285,11 @@ impl DataReader for PgReader {
                     table_name.replace('"', "\"\"")
                 );
                 let query = format!("SELECT * FROM {} LIMIT 0", qualified);
-                let statement = self.pool.prepare(&query).await.map_err(map_sqlx_error)?;
+                let statement = self
+                    .pool
+                    .prepare(AssertSqlSafe(query).into_sql_str())
+                    .await
+                    .map_err(map_sqlx_error)?;
 
                 let fields: Vec<Field> = statement
                     .columns()
@@ -579,6 +637,102 @@ mod tests {
             ConnectorConfig::default(),
         );
         assert_eq!(connector.provider(), "postgres");
+    }
+
+    #[test]
+    fn test_client_credentials_are_optional() {
+        let credentials = HashMap::from([
+            (
+                KEY_URI.to_string(),
+                "postgresql://user@localhost/db?sslmode=verify-full".to_string(),
+            ),
+            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+        ]);
+
+        let options = pg_connect_options(&credentials).expect("client credentials should be optional");
+        assert!(matches!(options.get_ssl_mode(), PgSslMode::VerifyFull));
+    }
+
+    #[test]
+    fn test_client_credentials_must_be_provided_together() {
+        let credentials = HashMap::from([
+            (
+                KEY_URI.to_string(),
+                "postgresql://user@localhost/db?sslmode=verify-full".to_string(),
+            ),
+            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+            (KEY_CLIENT_CERT.to_string(), "client certificate".to_string()),
+        ]);
+        let error = pg_connect_options(&credentials).unwrap_err();
+        assert!(error.to_string().contains(KEY_CLIENT_CERT));
+        assert!(error.to_string().contains(KEY_CLIENT_KEY));
+
+        let credentials = HashMap::from([
+            (
+                KEY_URI.to_string(),
+                "postgresql://user@localhost/db?sslmode=verify-full".to_string(),
+            ),
+            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+            (KEY_CLIENT_KEY.to_string(), "client key".to_string()),
+        ]);
+        let error = pg_connect_options(&credentials).unwrap_err();
+        assert!(error.to_string().contains(KEY_CLIENT_CERT));
+        assert!(error.to_string().contains(KEY_CLIENT_KEY));
+    }
+
+    #[test]
+    fn test_verify_full_is_required() {
+        for uri in [
+            "postgresql://user@localhost/db",
+            "postgresql://user@localhost/db?sslmode=disable",
+            "postgresql://user@localhost/db?sslmode=allow",
+            "postgresql://user@localhost/db?sslmode=prefer",
+            "postgresql://user@localhost/db?sslmode=require",
+            "postgresql://user@localhost/db?sslmode=verify-ca",
+        ] {
+            let credentials = HashMap::from([
+                (KEY_URI.to_string(), uri.to_string()),
+                (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+            ]);
+            let error = pg_connect_options(&credentials).unwrap_err();
+            assert!(error.to_string().contains("sslmode=verify-full"));
+        }
+    }
+
+    #[test]
+    fn test_ca_certificate_is_required() {
+        let credentials = HashMap::from([(
+            KEY_URI.to_string(),
+            "postgresql://user@localhost/db?sslmode=verify-full".to_string(),
+        )]);
+        let error = pg_connect_options(&credentials).unwrap_err();
+        assert!(error.to_string().contains(KEY_CA_CERT));
+    }
+
+    #[test]
+    fn test_url_password_is_rejected() {
+        let credentials = HashMap::from([
+            (
+                KEY_URI.to_string(),
+                "postgresql://user:secret@localhost/db?sslmode=verify-full".to_string(),
+            ),
+            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+        ]);
+        let error = pg_connect_options(&credentials).unwrap_err();
+        assert!(error.to_string().contains("must not contain a password"));
+    }
+
+    #[test]
+    fn test_query_parameter_password_is_rejected() {
+        let credentials = HashMap::from([
+            (
+                KEY_URI.to_string(),
+                "postgresql://user@localhost/db?sslmode=verify-full&password=secret".to_string(),
+            ),
+            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+        ]);
+        let error = pg_connect_options(&credentials).unwrap_err();
+        assert!(error.to_string().contains("must not contain a password"));
     }
 
     #[test]
