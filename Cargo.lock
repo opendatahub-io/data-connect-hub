@@ -3198,8 +3198,7 @@ dependencies = [
 [[package]]
 name = "neo4rs"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43dd99fe7dbc68f754759874d83ec2ca43a61ab7d51c10353d024094805382be"
+source = "git+https://github.com/opendatahub-io/neo4rs?tag=v0.8.0-odh.1#bbd979fcb1dfecf4e72a3678ee7a645757fded93"
 dependencies = [
  "async-trait",
  "backoff",
@@ -3226,8 +3225,7 @@ dependencies = [
 [[package]]
 name = "neo4rs-macros"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53a0d57c55d2d1dc62a2b1d16a0a1079eb78d67c36bdf468d582ab4482ec7002"
+source = "git+https://github.com/opendatahub-io/neo4rs?tag=v0.8.0-odh.1#bbd979fcb1dfecf4e72a3678ee7a645757fded93"
 dependencies = [
  "quote",
  "syn 2.0.119",
