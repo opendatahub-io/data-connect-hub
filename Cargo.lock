@@ -3198,7 +3198,7 @@ dependencies = [
 [[package]]
 name = "neo4rs"
 version = "0.8.0"
-source = "git+https://github.com/vishbhat/neo4rs?branch=v0.8.0-optional-ring#ae71f45834bbcabb4a88eb832e2a565ae4672606"
+source = "git+https://github.com/opendatahub-io/neo4rs?tag=v0.8.0-odh.1#bbd979fcb1dfecf4e72a3678ee7a645757fded93"
 dependencies = [
  "async-trait",
  "backoff",
@@ -3225,7 +3225,7 @@ dependencies = [
 [[package]]
 name = "neo4rs-macros"
 version = "0.3.0"
-source = "git+https://github.com/vishbhat/neo4rs?branch=v0.8.0-optional-ring#ae71f45834bbcabb4a88eb832e2a565ae4672606"
+source = "git+https://github.com/opendatahub-io/neo4rs?tag=v0.8.0-odh.1#bbd979fcb1dfecf4e72a3678ee7a645757fded93"
 dependencies = [
  "quote",
  "syn 2.0.119",

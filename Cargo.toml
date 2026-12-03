@@ -175,6 +175,6 @@ tracing-opentelemetry = "0.33"
 [patch.crates-io]
 # 0.8.0 with the hardcoded tokio-rustls "ring" feature made optional; drop
 # this entry, and the allow-git entry in deny.toml, once a release carries it.
-neo4rs = { git = "https://github.com/vishbhat/neo4rs", branch = "v0.8.0-optional-ring" }
+neo4rs = { git = "https://github.com/opendatahub-io/neo4rs", tag = "v0.8.0-odh.1" }
 ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
 rustls-ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
