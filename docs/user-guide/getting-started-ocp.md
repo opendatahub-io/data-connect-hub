@@ -158,27 +158,25 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
   ```
 * Extract the CloudNativePG CA certificate and key:
   ```sh
-  umask 077
-  CERT_DIR=$(mktemp -d)
   oc get secret dch-postgres-ca -n "$DCH_NAMESPACE" \
-    -o jsonpath='{.data.ca\.crt}' | base64 -d > "$CERT_DIR/cnpg-ca.crt"
+    -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/cnpg-ca.crt
 
   oc get secret dch-postgres-ca -n "$DCH_NAMESPACE" \
-    -o jsonpath='{.data.ca\.key}' | base64 -d > "$CERT_DIR/cnpg-ca.key"
+    -o jsonpath='{.data.ca\.key}' | base64 -d > /tmp/cnpg-ca.key
   ```
 
 * Create a client certificate signed by the CloudNativePG CA. The client certificate’s common name must be exactly `dch`, because PostgreSQL uses that value as the database user name:
   ```sh
   openssl req -newkey rsa:3072 -nodes \
-    -keyout "$CERT_DIR/client.key" \
-    -out "$CERT_DIR/client.csr" \
+    -keyout client.key \
+    -out client.csr \
     -subj "/CN=dch"
 
-  openssl x509 -req -sha256 -in "$CERT_DIR/client.csr" \
-    -CA "$CERT_DIR/cnpg-ca.crt" \
-    -CAkey "$CERT_DIR/cnpg-ca.key" \
+  openssl x509 -req -in client.csr \
+    -CA /tmp/cnpg-ca.crt \
+    -CAkey /tmp/cnpg-ca.key \
     -CAcreateserial \
-    -out "$CERT_DIR/client.crt" \
+    -out client.crt \
     -days 365 \
     -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
   ```
@@ -188,9 +186,9 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
   oc create secret generic dch-database-config \
     --from-literal=secret-config.toml="[database]
   url = \"postgresql://dch@dch-postgres-rw.${DCH_NAMESPACE}.svc.cluster.local:5432/dataconnecthub?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key\"" \
-    --from-file=postgresql-ca.crt="$CERT_DIR/cnpg-ca.crt" \
-    --from-file=postgresql-client.crt="$CERT_DIR/client.crt" \
-    --from-file=postgresql-client.key="$CERT_DIR/client.key" \
+    --from-file=postgresql-ca.crt=/tmp/cnpg-ca.crt \
+    --from-file=postgresql-client.crt=client.crt \
+    --from-file=postgresql-client.key=client.key \
     -n "$DCH_NAMESPACE"
   ```
   ```sh
@@ -201,14 +199,6 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
   ```
   NAME                  TYPE     DATA   AGE
   dch-database-config   Opaque   4      25h
-  ```
-
-  Remove the local CA and client keys and other certificate files after creating the Secret:
-
-  ```sh
-  rm -f "$CERT_DIR/cnpg-ca.crt" "$CERT_DIR/cnpg-ca.key" "$CERT_DIR/cnpg-ca.srl" \
-    "$CERT_DIR/client.key" "$CERT_DIR/client.csr" "$CERT_DIR/client.crt"
-  rmdir "$CERT_DIR"
   ```
 
 ## Install DCH operator
