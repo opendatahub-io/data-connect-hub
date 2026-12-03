@@ -560,11 +560,7 @@ async fn test_flight_check_credentials_rejects_invalid_s3_credentials() {
         .unwrap_err();
 
     assert_eq!(error.code(), tonic::Code::Unavailable);
-    assert!(
-        error.message().contains("InvalidAccessKeyId"),
-        "unexpected error message: {}",
-        error.message()
-    );
+    assert_eq!(error.message(), "data source connection failed");
 }
 
 #[tokio::test]
