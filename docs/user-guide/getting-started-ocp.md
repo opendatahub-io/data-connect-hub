@@ -393,6 +393,10 @@ spec:
     initdb:
       database: tenant_a_db
       owner: tenant_a
+  postgresql:
+    pg_hba:
+      - hostnossl tenant_a_db tenant_a all reject
+      - hostssl tenant_a_db tenant_a all cert
 EOF
 ```
 
@@ -467,31 +471,44 @@ You should see:
   GRANT
 ```
 
-Extract the database URI which is then used to create a secret for DCH to use to access this database instance:
+Create a client certificate and secret for DCH to use to access this database instance:
 
 ```sh
 
-echo "  Extracting database URI from secret 'dch-tenant-postgres-app' in namespace '$TENANT_NAMESPACE'..."
-URI=$(oc get secret dch-tenant-postgres-app -n "$TENANT_NAMESPACE" -o jsonpath='{.data.uri}' 2>/dev/null | base64 -d) || true
+CERT_DIR="$(mktemp -d)"
+chmod 700 "$CERT_DIR"
+umask 077
+trap 'rm -rf "$CERT_DIR"' EXIT
 
-if [ -z "$URI" ]; then
-  echo "  FAILED: could not extract URI from secret 'dch-tenant-postgres-app'"
-  echo "  Run: oc get secret dch-tenant-postgres-app -n $TENANT_NAMESPACE -o yaml"
-fi
+echo "  Extracting database CA from secret 'dch-tenant-postgres-ca' in namespace '$TENANT_NAMESPACE'..."
+oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
+  -o jsonpath='{.data.ca\.crt}' | base64 -d > "$CERT_DIR/ca.crt"
+oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
+  -o jsonpath='{.data.ca\.key}' | base64 -d > "$CERT_DIR/ca.key"
+
+openssl req -newkey rsa:3072 -nodes \
+  -keyout "$CERT_DIR/client.key" \
+  -out "$CERT_DIR/client.csr" \
+  -subj "/CN=tenant_a"
+
+openssl x509 -req -in "$CERT_DIR/client.csr" \
+  -CA "$CERT_DIR/ca.crt" \
+  -CAkey "$CERT_DIR/ca.key" \
+  -CAcreateserial \
+  -out "$CERT_DIR/client.crt" \
+  -days 365 \
+  -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
+
+URI=postgresql://tenant_a@dch-tenant-postgres-rw.dch-tenant-a.svc.cluster.local:5432/tenant_a_db?sslmode=verify-full
 
 echo "  Creating secret 'tenant-database-secret' in namespace '$TENANT_NAMESPACE'..."
-oc apply -n "$TENANT_NAMESPACE" -f - <<EOF
-apiVersion: v1
-kind: Secret
-metadata:
-  name: tenant-database-secret
-stringData:
-  DATABASE_URL: "$URI"
-  URI: "$URI"
-  secret-config.toml: |
-    [database]
-    url = "$URI"
-EOF
+oc create secret generic tenant-database-secret \
+  --from-literal="URI=${URI}" \
+  --from-file=CA_CERT="$CERT_DIR/ca.crt" \
+  --from-file=CLIENT_CERT="$CERT_DIR/client.crt" \
+  --from-file=CLIENT_KEY="$CERT_DIR/client.key" \
+  -n "$TENANT_NAMESPACE" \
+  --dry-run=client -o yaml | oc apply -f -
 
 ```
 
@@ -508,7 +525,19 @@ You should see:
 
 ```
   NAME                     TYPE     DATA   AGE
-  tenant-database-secret   Opaque   3      60s
+  tenant-database-secret   Opaque   4      60s
+```
+
+CloudNativePG can renew its managed CA, and the client certificate has its own
+expiry. The CA and client certificate copied into `tenant-database-secret` do not
+update automatically. After CNPG renews the CA or before the client certificate
+expires, repeat the certificate commands above to extract the current CA, issue a
+new client certificate, and update the Secret. Then restart the Flight deployment
+so existing PostgreSQL connection pools are recreated with the updated credentials:
+
+```sh
+oc rollout restart deployment/flight-service -n dch-services
+oc rollout status deployment/flight-service -n dch-services
 ```
 
 Grant DCH service to access the secret:
@@ -676,7 +705,24 @@ CT_DATA='{
   {"name":"URI",
    "label":"URL",
    "type":"string",
+   "required":true,
+   "sensitive":true
+  },
+  {"name":"CA_CERT",
+   "label":"CA Certificate",
+   "type":"string",
    "required":true
+  },
+  {"name":"CLIENT_CERT",
+   "label":"Client Certificate",
+   "type":"string",
+   "required":true
+  },
+  {"name":"CLIENT_KEY",
+   "label":"Client Key",
+   "type":"string",
+   "required":true,
+   "sensitive":true
   }],
 "description":"test connection type"
  }'
@@ -703,6 +749,26 @@ You should see something like:
         "name": "URI",
         "label": "URL",
         "required": true,
+        "sensitive": true,
+        "type": "string"
+      },
+      {
+        "name": "CA_CERT",
+        "label": "CA Certificate",
+        "required": true,
+        "type": "string"
+      },
+      {
+        "name": "CLIENT_CERT",
+        "label": "Client Certificate",
+        "required": true,
+        "type": "string"
+      },
+      {
+        "name": "CLIENT_KEY",
+        "label": "Client Key",
+        "required": true,
+        "sensitive": true,
         "type": "string"
       }
     ]
