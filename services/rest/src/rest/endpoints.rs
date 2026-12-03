@@ -292,6 +292,75 @@ pub struct BinaryDownloadQuery {
     pub path: String,
 }
 
+const BINARY_DOWNLOAD_FALLBACK_NAME: &str = "download";
+
+/// validate_binary_path rejects download paths containing control characters.
+///
+/// A control character in the filename would only fail HTTP header validation
+/// when the response is assembled, after the flight download ticket has
+/// already been fetched; rejecting it up front turns that opaque 500 into a
+/// 400 and keeps control characters away from the Content-Disposition header
+/// even if the framework's header validation ever changes.
+fn validate_binary_path(path: &str) -> Result<(), ValidationError> {
+    if path.chars().any(char::is_control) {
+        return Err(ValidationError::InvalidBinaryPath(
+            "path contains control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// content_disposition_value builds the Content-Disposition header for a
+/// binary download from the requested path.
+///
+/// The filename is user-controlled, so the quoted fallback keeps only safe
+/// ASCII: control characters, quotes, backslashes, and non-ASCII bytes would
+/// break the quoted-string grammar. The RFC 5987 `filename*` parameter
+/// carries the real percent-encoded name for clients that support it, and an
+/// empty path segment falls back to "download".
+fn content_disposition_value(path: &str) -> String {
+    let segment = path.rsplit('/').next().unwrap_or_default();
+    let name = if segment.is_empty() {
+        BINARY_DOWNLOAD_FALLBACK_NAME
+    } else {
+        segment
+    };
+
+    let fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        percent_encode_rfc5987(name)
+    )
+}
+
+/// percent_encode_rfc5987 encodes a filename for the `filename*`
+/// Content-Disposition parameter: every byte outside the RFC 5987 attr-char
+/// set is encoded as uppercase hex, so the value can never contain the
+/// delimiters of the header grammar.
+fn percent_encode_rfc5987(value: &str) -> String {
+    const ATTR_CHARS: &str = "!#$&+-.^_`|~";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        let ch = *byte as char;
+        if ch.is_ascii_alphanumeric() || ATTR_CHARS.contains(ch) {
+            encoded.push(ch);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 pub async fn get_binary_data(
     service: web::Data<ApiService>,
     ctx: web::ReqData<ApiContext>,
@@ -301,6 +370,7 @@ pub async fn get_binary_data(
 ) -> Result<HttpResponse, RestErrorResponse> {
     req.extensions_mut()
         .insert(super::access_log::AuditQuery(query.path.clone()));
+    validate_binary_path(query.path.as_str())?;
     let flight = flight_service_by_connection(service.as_ref(), ctx.tenant_id.as_str(), id.as_str()).await?;
 
     let batch_stream = service
@@ -326,11 +396,9 @@ pub async fn get_binary_data(
         },
     });
 
-    let filename = query.path.rsplit('/').next().unwrap_or("download");
-
     Ok(HttpResponse::Ok()
         .content_type("application/octet-stream")
-        .insert_header(("Content-Disposition", format!("attachment; filename=\"{filename}\"")))
+        .insert_header(("Content-Disposition", content_disposition_value(query.path.as_str())))
         .streaming(body_stream))
 }
 
@@ -2219,5 +2287,89 @@ mod tests {
         assert_eq!(resp.status(), 404);
         let body: serde_json::Value = test::read_body_json(resp).await;
         assert_eq!(body["code"], "not_found");
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_plain_ascii() {
+        assert_eq!(
+            content_disposition_value("models/my-model.bin"),
+            "attachment; filename=\"my-model.bin\"; filename*=UTF-8''my-model.bin"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_non_ascii_uses_rfc5987() {
+        assert_eq!(
+            content_disposition_value("reports/résumé.bin"),
+            "attachment; filename=\"r_sum_.bin\"; filename*=UTF-8''r%C3%A9sum%C3%A9.bin"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_replaces_quotes_and_backslashes() {
+        assert_eq!(
+            content_disposition_value("x\"; filename=\"evil"),
+            "attachment; filename=\"x_; filename=_evil\"; filename*=UTF-8''x%22%3B%20filename%3D%22evil"
+        );
+        assert_eq!(
+            content_disposition_value("a\\b.bin"),
+            "attachment; filename=\"a_b.bin\"; filename*=UTF-8''a%5Cb.bin"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_encodes_percent() {
+        assert_eq!(
+            content_disposition_value("50%_off.bin"),
+            "attachment; filename=\"50%_off.bin\"; filename*=UTF-8''50%25_off.bin"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_empty_segment_falls_back() {
+        assert_eq!(
+            content_disposition_value("reports/"),
+            "attachment; filename=\"download\"; filename*=UTF-8''download"
+        );
+        assert_eq!(
+            content_disposition_value(""),
+            "attachment; filename=\"download\"; filename*=UTF-8''download"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_validate_binary_path_rejects_control_characters() {
+        for path in [
+            "a\rb",
+            "a\nb",
+            "a\tb",
+            "a\u{7f}b",
+            "a\u{85}b",
+            "x\r\nSet-Cookie: stolen",
+        ] {
+            assert!(validate_binary_path(path).is_err(), "path: {path:?}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_validate_binary_path_accepts_normal_paths() {
+        assert!(validate_binary_path("models/my-model.bin").is_ok());
+        assert!(validate_binary_path("reports/résumé.bin").is_ok());
+        assert!(validate_binary_path("x\"; filename=\"evil").is_ok());
+    }
+
+    #[actix_web::test]
+    async fn test_get_binary_data_rejects_control_characters_with_400() {
+        let app = test::init_service(App::new().app_data(test_service()).configure(test_app_config)).await;
+        let req = test::TestRequest::get()
+            .uri(&api_path("/connections/conn-1/binary?path=bad%0Aname.bin"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 400);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["code"], "invalid_binary_path");
+        assert_eq!(body["message"], "path contains control characters");
     }
 }
