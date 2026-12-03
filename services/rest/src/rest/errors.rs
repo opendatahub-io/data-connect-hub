@@ -59,6 +59,8 @@ pub enum ValidationError {
     CannotGetDataConnectionTypes,
     #[error("Connectors already exists: {0}")]
     ConnectorsAlreadyExists(String),
+    #[error("Invalid binary path: {0}")]
+    InvalidBinaryPath(String),
 }
 
 impl fmt::Display for RestErrorResponse {
@@ -381,6 +383,11 @@ impl From<ValidationError> for RestErrorResponse {
             },
             ValidationError::ConnectorsAlreadyExists(error) => RestErrorResponse {
                 code: "connectors_already_exists".to_string(),
+                message: error,
+                status: 400,
+            },
+            ValidationError::InvalidBinaryPath(error) => RestErrorResponse {
+                code: "invalid_binary_path".to_string(),
                 message: error,
                 status: 400,
             },
