@@ -80,7 +80,7 @@ clap = { version = "4.6", features = ["derive"] }
 # tls-native-tls, not tls-rustls: sqlx-core calls
 # ClientConfig::builder_with_provider(ring) and so ignores the process-default
 # provider. native-tls is OpenSSL on Linux.
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
 # The metadata store and PostgreSQL connector use a fork with PostgreSQL
 # password authentication omitted. The SQLite connector retains the workspace
 # SQLx dependency above.
