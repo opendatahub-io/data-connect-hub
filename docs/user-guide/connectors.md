@@ -16,6 +16,8 @@ A connector is a data-source integration that enables Data Connect Hub to connec
 
 > **Note**: Binary downloads from the `s3` and `uri` connectors are subject to a configurable per-download size limit — see [Binary download size limit](#3-binary-download-size-limit).
 
+> **Note**: Queries through the `postgres` connector are bounded by configurable statement timeouts and run with the connection's database privileges — see [Query timeouts](#4-query-timeouts) and [Credential least privilege](#5-credential-least-privilege).
+
 # 2. Connection Type
 
 A connection type defines the credentials and configuration required to connect to a specific data source.
@@ -76,3 +78,50 @@ Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the con
 
 - If the size is known before the transfer starts (S3 object stat, URI `HEAD`), the download is rejected with HTTP `413 Content Too Large` and no bytes are transferred.
 - If the size cannot be determined in advance (for example, a URI response without a `Content-Length` header), the transfer is cut off once the limit is reached and the client receives a truncated stream.
+
+# 4. Query timeouts
+
+The `postgres` connector sets two server-side limits on every pooled connection so that a single runaway query cannot exhaust the database:
+
+| | |
+|---|---|
+| `requestTimeout` | Applied as PostgreSQL's `statement_timeout`. Any single SQL statement that runs longer is cancelled; the client receives a `query exceeded the statement timeout` error. |
+| `readTimeout` | Applied as PostgreSQL's `idle_in_transaction_session_timeout`. A query stream that stops making progress — for example, a client that stops reading mid-stream — has its connection dropped once the limit is exceeded. |
+
+Both default to 30 seconds. The same settings already bound the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`), where `requestTimeout` caps a complete request and `readTimeout` the time allowed between reads.
+
+## Configure the limits
+
+Connector configuration is service-level: only a platform admin can change it. Set it on the DataConnectService CR, per connector:
+
+```yaml
+spec:
+  flightService:
+    connectors:
+      - name: postgres
+        enabled: true
+        requestTimeout: 5m
+        readTimeout: 1m
+```
+
+Omitting the settings leaves the connector on the 30-second defaults.
+
+> **Caution**: these limits are session defaults applied by the connector. A database role can lower or raise its own `statement_timeout` within a session, so treat them as guardrails against accidental resource exhaustion rather than a hard security boundary. For limits a session cannot override, enforce `statement_timeout` at the role level on the PostgreSQL server — see [Credential least privilege](#5-credential-least-privilege).
+
+# 5. Credential least privilege
+
+Data Connect Hub executes queries verbatim under the database role stored in the connection's credentials; it does not parse, rewrite, or restrict them beyond the timeouts above. For PostgreSQL connections this means:
+
+- **Reads are bounded by the database role.** Anyone who can query a connection through Data Connect Hub can read exactly what that connection's role can read. Grant the role `SELECT` only on the schemas and tables the connection is meant to expose.
+- **Writes are rejected.** Queries run inside a read-only transaction, so `INSERT`, `UPDATE`, `DELETE`, and DDL fail regardless of the role's privileges. Non-transactional side effects (for example `pg_sleep` or functions that reach other systems) are not blocked by read-only mode.
+- **Avoid privileged roles.** A connection whose credentials have `SUPERUSER` — or otherwise access to system catalogs such as `pg_authid` — exposes that data to everyone who can query the connection. Provision a dedicated role per connection, without `SUPERUSER`, `CREATEROLE`, or ownership of the tables it reads.
+
+Recommended role setup:
+
+```sql
+CREATE ROLE dch_reader LOGIN;
+GRANT USAGE ON SCHEMA my_schema TO dch_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA my_schema TO dch_reader;
+ALTER DEFAULT PRIVILEGES IN SCHEMA my_schema GRANT SELECT ON TABLES TO dch_reader;
+ALTER ROLE dch_reader SET statement_timeout = '5min';  -- server-enforced; the session cannot raise it
+```
