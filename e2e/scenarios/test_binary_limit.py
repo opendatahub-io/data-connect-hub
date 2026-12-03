@@ -32,7 +32,7 @@ class TestBinaryDownloadSizeLimit:
         assert exc_info.value.status_code == 413
         body = json.loads(exc_info.value.body)
         assert body["code"] == "payload_too_large"
-        assert "binary download limit" in body["message"]
+        assert body["message"] == "The response exceeds the configured limit"
 
     def test_binary_download_within_limit_succeeds(
         self,
