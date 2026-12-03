@@ -11,6 +11,10 @@ by run-e2e.sh into .env and loaded at the top of this file.
     DCH_INSECURE           Skip TLS verify           (default: false)
     DCH_CA_CERT            CA cert path              (optional)
     DCH_PG_SECRET          K8s secret name for PG    (set by run-e2e.sh, enables query tests)
+    DCH_TENANT_PG_URL          Raw PostgreSQL URI used by inline-credential tests
+    DCH_TENANT_PG_CA_CERT      PostgreSQL CA certificate path
+    DCH_TENANT_PG_CLIENT_CERT  PostgreSQL client certificate path
+    DCH_TENANT_PG_CLIENT_KEY   PostgreSQL client key path
     DCH_GLOBAL_NAMESPACE   Namespace the global namespace tests label as global
                            (set by run-e2e.sh when the platform Auth CR exists)
 """

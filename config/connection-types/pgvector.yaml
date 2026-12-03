@@ -4,12 +4,23 @@ description: PostgreSQL vector database connection type
 credentials_fields:
   - name: URI
     label: Uri
-    description: Postgres connection URI
+    description: PostgreSQL connection URI with sslmode=verify-full and no password
     required: true
     type: string
     sensitive: true
   - name: CA_CERT
     label: CA Certificate
     description: CA certificate for TLS verification
+    required: true
+    type: string
+  - name: CLIENT_CERT
+    label: Client Certificate
+    description: TLS client certificate for PostgreSQL certificate authentication
     required: false
     type: string
+  - name: CLIENT_KEY
+    label: Client Key
+    description: TLS client key for PostgreSQL certificate authentication
+    required: false
+    type: string
+    sensitive: true

@@ -402,9 +402,12 @@ class TestSecretIsolation:
     ) -> None:
         credentials = InlineCredentials(
             secret=f"dch-e2e-tenancy-{uuid.uuid4().hex[:8]}",
-            properties={"URI": "postgresql://e2e-user:e2e-password@localhost:5432/e2e"},
+            properties={"URI": "https://example.com/e2e"},
         )
-        conn = create_neighbor_connection(connection_type_id=_global_type(neighbor_client).id, credentials=credentials)
+        conn = create_neighbor_connection(
+            connection_type_id=_global_type(neighbor_client, "URI").id,
+            credentials=credentials,
+        )
         assert conn.tenant_id == neighbor_tenant_id
         assert _secret_exists(neighbor_tenant_id, credentials.secret)
         assert not _secret_exists(tenant_id, credentials.secret)
