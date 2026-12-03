@@ -81,14 +81,13 @@ Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the con
 
 # 4. Query timeouts
 
-The `postgres` connector sets two server-side limits on every pooled connection so that a single runaway query cannot exhaust the database:
+The `postgres` connector sets a server-side limit on every pooled connection so that a single runaway query cannot exhaust the database:
 
 | | |
 |---|---|
 | `requestTimeout` | Applied as PostgreSQL's `statement_timeout`. Any single SQL statement that runs longer is cancelled; the client receives a `query exceeded the statement timeout` error. |
-| `readTimeout` | Applied as PostgreSQL's `idle_in_transaction_session_timeout`. A query stream that stops making progress — for example, a client that stops reading mid-stream — has its connection dropped once the limit is exceeded. |
 
-Both default to 30 seconds. The same settings already bound the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`), where `requestTimeout` caps a complete request and `readTimeout` the time allowed between reads.
+`requestTimeout` defaults to 30 seconds. PostgreSQL `readTimeout` consumer-progress enforcement is not currently implemented; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
 
 ## Configure the limits
 
@@ -101,7 +100,6 @@ spec:
       - name: postgres
         enabled: true
         requestTimeout: 5m
-        readTimeout: 1m
 ```
 
 Omitting the settings leaves the connector on the 30-second defaults.
