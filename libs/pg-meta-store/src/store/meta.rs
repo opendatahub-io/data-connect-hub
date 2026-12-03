@@ -1272,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn test_redact_db_url_masks_unparseable_url() {
+    fn test_redact_db_url_masks_unparsable_url() {
         assert_eq!(
             redact_db_url("postgresql://user:secret@localhost:invalid/db"),
             "[REDACTED DATABASE URL]"
