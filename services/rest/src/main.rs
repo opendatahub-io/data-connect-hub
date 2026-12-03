@@ -17,7 +17,6 @@ use config::{Config, File};
 use kube_utils::secrets::KubeSecretStore;
 use pg_meta_store::store::PgMetaStore;
 use std::sync::Arc;
-use url::Url;
 
 /// SERVICE_NAME identifies this service in exported traces.
 const SERVICE_NAME: &str = "dch-rest-service";
@@ -86,80 +85,81 @@ fn load_config(config_file: String, secret_config_file: String) -> Result<Server
     Ok(config)
 }
 
-/// redact_db_url masks the password in a database connection URL of the form
-/// `scheme://user:password@host/...` so it can be safely logged. The input is
-/// returned unchanged if it cannot be parsed or carries no password.
-fn redact_db_url(url: &str) -> String {
-    let Ok(mut parsed) = Url::parse(url) else {
-        return url.to_string();
+fn database_endpoint(url: &str) -> (Option<String>, Option<u16>) {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return (None, None);
     };
-    if parsed.password().is_none() {
-        return url.to_string();
-    }
-    if parsed.set_password(Some("***")).is_err() {
-        return url.to_string();
-    }
-    parsed.into()
+
+    (parsed.host_str().map(str::to_owned), parsed.port())
 }
 
-/// redact_sensitive_fields recursively replaces the values of any object keys
-/// whose name suggests a credential (password, secret, token, api key, private
-/// key) with `***`, so config parameters can be logged without leaking secrets.
-fn redact_sensitive_fields(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(fields) => {
-            for (key, value) in fields {
-                let key = key.to_ascii_lowercase();
-                if key.contains("password")
-                    || key.contains("secret")
-                    || key.contains("token")
-                    || key.contains("api_key")
-                    || key.contains("private_key")
-                {
-                    *value = serde_json::Value::String("***".to_owned());
-                } else {
-                    redact_sensitive_fields(value);
-                }
-            }
-        },
-        serde_json::Value::Array(values) => {
-            for value in values {
-                redact_sensitive_fields(value);
-            }
-        },
-        _ => {},
-    }
+/// log_server_config emits an allowlist of non-secret configuration fields at
+/// startup. Credentials and the database URL are omitted; only its validated
+/// host and explicit port are logged. `config_file` and `secret_config_file`
+/// record where the values were loaded from.
+fn log_server_config(config: &ServerConfig, config_file: &str, secret_config_file: &str) {
+    let (database_host, database_port) = database_endpoint(config.database.url.expose());
+
+    tracing::info!(
+        config_file,
+        secret_config_file,
+        server = ?format!("{}:{}", config.server.address, config.server.port),
+        database_host = ?database_host,
+        database_port = ?database_port,
+        sa_token_configured = config.server.sa_token_file.is_some(),
+        flight_ca_cert_configured = config.flight_service.ca_cert.is_some(),
+        metrics = ?(config.metrics.enabled, config.metrics.address.as_str(), config.metrics.port),
+        auth = ?(config.auth.enabled, config.auth.cache_ttl_secs),
+        tenants = ?config.global_connection_types.tenant_ids,
+        "Loaded configuration parameters"
+    );
 }
 
-/// log_config_source emits the parameters read from a single config file,
-/// tagged with the CLI flag (`source`) it came from so the origin of each
-/// value is clear. Credentials embedded in a `database.url` are redacted.
-/// `required` controls whether an absent file is reported as a warning
-/// (`--config`) or silently skipped (`--secret-config`).
-fn log_config_source(config_file: &str, source: &str, required: bool) {
+/// log_secret_config_keys emits the parameter names read from the secret
+/// config file without any values, so the Secret-mounted config can be
+/// confirmed as loaded without its contents ever reaching the logs. A missing
+/// or empty file is reported at debug level only.
+fn log_secret_config_keys(config_file: &str, source: &str) {
     let parsed = Config::builder()
-        .add_source(File::with_name(config_file).required(required))
+        .add_source(File::with_name(config_file).required(false))
         .build()
         .and_then(|c| c.try_deserialize::<serde_json::Value>());
 
     match parsed {
-        Ok(mut params) => {
-            if params.as_object().is_none_or(|o| o.is_empty()) {
+        Ok(params) => {
+            let mut keys = Vec::new();
+            collect_key_paths(&params, "", &mut keys);
+            if keys.is_empty() {
                 tracing::debug!(source, config_file, "No parameters found in config file");
                 return;
             }
-            if let Some(url) = params
-                .get("database")
-                .and_then(|d| d.get("url"))
-                .and_then(|u| u.as_str())
-            {
-                params["database"]["url"] = serde_json::Value::String(redact_db_url(url));
-            }
-            redact_sensitive_fields(&mut params);
-            tracing::info!(source, config_file, params = %params, "Loaded configuration parameters");
+            tracing::info!(source, config_file, keys = ?keys, "Loaded configuration keys");
         },
         Err(e) => {
             tracing::warn!(source, config_file, error = %e, "Failed to read config file for logging");
+        },
+    }
+}
+
+/// collect_key_paths walks a parsed config value and records the dotted path
+/// of every parameter it contains (for example `database.url`). Arrays are
+/// treated as leaves, so a list value contributes its key once.
+fn collect_key_paths(value: &serde_json::Value, prefix: &str, keys: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, value) in fields {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                collect_key_paths(value, &path, keys);
+            }
+        },
+        _ => {
+            if !prefix.is_empty() {
+                keys.push(prefix.to_string());
+            }
         },
     }
 }
@@ -222,8 +222,8 @@ async fn main() -> Result<()> {
         if audit.enabled { "enabled" } else { "disabled" },
         if audit.log_queries { "enabled" } else { "disabled" }
     );
-    log_config_source(&args.config, "--config", true);
-    log_config_source(&args.secret_config, "--secret-config", false);
+    log_server_config(&config, &args.config, &args.secret_config);
+    log_secret_config_keys(&args.secret_config, "--secret-config");
     log_trace_exporter(&trace);
 
     let pg_meta_store = Arc::new(
@@ -308,81 +308,135 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cors_policy, redact_db_url, redact_sensitive_fields};
+    use super::{collect_key_paths, cors_policy, database_endpoint, log_secret_config_keys, log_server_config};
     use actix_web::{App, HttpResponse, web};
+    use commons::utils::config::GlobalConnectionTypes;
+    use pg_meta_store::store::{DatabaseConfig, DatabaseUrl};
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use crate::utils::{AuthConfig, FlightService, MetricsConfig, Server, ServerConfig};
+
+    fn server_config(database_url: &str) -> ServerConfig {
+        ServerConfig {
+            server: Server {
+                address: "127.0.0.1".to_string(),
+                port: 8080,
+                sa_token_file: None,
+            },
+            database: DatabaseConfig {
+                url: DatabaseUrl::from(database_url),
+            },
+            global_connection_types: GlobalConnectionTypes::new(vec!["opendatahub".to_string()]),
+            flight_service: FlightService { ca_cert: None },
+            metrics: MetricsConfig::default(),
+            auth: AuthConfig::default(),
+        }
+    }
 
     #[test]
-    fn test_redact_sensitive_fields_masks_nested_secrets() {
-        let mut value = serde_json::json!({
-            "server": { "port": 8080 },
-            "database": { "url": "postgresql://host/db", "password": "hunter2" },
-            "auth": { "api_key": "abc", "Token": "xyz" },
-            "connections": [ { "secret": "s3cr3t", "name": "keep" } ]
+    fn database_endpoint_returns_validated_host_and_port() {
+        assert_eq!(
+            database_endpoint("postgresql://user:secret@postgres:5432/hub"),
+            (Some("postgres".to_string()), Some(5432))
+        );
+    }
+
+    #[test]
+    fn database_endpoint_suppresses_invalid_url() {
+        assert_eq!(
+            database_endpoint("postgresql://user:secret@postgres:invalid/hub"),
+            (None, None)
+        );
+    }
+
+    /// CaptureWriter collects formatted log output so tests can assert on
+    /// what was actually emitted.
+    #[derive(Clone)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Startup config logging emits only an explicit allowlist of non-secret
+    /// fields, and secret config is logged as key names only. Sentinels stand
+    /// in for real secrets, including one under a key name chosen to defeat
+    /// any name-based redaction.
+    #[test]
+    fn config_logging_never_emits_secret_values() {
+        let config = server_config("postgresql://dch:hunter2@postgres:5432/hub");
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = dir.path().join("secret-config.toml");
+        std::fs::write(
+            &secret_path,
+            "[database]\nurl = \"postgresql://dch:hunter4@postgres:5432/hub\"\nadmin_dsn = \"hunter5\"\n",
+        )
+        .unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = CaptureWriter(captured.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            log_server_config(&config, "config.toml", "secret-config.toml");
+            log_secret_config_keys(secret_path.to_str().unwrap(), "--secret-config");
         });
-        redact_sensitive_fields(&mut value);
-        assert_eq!(value["server"]["port"], 8080);
-        assert_eq!(value["database"]["url"], "postgresql://host/db");
-        assert_eq!(value["database"]["password"], "***");
-        assert_eq!(value["auth"]["api_key"], "***");
-        assert_eq!(value["auth"]["Token"], "***");
-        assert_eq!(value["connections"][0]["secret"], "***");
-        assert_eq!(value["connections"][0]["name"], "keep");
+
+        let output = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            !output.contains("hunter2"),
+            "typed log leaked the database password:\n{output}"
+        );
+        assert!(
+            !output.contains("hunter4"),
+            "secret-config log leaked the URL:\n{output}"
+        );
+        assert!(
+            !output.contains("hunter5"),
+            "secret-config log leaked a value:\n{output}"
+        );
+        assert!(
+            !output.contains("postgresql://"),
+            "startup config log leaked the database URL:\n{output}"
+        );
+        assert!(
+            output.contains("database_host=Some(\"postgres\")"),
+            "expected the validated database host in output:\n{output}"
+        );
+        assert!(
+            output.contains("database_port=Some(5432)"),
+            "expected the validated database port in output:\n{output}"
+        );
+        assert!(
+            output.contains("database.url"),
+            "expected key names in output:\n{output}"
+        );
+        assert!(output.contains("admin_dsn"), "expected key names in output:\n{output}");
     }
 
     #[test]
-    fn test_redact_db_url_masks_password() {
-        assert_eq!(
-            redact_db_url("postgresql://user:secret@localhost:5432/db"),
-            "postgresql://user:***@localhost:5432/db"
-        );
-    }
-
-    #[test]
-    fn test_redact_db_url_without_password() {
-        assert_eq!(
-            redact_db_url("postgresql://user@localhost:5432/db"),
-            "postgresql://user@localhost:5432/db"
-        );
-    }
-
-    #[test]
-    fn test_redact_db_url_without_userinfo() {
-        assert_eq!(
-            redact_db_url("postgresql://localhost:5432/db"),
-            "postgresql://localhost:5432/db"
-        );
-    }
-
-    #[test]
-    fn test_redact_db_url_at_in_query_is_not_userinfo() {
-        assert_eq!(
-            redact_db_url("postgresql://localhost:5432/db?x:y@z"),
-            "postgresql://localhost:5432/db?x:y@z"
-        );
-    }
-
-    #[test]
-    fn test_redact_db_url_at_in_path_is_not_userinfo() {
-        assert_eq!(
-            redact_db_url("postgresql://localhost:5432/d:b@x"),
-            "postgresql://localhost:5432/d:b@x"
-        );
-    }
-
-    #[test]
-    fn test_redact_db_url_at_in_fragment_is_not_userinfo() {
-        assert_eq!(
-            redact_db_url("postgresql://localhost:5432/db#a:b@c"),
-            "postgresql://localhost:5432/db#a:b@c"
-        );
-    }
-
-    #[test]
-    fn test_redact_db_url_masks_password_with_at_in_query() {
-        assert_eq!(
-            redact_db_url("postgresql://user:pass@host:5432/db?a:b@c"),
-            "postgresql://user:***@host:5432/db?a:b@c"
-        );
+    fn collect_key_paths_reports_dotted_paths() {
+        let value = serde_json::json!({
+            "database": { "url": "secret" },
+            "admin_dsn": "secret",
+            "tenants": ["a", "b"]
+        });
+        let mut keys = Vec::new();
+        collect_key_paths(&value, "", &mut keys);
+        keys.sort();
+        assert_eq!(keys, vec!["admin_dsn", "database.url", "tenants"]);
     }
 
     #[actix_web::test]

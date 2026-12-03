@@ -161,7 +161,7 @@ mod tests {
     use flight_service::utils::{
         AuthConfig, ConnectorsConfig, IngestionCachePools, MetricsConfig, QueryConfig, Server, TlsConfig,
     };
-    use pg_meta_store::store::DatabaseConfig;
+    use pg_meta_store::store::{DatabaseConfig, DatabaseUrl};
     use std::collections::HashSet;
 
     fn server_config(connectors: ConnectorsConfig) -> ServerConfig {
@@ -171,7 +171,7 @@ mod tests {
                 port: 0,
             },
             database: DatabaseConfig {
-                url: "postgresql://localhost/test".to_string(),
+                url: DatabaseUrl::from("postgresql://localhost/test"),
             },
             ingestion_cache_pools: IngestionCachePools {
                 max_capacity: 1,

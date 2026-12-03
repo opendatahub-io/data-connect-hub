@@ -13,13 +13,74 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use tracing::{error, info, warn};
+use url::Url;
 use uuid::Uuid;
 
 use commons::api::ResourceList;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct DatabaseConfig {
-    pub url: String,
+    pub url: DatabaseUrl,
+}
+
+/// DatabaseUrl holds a PostgreSQL connection string. Its Display and Debug
+/// implementations render the URL with the password masked, so the string
+/// cannot reach logs or debug output in plaintext. Code that needs the raw
+/// URL (for example to open a connection) must call `expose`.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct DatabaseUrl(String);
+
+impl DatabaseUrl {
+    /// expose returns the raw connection string. Call it only where the URL
+    /// is consumed, such as building connection options; never for logging.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for DatabaseUrl {
+    fn from(url: &str) -> Self {
+        Self(url.to_string())
+    }
+}
+
+impl From<String> for DatabaseUrl {
+    fn from(url: String) -> Self {
+        Self(url)
+    }
+}
+
+impl std::fmt::Display for DatabaseUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&redact_db_url(&self.0))
+    }
+}
+
+impl std::fmt::Debug for DatabaseUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&redact_db_url(&self.0))
+    }
+}
+
+/// redact_db_url masks credentials in a database connection URL so it can be
+/// safely logged. The input is returned unchanged only when it parses
+/// successfully and carries no userinfo or query-string password; a fixed
+/// placeholder is returned if parsing or redaction fails.
+fn redact_db_url(url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(url) else {
+        return "[REDACTED DATABASE URL]".to_string();
+    };
+    if parsed.query_pairs().any(|(key, _)| key == "password") {
+        return "[REDACTED DATABASE URL]".to_string();
+    }
+    if parsed.password().is_none() {
+        return url.to_string();
+    }
+    if parsed.set_password(Some("***")).is_err() {
+        return "[REDACTED DATABASE URL]".to_string();
+    }
+    parsed.into()
 }
 
 pub struct PgMetaStore {
@@ -41,13 +102,13 @@ fn map_sqlx_error(e: sqlx::Error) -> MetaStoreError {
 
 impl PgMetaStore {
     pub async fn new(config: DatabaseConfig, global_tenant_ids: Vec<String>) -> Result<Self, MetaStoreError> {
-        let mut options = PgConnectOptions::from_str(&config.url).map_err(|e| {
+        let mut options = PgConnectOptions::from_str(config.url.expose()).map_err(|e| {
             error!("invalid database URL: {e}");
             MetaStoreError::Connection("invalid database URL".to_string())
         })?;
 
         let has_root_cert = std::env::var("PGSSLROOTCERT").is_ok()
-            || url::Url::parse(&config.url).is_ok_and(|u| {
+            || url::Url::parse(config.url.expose()).is_ok_and(|u| {
                 u.query_pairs()
                     .any(|(k, _)| matches!(k.as_ref(), "sslrootcert" | "ssl-root-cert" | "ssl-ca"))
             });
@@ -1162,7 +1223,7 @@ mod tests {
     fn test_database_config_deserialize_json() {
         let json = r#"{"url": "postgresql://user:pass@localhost:5432/testdb"}"#;
         let config: DatabaseConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.url, "postgresql://user:pass@localhost:5432/testdb");
+        assert_eq!(config.url.expose(), "postgresql://user:pass@localhost:5432/testdb");
     }
 
     #[test]
@@ -1177,11 +1238,117 @@ mod tests {
     #[test]
     fn test_database_config_debug() {
         let config = DatabaseConfig {
-            url: "postgresql://localhost/db".to_string(),
+            url: DatabaseUrl::from("postgresql://localhost/db"),
         };
         let debug = format!("{:?}", config);
         assert!(debug.contains("DatabaseConfig"));
         assert!(debug.contains("postgresql://localhost/db"));
+    }
+
+    #[test]
+    fn test_database_url_display_and_debug_mask_password() {
+        let url = DatabaseUrl::from("postgresql://user:secret@localhost:5432/db");
+        assert_eq!(url.to_string(), "postgresql://user:***@localhost:5432/db");
+        assert_eq!(format!("{url:?}"), "postgresql://user:***@localhost:5432/db");
+        assert_eq!(url.expose(), "postgresql://user:secret@localhost:5432/db");
+    }
+
+    #[test]
+    fn test_database_config_debug_masks_password() {
+        let config = DatabaseConfig {
+            url: DatabaseUrl::from("postgresql://user:secret@localhost:5432/db"),
+        };
+        let debug = format!("{:?}", config);
+        assert!(debug.contains("user:***@localhost"));
+        assert!(!debug.contains("secret"));
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_password() {
+        assert_eq!(
+            redact_db_url("postgresql://user:secret@localhost:5432/db"),
+            "postgresql://user:***@localhost:5432/db"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_unparsable_url() {
+        assert_eq!(
+            redact_db_url("postgresql://user:secret@localhost:invalid/db"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_query_password() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost/db?password=secret"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_percent_encoded_query_password_key() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost/db?pass%77ord=secret"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_userinfo_and_query_password() {
+        assert_eq!(
+            redact_db_url("postgresql://user:secret@localhost/db?password=query-secret"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_without_password() {
+        assert_eq!(
+            redact_db_url("postgresql://user@localhost:5432/db"),
+            "postgresql://user@localhost:5432/db"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_without_userinfo() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost:5432/db"),
+            "postgresql://localhost:5432/db"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_at_in_query_is_not_userinfo() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost:5432/db?x:y@z"),
+            "postgresql://localhost:5432/db?x:y@z"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_at_in_path_is_not_userinfo() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost:5432/d:b@x"),
+            "postgresql://localhost:5432/d:b@x"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_at_in_fragment_is_not_userinfo() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost:5432/db#a:b@c"),
+            "postgresql://localhost:5432/db#a:b@c"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_password_with_at_in_query() {
+        assert_eq!(
+            redact_db_url("postgresql://user:pass@host:5432/db?a:b@c"),
+            "postgresql://user:***@host:5432/db?a:b@c"
+        );
     }
 
     fn valid_connection_type_json(id: &str, tenant_id: Option<&str>) -> serde_json::Value {
