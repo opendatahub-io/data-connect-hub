@@ -85,19 +85,29 @@ fn load_config(config_file: String, secret_config_file: String) -> Result<Server
     Ok(config)
 }
 
-/// log_server_config emits the effective (merged) server configuration at
-/// startup. Only known ServerConfig fields are logged — keys the schema does
-/// not define can never be printed — and the database URL is rendered through
-/// DatabaseUrl, which masks its password. `config_file` and
-/// `secret_config_file` record where the values were loaded from.
+fn database_endpoint(url: &str) -> (Option<String>, Option<u16>) {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return (None, None);
+    };
+
+    (parsed.host_str().map(str::to_owned), parsed.port())
+}
+
+/// log_server_config emits an allowlist of non-secret configuration fields at
+/// startup. Credentials and the database URL are omitted; only its validated
+/// host and explicit port are logged. `config_file` and `secret_config_file`
+/// record where the values were loaded from.
 fn log_server_config(config: &ServerConfig, config_file: &str, secret_config_file: &str) {
+    let (database_host, database_port) = database_endpoint(config.database.url.expose());
+
     tracing::info!(
         config_file,
         secret_config_file,
         server = ?format!("{}:{}", config.server.address, config.server.port),
-        sa_token_file = ?config.server.sa_token_file,
-        database_url = %config.database.url,
-        flight_ca_cert = ?config.flight_service.ca_cert,
+        database_host = ?database_host,
+        database_port = ?database_port,
+        sa_token_configured = config.server.sa_token_file.is_some(),
+        flight_ca_cert_configured = config.flight_service.ca_cert.is_some(),
         metrics = ?(config.metrics.enabled, config.metrics.address.as_str(), config.metrics.port),
         auth = ?(config.auth.enabled, config.auth.cache_ttl_secs),
         tenants = ?config.global_connection_types.tenant_ids,
@@ -298,7 +308,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_key_paths, cors_policy, log_secret_config_keys, log_server_config};
+    use super::{collect_key_paths, cors_policy, database_endpoint, log_secret_config_keys, log_server_config};
     use actix_web::{App, HttpResponse, web};
     use commons::utils::config::GlobalConnectionTypes;
     use pg_meta_store::store::{DatabaseConfig, DatabaseUrl};
@@ -324,6 +334,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn database_endpoint_returns_validated_host_and_port() {
+        assert_eq!(
+            database_endpoint("postgresql://user:secret@postgres:5432/hub"),
+            (Some("postgres".to_string()), Some(5432))
+        );
+    }
+
+    #[test]
+    fn database_endpoint_suppresses_invalid_url() {
+        assert_eq!(
+            database_endpoint("postgresql://user:secret@postgres:invalid/hub"),
+            (None, None)
+        );
+    }
+
     /// CaptureWriter collects formatted log output so tests can assert on
     /// what was actually emitted.
     #[derive(Clone)]
@@ -339,11 +365,10 @@ mod tests {
         }
     }
 
-    /// The startup config logging must never emit secret values: the typed
-    /// log renders the database URL only through DatabaseUrl's masked
-    /// Display, and the secret config is logged as key names only. Sentinels
-    /// stand in for real secrets, including one under a key name chosen to
-    /// defeat any name-based redaction.
+    /// Startup config logging emits only an explicit allowlist of non-secret
+    /// fields, and secret config is logged as key names only. Sentinels stand
+    /// in for real secrets, including one under a key name chosen to defeat
+    /// any name-based redaction.
     #[test]
     fn config_logging_never_emits_secret_values() {
         let config = server_config("postgresql://dch:hunter2@postgres:5432/hub");
@@ -383,14 +408,22 @@ mod tests {
             "secret-config log leaked a value:\n{output}"
         );
         assert!(
+            !output.contains("postgresql://"),
+            "startup config log leaked the database URL:\n{output}"
+        );
+        assert!(
+            output.contains("database_host=Some(\"postgres\")"),
+            "expected the validated database host in output:\n{output}"
+        );
+        assert!(
+            output.contains("database_port=Some(5432)"),
+            "expected the validated database port in output:\n{output}"
+        );
+        assert!(
             output.contains("database.url"),
             "expected key names in output:\n{output}"
         );
         assert!(output.contains("admin_dsn"), "expected key names in output:\n{output}");
-        assert!(
-            output.contains("dch:***@postgres:5432/hub"),
-            "expected the masked database URL in output:\n{output}"
-        );
     }
 
     #[test]

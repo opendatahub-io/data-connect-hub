@@ -63,18 +63,22 @@ impl std::fmt::Debug for DatabaseUrl {
     }
 }
 
-/// redact_db_url masks the password in a database connection URL of the form
-/// `scheme://user:password@host/...` so it can be safely logged. The input is
-/// returned unchanged if it cannot be parsed or carries no password.
+/// redact_db_url masks credentials in a database connection URL so it can be
+/// safely logged. The input is returned unchanged only when it parses
+/// successfully and carries no userinfo or query-string password; a fixed
+/// placeholder is returned if parsing or redaction fails.
 fn redact_db_url(url: &str) -> String {
     let Ok(mut parsed) = Url::parse(url) else {
-        return url.to_string();
+        return "[REDACTED DATABASE URL]".to_string();
     };
+    if parsed.query_pairs().any(|(key, _)| key == "password") {
+        return "[REDACTED DATABASE URL]".to_string();
+    }
     if parsed.password().is_none() {
         return url.to_string();
     }
     if parsed.set_password(Some("***")).is_err() {
-        return url.to_string();
+        return "[REDACTED DATABASE URL]".to_string();
     }
     parsed.into()
 }
@@ -1264,6 +1268,38 @@ mod tests {
         assert_eq!(
             redact_db_url("postgresql://user:secret@localhost:5432/db"),
             "postgresql://user:***@localhost:5432/db"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_unparseable_url() {
+        assert_eq!(
+            redact_db_url("postgresql://user:secret@localhost:invalid/db"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_query_password() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost/db?password=secret"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_percent_encoded_query_password_key() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost/db?pass%77ord=secret"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_userinfo_and_query_password() {
+        assert_eq!(
+            redact_db_url("postgresql://user:secret@localhost/db?password=query-secret"),
+            "[REDACTED DATABASE URL]"
         );
     }
 
