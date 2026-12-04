@@ -341,6 +341,19 @@ func TestSetConfigMapFlightURIOriginPolicyRejectsConflictingSettings(t *testing.
 	}
 }
 
+func TestSetConfigMapFlightURIOriginPolicyRejectsInvalidOrigin(t *testing.T) {
+	configMap := flightServiceConfigMap("[connectors.default]\nenabled = true\n")
+
+	err := setConfigMapFlightConnectorSettings([]*unstructured.Unstructured{configMap}, nameFlightService, &dchv1alpha1.ServiceOverrides{
+		Connectors: []dchv1alpha1.ConnectorConfig{
+			{Name: testURIConnector, AllowedOrigins: []string{"not-an-origin"}},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), `allowedOrigins entry "not-an-origin"`) {
+		t.Fatalf("expected invalid URI origin error, got: %v", err)
+	}
+}
+
 func TestSetConfigMapFlightConnectorSettingsRejectsNegativeBinaryLimit(t *testing.T) {
 	enabled := true
 	negative := int64(-1)

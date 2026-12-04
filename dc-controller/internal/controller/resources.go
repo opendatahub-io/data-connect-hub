@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -490,6 +491,11 @@ func applyFlightConnectorSettings(section map[string]any, connector dchv1alpha1.
 	if connector.Name != "uri" {
 		return nil
 	}
+	if connector.AllowedOrigins != nil {
+		if err := validateURIAllowedOrigins(connector.AllowedOrigins); err != nil {
+			return err
+		}
+	}
 	if connector.AllowedOrigins != nil && connector.AllowAllOrigins != nil && *connector.AllowAllOrigins {
 		return fmt.Errorf("connector %s allowAllOrigins and allowedOrigins are mutually exclusive", connector.Name)
 	}
@@ -498,6 +504,16 @@ func applyFlightConnectorSettings(section map[string]any, connector dchv1alpha1.
 	}
 	if connector.AllowAllOrigins != nil {
 		section["allow_all_origins"] = *connector.AllowAllOrigins
+	}
+	return nil
+}
+
+func validateURIAllowedOrigins(origins []string) error {
+	for _, raw := range origins {
+		parsed, err := url.Parse(raw)
+		if err != nil || !parsed.IsAbs() || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+			return fmt.Errorf("connector uri allowedOrigins entry %q must be an HTTP(S) origin without credentials, query, fragment, or path", raw)
+		}
 	}
 	return nil
 }

@@ -149,6 +149,7 @@ type ConnectorConfig struct {
 	// contact. An empty list denies all URI connector requests by default.
 	// This field is only used when name is "uri".
 	// +kubebuilder:validation:MaxItems=100
+	// +kubebuilder:validation:items:MaxLength=2048
 	// +optional
 	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
 

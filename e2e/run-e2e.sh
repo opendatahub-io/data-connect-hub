@@ -663,6 +663,28 @@ configure_uri_policy() {
         --type=merge \
         -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"uri\",\"enabled\":true,\"allowedOrigins\":[\"${uri}\"],\"allowAllOrigins\":false}]}}}" \
         >/dev/null
+
+    local generation observed_generation flight_deployment
+    generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${cr_name}" \
+        -n "$DCH_SERVICE_NAMESPACE" -o jsonpath='{.metadata.generation}')
+    for _ in {1..150}; do
+        observed_generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${cr_name}" \
+            -n "$DCH_SERVICE_NAMESPACE" -o jsonpath='{.status.observedGeneration}' 2>/dev/null || true)
+        [[ "$observed_generation" == "$generation" ]] && break
+        sleep 2
+    done
+    if [[ "$observed_generation" != "$generation" ]]; then
+        echo "ERROR: DataConnectService ${cr_name} did not observe generation ${generation}" >&2
+        exit 1
+    fi
+
+    flight_deployment=$(kubectl get deployment -n "$DCH_SERVICE_NAMESPACE" \
+        -l app.kubernetes.io/name=flight-service -o jsonpath='{.items[0].metadata.name}')
+    [[ -n "$flight_deployment" ]] || {
+        echo "ERROR: no Flight Service Deployment found in '$DCH_SERVICE_NAMESPACE'" >&2
+        exit 1
+    }
+    kubectl rollout status "deployment/${flight_deployment}" -n "$DCH_SERVICE_NAMESPACE" --timeout=5m >/dev/null
 }
 
 # -------------------------------------------------------------------

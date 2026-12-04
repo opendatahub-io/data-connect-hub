@@ -98,6 +98,7 @@ spec:
                             contact. An empty list denies all URI connector requests by default.
                             This field is only used when name is "uri".
                           items:
+                            maxLength: 2048
                             type: string
                           maxItems: 100
                           type: array
@@ -2555,6 +2556,7 @@ spec:
                             contact. An empty list denies all URI connector requests by default.
                             This field is only used when name is "uri".
                           items:
+                            maxLength: 2048
                             type: string
                           maxItems: 100
                           type: array

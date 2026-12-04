@@ -27,6 +27,7 @@ spec:
   flightService:
     connectors:
       - name: uri
+        enabled: true
         allowedOrigins:
           - "https://data.example.com:443"
           - "https://10.20.30.40:8443"
@@ -107,6 +108,7 @@ spec:
   flightService:
     connectors:
       - name: uri
+        enabled: true
         allowAllOrigins: true
 ```
 
