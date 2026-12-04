@@ -104,6 +104,9 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
         .min_tls_version(reqwest::tls::Version::TLS_1_2);
 
     if !config.allow_all_origins {
+        // Proxy routing can resolve a different destination than the address
+        // validated below, so restricted mode must always connect directly.
+        builder = builder.no_proxy();
         let port = base_url
             .port_or_known_default()
             .ok_or_else(|| ConnectorError::ConnectionError("URI must include a port".to_string()))?;

@@ -88,6 +88,15 @@ data source connection failed due to host restriction policy
 
 The response does not include the requested hostname or resolved IP address.
 
+In restricted mode, the URI connector does not use `HTTP_PROXY`, `HTTPS_PROXY`,
+or other system proxy settings. It connects directly to the validated address.
+This prevents a proxy from resolving the hostname independently and routing the
+request to a different internal address.
+
+When `allowAllOrigins: true` is enabled, proxy behavior is unchanged. This is
+the administrator-controlled unrestricted mode and should only be used in
+trusted environments.
+
 The administrator-only escape hatch permits any HTTP(S) destination, including
 private addresses:
 
