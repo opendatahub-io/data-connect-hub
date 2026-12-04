@@ -407,7 +407,7 @@ mod tests {
         Stub { addr, requests }
     }
 
-    fn client_for(addr: std::net::SocketAddr) -> S3Client {
+    fn client_with_read_timeout(addr: std::net::SocketAddr, read_timeout: Duration) -> S3Client {
         S3Client::new(S3ClientConfig {
             bucket: "test-bucket".to_string(),
             region: "us-east-1".to_string(),
@@ -419,9 +419,40 @@ mod tests {
             },
             ca_cert: None,
             connect_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(5),
+            read_timeout,
         })
         .unwrap()
+    }
+
+    fn client_for(addr: std::net::SocketAddr) -> S3Client {
+        client_with_read_timeout(addr, Duration::from_secs(5))
+    }
+
+    async fn spawn_slow_stream_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 25\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                sock.write_all(b"chunk").await.unwrap();
+            }
+        });
+        addr
     }
 
     const PAGE_ONE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -465,6 +496,17 @@ mod tests {
         assert!(requests[0].contains("range: bytes=5-9"), "{}", requests[0]);
         // The signature must cover the range header, or S3 rejects it.
         assert!(requests[0].contains("SignedHeaders=host;range;"), "{}", requests[0]);
+    }
+
+    #[tokio::test]
+    async fn streaming_allows_total_transfer_time_to_exceed_the_read_timeout() {
+        let addr = spawn_slow_stream_server().await;
+        let stream = client_with_read_timeout(addr, Duration::from_millis(150))
+            .get_stream("data/a.csv")
+            .await
+            .unwrap();
+        let body = stream.try_collect::<Vec<_>>().await.unwrap().concat();
+        assert_eq!(body, b"chunkchunkchunkchunkchunk");
     }
 
     #[tokio::test]
