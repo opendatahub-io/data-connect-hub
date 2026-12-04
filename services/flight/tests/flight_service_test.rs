@@ -25,7 +25,7 @@ use common::InMemorySecretStore;
 use futures::TryStreamExt;
 use prost::Message;
 use sqlite_connector::SqliteConnector;
-use sqlx::SqlitePool;
+use sqlx_fips_sqlite as sqlx;
 use std::collections::HashMap;
 use tokio::net::TcpListener;
 use tonic::transport::{Channel, Server};
@@ -232,7 +232,7 @@ async fn setup_sqlite_db() -> String {
     let db_path = std::env::temp_dir().join("flight_test.db");
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
 
-    let pool = SqlitePool::connect(&url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS prompts (
