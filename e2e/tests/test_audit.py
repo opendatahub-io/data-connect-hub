@@ -389,6 +389,8 @@ def test_flight_health_check_is_not_audited(
     gateway_endpoint: str,
     insecure: bool,
     ca_cert: str | None,
+    gateway_auth_required: bool,
+    auth_token: str,
     pod_logs_since: Callable[[str, datetime], list[dict]],
 ) -> None:
     from grpc_health.v1 import health_pb2, health_pb2_grpc
@@ -397,10 +399,11 @@ def test_flight_health_check_is_not_audited(
 
     channel = _build_channel(gateway_endpoint, insecure, ca_cert)
     stub = health_pb2_grpc.HealthStub(channel)
+    metadata = (("authorization", f"Bearer {auth_token}"),) if gateway_auth_required else None
     started = datetime.now(UTC)
 
     try:
-        response = stub.Check(health_pb2.HealthCheckRequest(service=""), timeout=10)
+        response = stub.Check(health_pb2.HealthCheckRequest(service=""), timeout=10, metadata=metadata)
     finally:
         channel.close()
     assert response.status == health_pb2.HealthCheckResponse.SERVING
