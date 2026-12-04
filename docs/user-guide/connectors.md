@@ -70,7 +70,9 @@ unspecified addresses even when their hostname or IP literal is listed:
 ```text
 Rejected: http://127.0.0.1:8080/admin
 Rejected: http://169.254.169.254:80/latest/meta-data/
+Rejected: http://100.100.100.200:80/latest/meta-data/
 Rejected: http://[::1]:8080/admin
+Rejected: http://[fd00:ec2::254]:80/latest/meta-data/
 ```
 
 For example, if `https://api.example.com:443` is allowlisted and resolves to

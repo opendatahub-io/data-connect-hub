@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,7 +78,10 @@ impl UriConnector {
     }
 }
 
-fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) -> Result<UriClient, ConnectorError> {
+async fn build_client(
+    credentials: &HashMap<String, String>,
+    config: ConnectorConfig,
+) -> Result<UriClient, ConnectorError> {
     let raw_url = credentials
         .get(KEY_URI)
         .cloned()
@@ -113,7 +116,7 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
         let host = base_url
             .host_str()
             .ok_or_else(|| ConnectorError::ConnectionError("URI must include a host".to_string()))?;
-        let addresses = resolve_host(host, port)?;
+        let addresses = resolve_host(host, port, config.connection_timeout()).await?;
         if addresses.is_empty() {
             return Err(ConnectorError::ConnectionError(format!(
                 "URI host '{host}' has no addresses"
@@ -237,23 +240,35 @@ fn origin_key(url: &url::Url) -> Result<String, ConnectorError> {
     ))
 }
 
-fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, ConnectorError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+async fn resolve_host(host: &str, port: u16, timeout: Duration) -> Result<Vec<SocketAddr>, ConnectorError> {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    (host, port)
-        .to_socket_addrs()
-        .map(|addresses| addresses.collect())
-        .map_err(|e| ConnectorError::ConnectionError(format!("Failed to resolve URI host '{host}': {e}")))
+    let addresses = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| ConnectorError::ConnectionError(format!("Timed out resolving URI host '{host}'")))?
+        .map_err(|e| ConnectorError::ConnectionError(format!("Failed to resolve URI host '{host}': {e}")))?;
+    Ok(addresses.collect())
 }
 
 fn is_blocked_address(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast(),
+        IpAddr::V4(ip) => {
+            ip.octets() == [100, 100, 100, 200]
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+        },
         IpAddr::V6(ip) => {
             let segments = ip.segments();
             ip.to_ipv4()
                 .is_some_and(|mapped| is_blocked_address(IpAddr::V4(mapped)))
+                || segments == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
                 || ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
@@ -296,7 +311,7 @@ impl FlightConnector for UriConnector {
             .clients
             .try_get_with(cache_key, async {
                 let credentials = credentials_resolver.resolve(data_connection).await?;
-                build_client(&credentials, self.config.clone())
+                build_client(&credentials, self.config.clone()).await
             })
             .await
             .map_err(|e| Arc::try_unwrap(e).unwrap_or_else(|arc| (*arc).clone()))?;
@@ -595,7 +610,7 @@ mod tests {
             (KEY_URI.to_string(), server.url.clone()),
             (KEY_CA_CERT.to_string(), server.ca_bundle_pem),
         ]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
 
         let response = client
             .request(reqwest::Method::GET, "")
@@ -613,104 +628,142 @@ mod tests {
     ///
     /// Input that is non-blank but carries no certificate is rejected there
     /// too, and covered by that crate's tests.
-    #[test]
-    fn test_build_client_ignores_blank_ca_cert() {
+    #[tokio::test]
+    async fn test_build_client_ignores_blank_ca_cert() {
         let creds = HashMap::from([
             (KEY_URI.to_string(), "https://example.com".to_string()),
             (KEY_CA_CERT.to_string(), "   \n".to_string()),
         ]);
-        assert!(build_client(&creds, test_config()).is_ok());
+        assert!(build_client(&creds, test_config()).await.is_ok());
     }
 
-    #[test]
-    fn test_build_client_no_auth() {
+    #[tokio::test]
+    async fn test_build_client_no_auth() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         assert_eq!(client.base_url.as_str(), "http://example.com/");
         assert!(matches!(client.auth, UriAuth::None));
     }
 
-    #[test]
-    fn test_build_client_token_auth() {
+    #[tokio::test]
+    async fn test_build_client_token_auth() {
         let creds = HashMap::from([
             (KEY_URI.to_string(), "http://example.com".to_string()),
             (KEY_TOKEN.to_string(), "my-token".to_string()),
         ]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         assert!(matches!(client.auth, UriAuth::Token { .. }));
     }
 
-    #[test]
-    fn test_build_client_basic_auth() {
+    #[tokio::test]
+    async fn test_build_client_basic_auth() {
         let creds = HashMap::from([
             (KEY_URI.to_string(), "http://example.com".to_string()),
             (KEY_USERNAME.to_string(), "user".to_string()),
             (KEY_PASSWORD.to_string(), "pass".to_string()),
         ]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         assert!(matches!(client.auth, UriAuth::Basic { .. }));
     }
 
-    #[test]
-    fn test_build_client_token_takes_precedence() {
+    #[tokio::test]
+    async fn test_build_client_token_takes_precedence() {
         let creds = HashMap::from([
             (KEY_URI.to_string(), "http://example.com".to_string()),
             (KEY_TOKEN.to_string(), "my-token".to_string()),
             (KEY_USERNAME.to_string(), "user".to_string()),
             (KEY_PASSWORD.to_string(), "pass".to_string()),
         ]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         assert!(matches!(client.auth, UriAuth::Token { .. }));
     }
 
-    #[test]
-    fn test_build_client_missing_uri() {
+    #[tokio::test]
+    async fn test_build_client_missing_uri() {
         let creds = HashMap::new();
-        assert!(build_client(&creds, ConnectorConfig::default()).is_err());
+        assert!(build_client(&creds, ConnectorConfig::default()).await.is_err());
     }
 
-    #[test]
-    fn test_build_client_denies_origins_by_default() {
+    #[tokio::test]
+    async fn test_build_client_denies_origins_by_default() {
         let creds = HashMap::from([(KEY_URI.to_string(), "https://example.com".to_string())]);
-        let err = match build_client(&creds, ConnectorConfig::default()) {
+        let err = match build_client(&creds, ConnectorConfig::default()).await {
             Ok(_) => panic!("expected the default policy to deny the origin"),
             Err(err) => err,
         };
         assert!(err.message().contains("allowed_origins is empty"));
     }
 
-    #[test]
-    fn test_build_client_allows_exact_private_ip_origin() {
+    #[tokio::test]
+    async fn test_build_client_allows_exact_private_ip_origin() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://10.20.30.40:8080".to_string())]);
         let config = ConnectorConfig {
             allowed_origins: vec!["http://10.20.30.40:8080".to_string()],
             ..ConnectorConfig::default()
         };
-        assert!(build_client(&creds, config).is_ok());
+        assert!(build_client(&creds, config).await.is_ok());
     }
 
-    #[test]
-    fn test_build_client_rejects_loopback_even_when_allowlisted() {
+    #[tokio::test]
+    async fn test_build_client_allows_exact_private_ipv6_origin() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://[fd00::10]:8080".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://[fd00::10]:8080".to_string()],
+            ..ConnectorConfig::default()
+        };
+        assert!(build_client(&creds, config).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_build_client_rejects_loopback_even_when_allowlisted() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://127.0.0.1:8080".to_string())]);
         let config = ConnectorConfig {
             allowed_origins: vec!["http://127.0.0.1:8080".to_string()],
             ..ConnectorConfig::default()
         };
-        let err = match build_client(&creds, config) {
+        let err = match build_client(&creds, config).await {
             Ok(_) => panic!("expected loopback to be blocked"),
             Err(err) => err,
         };
         assert!(err.message().contains("blocked address"));
     }
 
-    #[test]
-    fn test_build_client_rejects_non_http_scheme() {
+    #[tokio::test]
+    async fn test_build_client_rejects_alibaba_metadata_even_when_allowlisted() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://100.100.100.200:80".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://100.100.100.200:80".to_string()],
+            ..ConnectorConfig::default()
+        };
+        let err = match build_client(&creds, config).await {
+            Ok(_) => panic!("expected Alibaba metadata address to be blocked"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("blocked address"));
+    }
+
+    #[tokio::test]
+    async fn test_build_client_rejects_aws_ipv6_metadata_even_when_allowlisted() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://[fd00:ec2::254]:80".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://[fd00:ec2::254]:80".to_string()],
+            ..ConnectorConfig::default()
+        };
+        let err = match build_client(&creds, config).await {
+            Ok(_) => panic!("expected AWS IPv6 metadata address to be blocked"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("blocked address"));
+    }
+
+    #[tokio::test]
+    async fn test_build_client_rejects_non_http_scheme() {
         let creds = HashMap::from([(KEY_URI.to_string(), "ftp://example.com".to_string())]);
         let config = ConnectorConfig {
             allow_all_origins: true,
             ..ConnectorConfig::default()
         };
-        let err = match build_client(&creds, config) {
+        let err = match build_client(&creds, config).await {
             Ok(_) => panic!("expected the non-HTTP scheme to be rejected"),
             Err(err) => err,
         };
@@ -815,76 +868,76 @@ mod tests {
         assert!(detect_format(Some(&ct), &request).is_err());
     }
 
-    #[test]
-    fn test_url_join_relative_path() {
+    #[tokio::test]
+    async fn test_url_join_relative_path() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let req = client.request(reqwest::Method::GET, "api/data").unwrap();
         assert_eq!(req.build().unwrap().url().as_str(), "http://example.com/api/data");
     }
 
-    #[test]
-    fn test_url_join_trailing_slash_base() {
+    #[tokio::test]
+    async fn test_url_join_trailing_slash_base() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com/".to_string())]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let req = client.request(reqwest::Method::GET, "api/data").unwrap();
         assert_eq!(req.build().unwrap().url().as_str(), "http://example.com/api/data");
     }
 
-    #[test]
-    fn test_url_join_base_with_path_prefix() {
+    #[tokio::test]
+    async fn test_url_join_base_with_path_prefix() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com/v1".to_string())]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let req = client.request(reqwest::Method::GET, "data").unwrap();
         assert_eq!(req.build().unwrap().url().as_str(), "http://example.com/v1/data");
     }
 
-    #[test]
-    fn test_url_rejects_absolute_url_with_scheme() {
+    #[tokio::test]
+    async fn test_url_rejects_absolute_url_with_scheme() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let err = client
             .request(reqwest::Method::GET, "https://evil.com/steal")
             .unwrap_err();
         assert!(err.to_string().contains("escape the base URI"));
     }
 
-    #[test]
-    fn test_url_scheme_colon_treated_as_relative() {
+    #[tokio::test]
+    async fn test_url_scheme_colon_treated_as_relative() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let req = client.request(reqwest::Method::GET, "http:evil.com").unwrap();
         assert_eq!(req.build().unwrap().url().host_str(), Some("example.com"));
     }
 
-    #[test]
-    fn test_url_rejects_different_port() {
+    #[tokio::test]
+    async fn test_url_rejects_different_port() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com:8080".to_string())]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let err = client
             .request(reqwest::Method::GET, "http://example.com:9090/x")
             .unwrap_err();
         assert!(err.to_string().contains("escape the base URI"));
     }
 
-    #[test]
-    fn test_url_rejects_path_escape() {
+    #[tokio::test]
+    async fn test_url_rejects_path_escape() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com/v1".to_string())]);
-        let client = build_client(&creds, test_config()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let err = client
             .request(reqwest::Method::GET, "http://example.com/admin")
             .unwrap_err();
         assert!(err.to_string().contains("escape the base URI"));
     }
 
-    fn make_binary_reader(url: String, max_binary_response_bytes: u64) -> UriReader {
+    async fn make_binary_reader(url: String, max_binary_response_bytes: u64) -> UriReader {
         let creds = HashMap::from([(KEY_URI.to_string(), url)]);
         let config = ConnectorConfig {
             max_binary_response_bytes,
             allow_all_origins: true,
             ..ConnectorConfig::default()
         };
-        let client = build_client(&creds, config.clone()).unwrap();
+        let client = build_client(&creds, config.clone()).await.unwrap();
         UriReader {
             client,
             binary_limit: config.binary_response_limit(),
@@ -909,7 +962,7 @@ mod tests {
         let body = b"0123456789ABCDEF".to_vec();
         let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
         let url = test_support::spawn_http_server(responses).await;
-        let reader = make_binary_reader(url, 10);
+        let reader = make_binary_reader(url, 10).await;
 
         let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
         let err = reader.can_read_binary(query).await.unwrap_err();
@@ -925,7 +978,7 @@ mod tests {
         let body = b"0123456789".to_vec();
         let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
         let url = test_support::spawn_http_server(responses).await;
-        let reader = make_binary_reader(url, 10);
+        let reader = make_binary_reader(url, 10).await;
 
         let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
         assert!(reader.can_read_binary(query).await.is_ok());
@@ -936,7 +989,7 @@ mod tests {
         let body = b"0123456789ABCDEF".to_vec();
         let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, false))]);
         let url = test_support::spawn_http_server(responses).await;
-        let reader = make_binary_reader(url, 10);
+        let reader = make_binary_reader(url, 10).await;
 
         // The HEAD response carries no content-length, so the size check can
         // only happen while streaming the body.
@@ -949,7 +1002,7 @@ mod tests {
         let body = b"0123456789ABCDEF".to_vec();
         let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
         let url = test_support::spawn_http_server(responses).await;
-        let reader = make_binary_reader(url, 10);
+        let reader = make_binary_reader(url, 10).await;
 
         let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
         let err = match reader.read_binary(query).await {
@@ -968,7 +1021,7 @@ mod tests {
         let body = b"0123456789ABCDEF".to_vec();
         let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, false))]);
         let url = test_support::spawn_http_server(responses).await;
-        let reader = make_binary_reader(url, 10);
+        let reader = make_binary_reader(url, 10).await;
 
         let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
         let mut stream = reader.read_binary(query).await.unwrap();
@@ -993,7 +1046,7 @@ mod tests {
         let body = b"0123456789".to_vec();
         let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
         let url = test_support::spawn_http_server(responses).await;
-        let reader = make_binary_reader(url, 10);
+        let reader = make_binary_reader(url, 10).await;
 
         let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
         let stream = reader.read_binary(query).await.unwrap();
@@ -1017,7 +1070,7 @@ mod tests {
         let body = b"0123456789ABCDEF".to_vec();
         let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
         let url = test_support::spawn_http_server(responses).await;
-        let reader = make_binary_reader(url, 0);
+        let reader = make_binary_reader(url, 0).await;
 
         let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
         let stream = reader.read_binary(query).await.unwrap();
