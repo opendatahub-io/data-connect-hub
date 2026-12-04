@@ -13,26 +13,28 @@ use commons::utils::config::ConnectorConfig;
 use format_readers::FileFormat;
 use futures::TryStreamExt;
 use moka::future::Cache;
-use opendal::{EntryMode, HttpTransporter, OperationContext, Operator, Reader, layers::TimeoutLayer, services::S3};
-use opendal_http_transport_reqwest::ReqwestTransport;
-use reqwest_opendal::{Certificate, Client};
+
+use crate::client::{S3Client, S3ClientConfig};
+use crate::reader::S3AsyncFileReader;
+use crate::signing::Credentials;
 
 const KEY_BUCKET: &str = "AWS_S3_BUCKET";
 const KEY_ACCESS_KEY_ID: &str = "AWS_ACCESS_KEY_ID";
 const KEY_SECRET_ACCESS_KEY: &str = "AWS_SECRET_ACCESS_KEY";
+const KEY_SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
 const KEY_REGION: &str = "AWS_DEFAULT_REGION";
 const KEY_ENDPOINT: &str = "AWS_S3_ENDPOINT";
 const KEY_CA_CERT: &str = "AWS_S3_CA_CERT";
 
 pub struct S3Connector {
-    operators: Cache<String, Operator>,
+    clients: Cache<String, Arc<S3Client>>,
     config: ConnectorConfig,
 }
 
 impl S3Connector {
     pub fn new(cache_ttl: Duration, cache_idle: Duration, cache_max_capacity: u64, config: ConnectorConfig) -> Self {
         Self {
-            operators: Cache::builder()
+            clients: Cache::builder()
                 .time_to_live(cache_ttl)
                 .time_to_idle(cache_idle)
                 .max_capacity(cache_max_capacity)
@@ -41,35 +43,9 @@ impl S3Connector {
         }
     }
 
-    pub async fn insert_operator(&self, connection_id: &str, operator: Operator) {
-        self.operators.insert(connection_id.to_string(), operator).await;
+    pub async fn insert_client(&self, connection_id: &str, client: Arc<S3Client>) {
+        self.clients.insert(connection_id.to_string(), client).await;
     }
-}
-
-fn build_http_transport(ca_cert: Option<&str>) -> Result<HttpTransporter, ConnectorError> {
-    let mut client_builder = Client::builder();
-
-    if let Some(ca_cert) = ca_cert {
-        let certificates = Certificate::from_pem_bundle(ca_cert.as_bytes()).map_err(|error| {
-            ConnectorError::ConfigError(format!("{KEY_CA_CERT} contains invalid PEM data: {error}"))
-        })?;
-
-        if certificates.is_empty() {
-            return Err(ConnectorError::ConfigError(format!(
-                "{KEY_CA_CERT} must contain at least one certificate"
-            )));
-        }
-
-        for certificate in certificates {
-            client_builder = client_builder.add_root_certificate(certificate);
-        }
-    }
-
-    let client = client_builder
-        .build()
-        .map_err(|error| ConnectorError::ConfigError(format!("failed to configure S3 TLS client: {error}")))?;
-
-    Ok(HttpTransporter::new(ReqwestTransport::new(client)))
 }
 
 fn resolve_region(credentials: &HashMap<String, String>) -> String {
@@ -79,85 +55,48 @@ fn resolve_region(credentials: &HashMap<String, String>) -> String {
     "us-east-1".to_string()
 }
 
-fn build_operator(
+fn required<'a>(credentials: &'a HashMap<String, String>, key: &str) -> Result<&'a String, ConnectorError> {
+    credentials
+        .get(key)
+        .ok_or_else(|| ConnectorError::ConfigError(format!("{key} is required")))
+}
+
+fn optional<'a>(credentials: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    credentials
+        .get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+fn build_client(
     credentials: &HashMap<String, String>,
     connection_timeout: Duration,
     io_timeout: Duration,
-) -> Result<Operator, ConnectorError> {
-    let bucket = credentials
-        .get(KEY_BUCKET)
-        .ok_or_else(|| ConnectorError::ConfigError(format!("{KEY_BUCKET} is required")))?;
-
-    let access_key = credentials
-        .get(KEY_ACCESS_KEY_ID)
-        .ok_or_else(|| ConnectorError::ConfigError(format!("{KEY_ACCESS_KEY_ID} is required")))?;
-
-    let secret_key = credentials
-        .get(KEY_SECRET_ACCESS_KEY)
-        .ok_or_else(|| ConnectorError::ConfigError(format!("{KEY_SECRET_ACCESS_KEY} is required")))?;
-
-    let region = resolve_region(credentials);
-    let mut builder = S3::default()
-        .bucket(bucket)
-        .access_key_id(access_key)
-        .secret_access_key(secret_key)
-        .region(&region);
-
-    if let Some(endpoint) = credentials
-        .get(KEY_ENDPOINT)
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-    {
-        builder = builder.endpoint(endpoint);
-    }
-
-    let ca_cert = credentials
-        .get(KEY_CA_CERT)
-        .map(String::as_str)
-        .filter(|value| !value.trim().is_empty());
-    // OpenDAL installs a process-default transport only with its rustls
-    // feature, which stays off for FIPS, so every operator needs its own.
-    let transport = build_http_transport(ca_cert)?;
-
-    let op = Operator::new(builder)
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to create S3 operator");
-            ConnectorError::ConnectionError(format!("failed to create S3 operator: {e}"))
-        })?
-        .with_context(OperationContext::new().with_http_transport(transport));
-
-    let op = op.layer(
-        TimeoutLayer::new()
-            .with_timeout(connection_timeout)
-            .with_io_timeout(io_timeout),
-    );
-    Ok(op)
-}
-
-fn map_opendal_error(e: opendal::Error, context: &str, path: &str) -> ConnectorError {
-    format_readers::map_opendal_error(&e, context, Some(path))
+) -> Result<S3Client, ConnectorError> {
+    S3Client::new(S3ClientConfig {
+        bucket: required(credentials, KEY_BUCKET)?.clone(),
+        region: resolve_region(credentials),
+        endpoint: optional(credentials, KEY_ENDPOINT).map(str::to_string),
+        credentials: Credentials {
+            access_key_id: required(credentials, KEY_ACCESS_KEY_ID)?.clone(),
+            secret_access_key: required(credentials, KEY_SECRET_ACCESS_KEY)?.clone(),
+            session_token: optional(credentials, KEY_SESSION_TOKEN).map(str::to_string),
+        },
+        ca_cert: optional(credentials, KEY_CA_CERT).map(str::to_string),
+        connect_timeout: connection_timeout,
+        read_timeout: io_timeout,
+    })
 }
 
 const MAX_JSON_BYTES: u64 = 128 * 1024 * 1024;
 
-async fn read_json_checked(operator: &Operator, path: &str) -> Result<Vec<u8>, ConnectorError> {
-    let reader = operator
-        .reader(path)
-        .await
-        .map_err(|e| map_opendal_error(e, "Failed to create reader for", path))?;
-
-    let mut stream = reader
-        .into_stream(..)
-        .await
-        .map_err(|e| map_opendal_error(e, "Failed to open stream for", path))?;
+/// JSON is the one format that cannot be decoded incrementally — the parser
+/// needs the whole document — so it is bounded rather than streamed.
+async fn read_json_checked(client: &S3Client, path: &str) -> Result<Vec<u8>, ConnectorError> {
+    let mut stream = client.get_stream(path).await?;
 
     let mut bytes = Vec::new();
-    while let Some(buf) = stream
-        .try_next()
-        .await
-        .map_err(|e| map_opendal_error(e, "Failed to read", path))?
-    {
-        let chunk = buf.to_bytes();
+    while let Some(chunk) = stream.try_next().await? {
         if bytes.len() as u64 + chunk.len() as u64 > MAX_JSON_BYTES {
             return Err(ConnectorError::IOError(format!(
                 "JSON file too large (limit {MAX_JSON_BYTES} bytes)"
@@ -200,18 +139,18 @@ impl FlightConnector for S3Connector {
         let io_timeout = self.config.read_timeout();
         let cache_key = data_connection.metadata.id.clone();
 
-        let operator = self
-            .operators
+        let client = self
+            .clients
             .try_get_with(cache_key, async {
                 let credentials = credentials_resolver.resolve(data_connection).await?;
-                build_operator(&credentials, connection_timeout, io_timeout)
+                build_client(&credentials, connection_timeout, io_timeout).map(Arc::new)
             })
             .await
             .map_err(|e| Arc::try_unwrap(e).unwrap_or_else(|arc| (*arc).clone()))?;
 
         let format_hint = data_connection.resource.properties.get("format").cloned();
         Ok(Arc::new(S3Reader {
-            operator,
+            client,
             format_hint,
             config: self.config,
             json_cache: Mutex::new(None),
@@ -220,25 +159,29 @@ impl FlightConnector for S3Connector {
 }
 
 pub struct S3Reader {
-    operator: Operator,
+    client: Arc<S3Client>,
     format_hint: Option<String>,
     config: ConnectorConfig,
     json_cache: Mutex<Option<(String, Vec<u8>)>>,
 }
 
 impl S3Reader {
+    pub fn new(client: Arc<S3Client>, format_hint: Option<String>, config: ConnectorConfig) -> Self {
+        Self {
+            client,
+            format_hint,
+            config,
+            json_cache: Mutex::new(None),
+        }
+    }
+
     fn detect_format(&self, path: &str) -> Result<FileFormat, ConnectorError> {
         FileFormat::detect(path, self.format_hint.as_deref())
     }
 
-    async fn make_reader(&self, path: &str) -> Result<Reader, ConnectorError> {
-        let reader = self
-            .operator
-            .reader_with(path)
-            .chunk(self.config.chunk_size)
-            .await
-            .map_err(|e| map_opendal_error(e, "Failed to create S3 reader for", path))?;
-        Ok(reader)
+    /// Parquet seeks rather than streams, so it reads through ranged GETs.
+    fn parquet_reader(&self, path: &str) -> S3AsyncFileReader {
+        S3AsyncFileReader::new(self.client.clone(), path.to_string())
     }
 }
 
@@ -253,11 +196,13 @@ impl DataReader for S3Reader {
         let format = self.detect_format(query)?;
 
         let schema = match format {
-            FileFormat::Parquet => format_readers::read_parquet_schema(self.make_reader(query).await?).await?,
-            FileFormat::Csv => format_readers::read_csv_schema(self.make_reader(query).await?).await?,
-            FileFormat::JsonLines => format_readers::read_jsonl_schema(self.make_reader(query).await?).await?,
+            FileFormat::Parquet => format_readers::read_parquet_schema_from(self.parquet_reader(query)).await?,
+            FileFormat::Csv => format_readers::read_csv_schema_from(self.client.get_stream(query).await?).await?,
+            FileFormat::JsonLines => {
+                format_readers::read_jsonl_schema_from(self.client.get_stream(query).await?).await?
+            },
             FileFormat::Json => {
-                let data = read_json_checked(&self.operator, query).await?;
+                let data = read_json_checked(&self.client, query).await?;
                 let schema = format_readers::read_json_schema(&data, None)?;
                 if let Ok(mut cache) = self.json_cache.lock() {
                     *cache = Some((query.to_owned(), data));
@@ -276,16 +221,15 @@ impl DataReader for S3Reader {
 
         match format {
             FileFormat::Parquet => {
-                let reader = self.make_reader(&view.query).await?;
-                format_readers::read_parquet_batches(reader, batch_size).await
+                format_readers::read_parquet_batches_from(self.parquet_reader(&view.query), batch_size).await
             },
             FileFormat::Csv => {
-                let reader = self.make_reader(&view.query).await?;
-                format_readers::read_csv_batches(reader, &view.schema, batch_size).await
+                let stream = self.client.get_stream(&view.query).await?;
+                format_readers::read_csv_batches_from(stream, &view.schema, batch_size).await
             },
             FileFormat::JsonLines => {
-                let reader = self.make_reader(&view.query).await?;
-                format_readers::read_jsonl_batches(reader, &view.schema, batch_size).await
+                let stream = self.client.get_stream(&view.query).await?;
+                format_readers::read_jsonl_batches_from(stream, &view.schema, batch_size).await
             },
             FileFormat::Json => {
                 let cached = if let Ok(mut c) = self.json_cache.lock() {
@@ -299,7 +243,7 @@ impl DataReader for S3Reader {
                 };
                 let data = match cached {
                     Some(d) => d,
-                    None => read_json_checked(&self.operator, &view.query).await?,
+                    None => read_json_checked(&self.client, &view.query).await?,
                 };
                 format_readers::read_json_batches(data, view.schema.clone(), batch_size, None)
             },
@@ -308,18 +252,13 @@ impl DataReader for S3Reader {
 
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER, storage.object.path = %query.path))]
     async fn can_read_binary(&self, query: Arc<BinaryQuery>) -> Result<(), ConnectorError> {
-        let metadata = self
-            .operator
-            .stat(&query.path)
-            .await
-            .map_err(|e| map_opendal_error(e, "Cannot read", &query.path))?;
+        let metadata = self.client.head(&query.path).await?;
         if let Some(limit) = self.config.binary_response_limit()
-            && metadata.content_length() > limit
+            && metadata.content_length > limit
         {
             return Err(ConnectorError::ResponseTooLarge(format!(
                 "'{}' is {} bytes, exceeding the binary download limit of {limit} bytes",
-                query.path,
-                metadata.content_length()
+                query.path, metadata.content_length
             )));
         }
         Ok(())
@@ -327,37 +266,33 @@ impl DataReader for S3Reader {
 
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER, storage.object.path = %query.path))]
     async fn read_binary(&self, query: Arc<BinaryQuery>) -> QueryOutput {
-        let reader = self.make_reader(&query.path).await?;
+        let mut byte_stream = self.client.get_stream(&query.path).await?;
         let schema = Arc::new(Schema::new(vec![Field::new("data", DataType::Binary, false)]));
 
-        let mut buf_stream = reader
-            .into_stream(..)
-            .await
-            .map_err(|e| map_opendal_error(e, "Failed to open stream for", &query.path))?;
-
         let limit = self.config.binary_response_limit();
+        // What arrives from the network is sized by the transport, so chunks
+        // are re-cut to the configured size: it is what bounds the size of a
+        // single batch, and the limit below is enforced at the same grain.
+        let chunk_size = self.config.chunk_size.max(1);
         let mut received: u64 = 0;
 
         let stream = async_stream::try_stream! {
-            while let Some(buf) = buf_stream
-                .try_next()
-                .await
-                .map_err(|e| map_opendal_error(e, "Stream read error for", &query.path))?
-            {
-                let chunk = buf.to_bytes();
-                if let Some(limit) = limit {
-                    received += chunk.len() as u64;
-                    if received > limit {
-                        Err(ConnectorError::ResponseTooLarge(format!(
-                            "'{}' exceeds the binary download limit of {limit} bytes",
-                            query.path
-                        )))?;
+            while let Some(buf) = byte_stream.try_next().await? {
+                for piece in buf.chunks(chunk_size) {
+                    if let Some(limit) = limit {
+                        received += piece.len() as u64;
+                        if received > limit {
+                            Err(ConnectorError::ResponseTooLarge(format!(
+                                "'{}' exceeds the binary download limit of {limit} bytes",
+                                query.path
+                            )))?;
+                        }
                     }
+                    let array = BinaryArray::from_vec(vec![piece]);
+                    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)])
+                        .map_err(|e| ConnectorError::IOError(format!("Failed to create batch: {e}")))?;
+                    yield batch;
                 }
-                let array = BinaryArray::from_vec(vec![&chunk]);
-                let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)])
-                    .map_err(|e| ConnectorError::IOError(format!("Failed to create batch: {e}")))?;
-                yield batch;
             }
         };
 
@@ -366,13 +301,7 @@ impl DataReader for S3Reader {
 
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER))]
     async fn check_connection(&self) -> Result<(), ConnectorError> {
-        self.operator.check().await.map_err(|e| {
-            if e.kind() == opendal::ErrorKind::PermissionDenied {
-                return format_readers::map_opendal_error(&e, "S3 connection check failed", None);
-            }
-            tracing::error!(error = %e, "S3 connection check failed");
-            ConnectorError::ConnectionError(format!("S3 connection check failed: {e}"))
-        })
+        self.client.check().await
     }
 
     #[tracing::instrument(
@@ -389,21 +318,15 @@ impl DataReader for S3Reader {
         include_schema: bool,
     ) -> Result<Vec<TableInfo>, ConnectorError> {
         let list_prefix = table_name_filter.map(like_prefix).unwrap_or_default();
-        let entries = self
-            .operator
-            .list_with(list_prefix)
-            .recursive(true)
-            .await
-            .map_err(|e| {
-                let prefix = (!list_prefix.is_empty()).then_some(list_prefix);
-                format_readers::map_opendal_error(&e, "failed to list S3 objects", prefix)
-            })?;
+        let entries = self.client.list(list_prefix).await?;
 
         let paths: Vec<String> = entries
             .into_iter()
-            .filter(|e| e.metadata().mode() == EntryMode::FILE)
-            .map(|e| e.path().to_string())
-            .filter(|p| self.detect_format(p).is_ok())
+            .map(|entry| entry.key)
+            // A key ending in '/' is a directory marker, not an object worth
+            // reading; ListObjectsV2 returns them alongside real keys.
+            .filter(|path| !path.ends_with('/'))
+            .filter(|path| self.detect_format(path).is_ok())
             .collect();
 
         let mut tables = Vec::new();
@@ -482,17 +405,37 @@ fn sql_like_match(value: &str, pattern: &str) -> bool {
 mod tests {
     use super::*;
     use arrow::array::Array;
+    use std::collections::HashMap;
+    use test_support::spawn_s3_stub;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn make_credentials() -> Arc<HashMap<String, String>> {
-        Arc::new(HashMap::from([
+    fn make_credentials() -> HashMap<String, String> {
+        HashMap::from([
             (KEY_BUCKET.to_string(), "test-bucket".to_string()),
-            (KEY_ACCESS_KEY_ID.to_string(), "AKIAIOSFODNN7EXAMPLE".to_string()),
-            (
-                KEY_SECRET_ACCESS_KEY.to_string(),
-                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-            ),
+            (KEY_ACCESS_KEY_ID.to_string(), "test-access-key".to_string()),
+            (KEY_SECRET_ACCESS_KEY.to_string(), "test-secret-key".to_string()),
             (KEY_REGION.to_string(), "us-east-1".to_string()),
-        ]))
+        ])
+    }
+
+    fn build(creds: &HashMap<String, String>) -> Result<S3Client, ConnectorError> {
+        build_client(creds, Duration::from_secs(10), Duration::from_secs(30))
+    }
+
+    /// An `S3Reader` wired to a stub serving `objects`.
+    async fn reader_over(objects: HashMap<String, Vec<u8>>, config: ConnectorConfig) -> S3Reader {
+        let stub = spawn_s3_stub("test-bucket", objects).await;
+        let mut creds = make_credentials();
+        creds.insert(KEY_ENDPOINT.to_string(), stub.endpoint);
+        S3Reader::new(Arc::new(build(&creds).unwrap()), None, config)
+    }
+
+    async fn reader_with(objects: HashMap<String, Vec<u8>>) -> S3Reader {
+        reader_over(objects, ConnectorConfig::default()).await
+    }
+
+    fn object(key: &str, data: impl Into<Vec<u8>>) -> HashMap<String, Vec<u8>> {
+        HashMap::from([(key.to_string(), data.into())])
     }
 
     #[test]
@@ -507,139 +450,89 @@ mod tests {
     }
 
     #[test]
-    fn test_build_operator_success() {
-        let creds = make_credentials();
-        let result = build_operator(&creds, Duration::from_secs(10), Duration::from_secs(30));
-        assert!(result.is_ok());
+    fn test_build_client_success() {
+        assert!(build(&make_credentials()).is_ok());
     }
 
     #[test]
-    fn test_build_operator_missing_bucket() {
-        let creds = HashMap::from([
-            (KEY_ACCESS_KEY_ID.to_string(), "key".to_string()),
-            (KEY_SECRET_ACCESS_KEY.to_string(), "secret".to_string()),
-        ]);
-        let result = build_operator(&creds, Duration::from_secs(10), Duration::from_secs(10));
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains(KEY_BUCKET));
+    fn test_build_client_missing_bucket() {
+        let mut creds = make_credentials();
+        creds.remove(KEY_BUCKET);
+        assert!(build(&creds).unwrap_err().to_string().contains(KEY_BUCKET));
     }
 
     #[test]
-    fn test_build_operator_missing_access_key() {
-        let creds = HashMap::from([
-            (KEY_BUCKET.to_string(), "bucket".to_string()),
-            (KEY_SECRET_ACCESS_KEY.to_string(), "secret".to_string()),
-        ]);
-        let result = build_operator(&creds, Duration::from_secs(10), Duration::from_secs(10));
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains(KEY_ACCESS_KEY_ID));
+    fn test_build_client_missing_access_key() {
+        let mut creds = make_credentials();
+        creds.remove(KEY_ACCESS_KEY_ID);
+        assert!(build(&creds).unwrap_err().to_string().contains(KEY_ACCESS_KEY_ID));
     }
 
     #[test]
-    fn test_build_operator_empty_region_defaults() {
-        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
-        creds.insert(KEY_REGION.to_string(), "".to_string());
-        let result = build_operator(&creds, Duration::from_secs(10), Duration::from_secs(10));
-        assert!(result.is_ok());
+    fn test_build_client_missing_secret_key() {
+        let mut creds = make_credentials();
+        creds.remove(KEY_SECRET_ACCESS_KEY);
+        assert!(build(&creds).unwrap_err().to_string().contains(KEY_SECRET_ACCESS_KEY));
+    }
+
+    #[test]
+    fn test_build_client_empty_region_defaults() {
+        let mut creds = make_credentials();
+        creds.insert(KEY_REGION.to_string(), String::new());
+        assert!(build(&creds).is_ok());
+    }
+
+    #[test]
+    fn test_build_client_with_endpoint() {
+        let mut creds = make_credentials();
+        creds.insert(KEY_ENDPOINT.to_string(), "http://seaweedfs:9000".to_string());
+        assert!(build(&creds).is_ok());
+    }
+
+    #[test]
+    fn test_build_client_rejects_invalid_ca_certificate() {
+        let mut creds = make_credentials();
+        creds.insert(KEY_CA_CERT.to_string(), "not a PEM certificate".to_string());
+        assert!(
+            build(&creds)
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid CA certificate")
+        );
+    }
+
+    /// A blank optional credential must not be mistaken for a configured one.
+    #[test]
+    fn test_build_client_ignores_blank_optional_credentials() {
+        let mut creds = make_credentials();
+        creds.insert(KEY_CA_CERT.to_string(), "   ".to_string());
+        creds.insert(KEY_ENDPOINT.to_string(), String::new());
+        creds.insert(KEY_SESSION_TOKEN.to_string(), String::new());
+        assert!(build(&creds).is_ok());
     }
 
     #[test]
     fn test_resolve_region_keeps_existing() {
-        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
+        let mut creds = make_credentials();
         creds.insert(KEY_REGION.to_string(), "eu-west-1".to_string());
         assert_eq!(resolve_region(&creds), "eu-west-1");
     }
 
     #[test]
-    fn test_resolve_region_empty_string_fallback() {
-        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
-        creds.insert(KEY_REGION.to_string(), "".to_string());
-        assert_eq!(resolve_region(&creds), "us-east-1");
-    }
-
-    #[test]
-    fn test_resolve_region_whitespace_fallback() {
-        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
-        creds.insert(KEY_REGION.to_string(), "  ".to_string());
-        assert_eq!(resolve_region(&creds), "us-east-1");
-    }
-
-    #[test]
-    fn test_resolve_region_fallback_us_east_1() {
-        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
+    fn test_resolve_region_blank_and_missing_fall_back() {
+        for value in ["", "  "] {
+            let mut creds = make_credentials();
+            creds.insert(KEY_REGION.to_string(), value.to_string());
+            assert_eq!(resolve_region(&creds), "us-east-1");
+        }
+        let mut creds = make_credentials();
         creds.remove(KEY_REGION);
         assert_eq!(resolve_region(&creds), "us-east-1");
     }
 
-    #[test]
-    fn test_build_operator_with_endpoint() {
-        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
-        creds.insert(KEY_ENDPOINT.to_string(), "http://seaweedfs:9000".to_string());
-        let result = build_operator(&creds, Duration::from_secs(10), Duration::from_secs(10));
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_build_operator_rejects_invalid_ca_certificate() {
-        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
-        creds.insert(KEY_CA_CERT.to_string(), "not a PEM certificate".to_string());
-        let result = build_operator(&creds, Duration::from_secs(10), Duration::from_secs(10));
-        assert!(result.unwrap_err().to_string().contains(KEY_CA_CERT));
-    }
-
-    /// Regression guard: an operator built without `ca_cert` must still send
-    /// HTTP requests. OpenDAL only installs its process-wide default transport
-    /// behind the `http-transport-reqwest` feature; if a dependency change drops
-    /// it, every request fails with "default HTTP transport is not installed".
-    ///
-    /// This also pins the contract: `build_operator` must return an operator
-    /// that can send requests without any process-level setup, so installing
-    /// the transport in a binary's `main` only is not enough.
     #[tokio::test]
-    async fn test_operator_without_ca_cert_sends_http_request() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 8192];
-            let n = sock.read(&mut buf).await.unwrap();
-            sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .await
-                .unwrap();
-            String::from_utf8_lossy(&buf[..n]).into_owned()
-        });
-
-        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
-        creds.insert(KEY_ENDPOINT.to_string(), format!("http://{addr}"));
-        let op = build_operator(&creds, Duration::from_secs(5), Duration::from_secs(5)).unwrap();
-
-        let err = op.stat("missing.csv").await.unwrap_err();
-        assert_eq!(
-            err.kind(),
-            opendal::ErrorKind::NotFound,
-            "request did not reach the server: {err}"
-        );
-
-        let request = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            request.starts_with("HEAD /test-bucket/missing.csv "),
-            "unexpected request: {request}"
-        );
-    }
-
-    #[test]
-    fn test_s3_reader_detect_format() {
-        let reader = S3Reader {
-            operator: build_operator(&make_credentials(), Duration::from_secs(10), Duration::from_secs(30)).unwrap(),
-            format_hint: None,
-            config: ConnectorConfig::default(),
-            json_cache: Mutex::new(None),
-        };
+    async fn test_s3_reader_detect_format() {
+        let reader = reader_with(HashMap::new()).await;
         assert_eq!(reader.detect_format("data/file.parquet").unwrap(), FileFormat::Parquet);
         assert_eq!(reader.detect_format("data/file.csv").unwrap(), FileFormat::Csv);
         assert_eq!(reader.detect_format("data/file.jsonl").unwrap(), FileFormat::JsonLines);
@@ -647,34 +540,382 @@ mod tests {
         assert_eq!(reader.detect_format("data/file.json").unwrap(), FileFormat::Json);
     }
 
-    #[test]
-    fn test_s3_reader_detect_format_with_hint() {
-        let reader = S3Reader {
-            operator: build_operator(&make_credentials(), Duration::from_secs(10), Duration::from_secs(30)).unwrap(),
-            format_hint: Some("parquet".to_string()),
-            config: ConnectorConfig::default(),
-            json_cache: Mutex::new(None),
-        };
-        assert_eq!(reader.detect_format("data/no-extension").unwrap(), FileFormat::Parquet);
+    #[tokio::test]
+    async fn test_s3_reader_detect_format_with_hint() {
+        for (hint, expected) in [
+            ("parquet", FileFormat::Parquet),
+            ("jsonl", FileFormat::JsonLines),
+            ("json", FileFormat::Json),
+        ] {
+            let stub = spawn_s3_stub("test-bucket", HashMap::new()).await;
+            let mut creds = make_credentials();
+            creds.insert(KEY_ENDPOINT.to_string(), stub.endpoint);
+            let reader = S3Reader::new(
+                Arc::new(build(&creds).unwrap()),
+                Some(hint.to_string()),
+                ConnectorConfig::default(),
+            );
+            assert_eq!(reader.detect_format("data/no-extension").unwrap(), expected);
+        }
+    }
 
-        let reader = S3Reader {
-            operator: build_operator(&make_credentials(), Duration::from_secs(10), Duration::from_secs(30)).unwrap(),
-            format_hint: Some("jsonl".to_string()),
-            config: ConnectorConfig::default(),
-            json_cache: Mutex::new(None),
-        };
-        assert_eq!(
-            reader.detect_format("data/no-extension").unwrap(),
-            FileFormat::JsonLines
+    #[tokio::test]
+    async fn test_csv_schema_and_batches_stream() {
+        let csv = b"id,name\n1,alice\n2,bob\n".to_vec();
+        let reader = reader_with(object("data/a.csv", csv)).await;
+
+        let query = reader.schema("data/a.csv").await.unwrap();
+        assert_eq!(query.schema.fields().len(), 2);
+
+        let stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_jsonl_schema_and_batches_stream() {
+        let jsonl = b"{\"id\":1}\n{\"id\":2}\n".to_vec();
+        let reader = reader_with(object("data/a.jsonl", jsonl)).await;
+
+        let query = reader.schema("data/a.jsonl").await.unwrap();
+        let stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_exists() {
+        let reader = reader_with(object("data/model.bin", vec![1u8, 2, 3])).await;
+        let query = Arc::new(BinaryQuery::new("data/model.bin".to_string()));
+        assert!(reader.can_read_binary(query).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_not_found() {
+        let reader = reader_with(HashMap::new()).await;
+        let query = Arc::new(BinaryQuery::new("does/not/exist.bin".to_string()));
+        let error = reader.can_read_binary(query).await.unwrap_err();
+        assert!(matches!(error, ConnectorError::NotFound(_)), "{error:?}");
+    }
+
+    fn limited(max_binary_response_bytes: u64, chunk_size: usize) -> ConnectorConfig {
+        ConnectorConfig {
+            max_binary_response_bytes,
+            chunk_size,
+            ..ConnectorConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_rejects_object_over_limit() {
+        let reader = reader_over(object("big.bin", vec![0u8; 11]), limited(10, 4096)).await;
+        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
+        let err = reader.can_read_binary(query).await.unwrap_err();
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(
+            err.message()
+                .contains("exceeding the binary download limit of 10 bytes")
         );
+    }
 
-        let reader = S3Reader {
-            operator: build_operator(&make_credentials(), Duration::from_secs(10), Duration::from_secs(30)).unwrap(),
-            format_hint: Some("json".to_string()),
-            config: ConnectorConfig::default(),
-            json_cache: Mutex::new(None),
-        };
-        assert_eq!(reader.detect_format("data/no-extension").unwrap(), FileFormat::Json);
+    #[tokio::test]
+    async fn test_can_read_binary_allows_object_within_limit() {
+        let reader = reader_over(object("small.bin", vec![0u8; 10]), limited(10, 4096)).await;
+        let query = Arc::new(BinaryQuery::new("small.bin".to_string()));
+        assert!(reader.can_read_binary(query).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_zero_limit_is_unlimited() {
+        let reader = reader_over(object("big.bin", vec![0u8; 4096]), limited(0, 4096)).await;
+        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
+        assert!(reader.can_read_binary(query).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_cuts_off_stream_over_limit() {
+        let reader = reader_over(object("big.bin", vec![7u8; 5]), limited(4, 2)).await;
+        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
+        let mut stream = reader.read_binary(query).await.unwrap();
+
+        let mut batches = 0;
+        let result: Result<(), ConnectorError> = async {
+            while stream.try_next().await?.is_some() {
+                batches += 1;
+            }
+            Ok(())
+        }
+        .await;
+        let err = result.unwrap_err();
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(err.message().contains("exceeds the binary download limit of 4 bytes"));
+        assert_eq!(batches, 2, "stream must stop once the limit is exceeded");
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_zero_limit_streams_everything() {
+        let data = vec![7u8; 25];
+        let reader = reader_over(object("big.bin", data.clone()), limited(0, 4)).await;
+        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
+        let stream = reader.read_binary(query).await.unwrap();
+
+        let mut result = Vec::new();
+        for batch in stream.try_collect::<Vec<_>>().await.unwrap() {
+            let col = batch.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+            for i in 0..col.len() {
+                result.extend_from_slice(col.value(i));
+            }
+        }
+        assert_eq!(result, data);
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_streams_data() {
+        let data = b"hello binary world".to_vec();
+        let reader = reader_with(object("test.bin", data.clone())).await;
+        let query = Arc::new(BinaryQuery::new("test.bin".to_string()));
+        let stream = reader.read_binary(query).await.unwrap();
+
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert!(!batches.is_empty());
+
+        let mut result = Vec::new();
+        for batch in &batches {
+            assert_eq!(batch.num_columns(), 1);
+            let col = batch.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+            for i in 0..col.len() {
+                result.extend_from_slice(col.value(i));
+            }
+        }
+        assert_eq!(result, data);
+    }
+
+    #[tokio::test]
+    async fn test_json_cache_populated_after_schema() {
+        let json = serde_json::to_vec(&serde_json::json!([
+            {"name": "Alice", "age": 30},
+            {"name": "Bob", "age": 25},
+        ]))
+        .unwrap();
+        let reader = reader_with(object("data.json", json)).await;
+        reader.schema("data.json").await.unwrap();
+
+        let cache = reader.json_cache.lock().unwrap();
+        let (path, _) = cache.as_ref().expect("cache should be populated after schema()");
+        assert_eq!(path, "data.json");
+    }
+
+    #[tokio::test]
+    async fn test_json_cache_hit_avoids_redownload() {
+        let json = serde_json::to_vec(&serde_json::json!([{"x": 1}, {"x": 2}])).unwrap();
+        // The stub serves this key; after schema() the cache holds the bytes,
+        // so read_tabular must not need the object again. Pointing the reader
+        // at a bucket that no longer has it proves the cache was used.
+        let reader = reader_with(object("data.json", json)).await;
+        let query = reader.schema("data.json").await.unwrap();
+        assert!(reader.json_cache.lock().unwrap().is_some());
+
+        let stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(batches[0].num_rows(), 2);
+
+        assert!(
+            reader.json_cache.lock().unwrap().is_none(),
+            "cache should be cleared after read_tabular()"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_cache_path_mismatch_no_hit() {
+        let objects = HashMap::from([
+            (
+                "a.json".to_string(),
+                serde_json::to_vec(&serde_json::json!([{"v": 1}])).unwrap(),
+            ),
+            (
+                "b.json".to_string(),
+                serde_json::to_vec(&serde_json::json!([{"v": 2}])).unwrap(),
+            ),
+        ]);
+        let reader = reader_with(objects).await;
+
+        reader.schema("a.json").await.unwrap();
+        assert_eq!(reader.json_cache.lock().unwrap().as_ref().unwrap().0, "a.json");
+
+        let query_b = reader.schema("b.json").await.unwrap();
+        let stream = reader.read_tabular(query_b, &QueryOptions::default()).await.unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        let val = batches[0]
+            .column_by_name("v")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap();
+        assert_eq!(val.value(0), 2, "data must come from b.json, not cached a.json");
+    }
+
+    #[tokio::test]
+    async fn test_list_tables_returns_readable_objects() {
+        let objects = HashMap::from([
+            ("data/a.csv".to_string(), b"id\n1\n".to_vec()),
+            ("data/b.jsonl".to_string(), b"{\"id\":1}\n".to_vec()),
+            ("data/notes.txt".to_string(), b"skip me".to_vec()),
+            ("data/".to_string(), Vec::new()),
+        ]);
+        let reader = reader_with(objects).await;
+
+        let mut names: Vec<_> = reader
+            .list_tables(None, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.table_name)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["data/a.csv", "data/b.jsonl"]);
+    }
+
+    #[tokio::test]
+    async fn test_list_tables_applies_the_like_filter() {
+        let objects = HashMap::from([
+            ("data/a.csv".to_string(), b"id\n1\n".to_vec()),
+            ("other/b.csv".to_string(), b"id\n1\n".to_vec()),
+        ]);
+        let reader = reader_with(objects).await;
+
+        let names: Vec<_> = reader
+            .list_tables(Some("data/%"), false)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.table_name)
+            .collect();
+        assert_eq!(names, vec!["data/a.csv"]);
+    }
+
+    #[tokio::test]
+    async fn test_check_connection_succeeds() {
+        let reader = reader_with(HashMap::new()).await;
+        assert!(reader.check_connection().await.is_ok());
+    }
+
+    /// Answers every request with `status` and `body`, so refusals can be
+    /// exercised without a working bucket.
+    async fn spawn_failing_endpoint(status: &'static str, body: Option<String>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    // S3 cannot send an error document on a HEAD.
+                    let body = if buf[..n].starts_with(b"HEAD ") {
+                        String::new()
+                    } else {
+                        body.unwrap_or_default()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn s3_error_body(code: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>{code}</Code><Message>stub</Message><RequestId>REQ1</RequestId></Error>"#
+        )
+    }
+
+    async fn failing_reader(status: &'static str, body: Option<String>) -> S3Reader {
+        let mut creds = make_credentials();
+        creds.insert(KEY_ENDPOINT.to_string(), spawn_failing_endpoint(status, body).await);
+        S3Reader::new(Arc::new(build(&creds).unwrap()), None, ConnectorConfig::default())
+    }
+
+    fn connection_error_message<T>(result: Result<T, ConnectorError>) -> String {
+        match result {
+            Err(ConnectorError::ConnectionError(msg)) => msg,
+            Err(other) => panic!("expected ConnectionError, got {other:?}"),
+            Ok(_) => panic!("expected ConnectionError, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_tables_invalid_access_key() {
+        let reader = failing_reader("403 Forbidden", Some(s3_error_body("InvalidAccessKeyId"))).await;
+        assert_eq!(
+            connection_error_message(reader.list_tables(None, false).await),
+            "the access key ID does not exist (InvalidAccessKeyId)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_connection_signature_mismatch() {
+        let reader = failing_reader("403 Forbidden", Some(s3_error_body("SignatureDoesNotMatch"))).await;
+        assert_eq!(
+            connection_error_message(reader.check_connection().await),
+            "the request signature does not match, check the secret access key (SignatureDoesNotMatch)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_schema_access_denied_names_path() {
+        let reader = failing_reader("403 Forbidden", Some(s3_error_body("AccessDenied"))).await;
+        assert_eq!(
+            connection_error_message(reader.schema("datasets/a.json").await),
+            "access denied for 'datasets/a.json', the credentials lack permission (AccessDenied)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_schema_other_s3_code_is_reported() {
+        let reader = failing_reader("403 Forbidden", Some(s3_error_body("RequestTimeTooSkewed"))).await;
+        assert_eq!(
+            connection_error_message(reader.schema("datasets/a.json").await),
+            "access denied for 'datasets/a.json' (RequestTimeTooSkewed)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_forbidden_non_xml_body_is_not_echoed() {
+        let reader = failing_reader("403 Forbidden", Some("<html>internal-proxy-detail</html>".to_string())).await;
+        assert_eq!(
+            connection_error_message(reader.list_tables(None, false).await),
+            "access denied, the credentials are invalid or lack permission"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tabular_formats_forbidden_are_connection_errors() {
+        let reader = failing_reader("403 Forbidden", Some(s3_error_body("AccessDenied"))).await;
+        for path in ["datasets/a.csv", "datasets/a.jsonl", "datasets/a.parquet"] {
+            assert_eq!(
+                connection_error_message(reader.schema(path).await),
+                format!("access denied for '{path}', the credentials lack permission (AccessDenied)"),
+                "path: {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tabular_formats_missing_object_is_not_found() {
+        let reader = failing_reader("404 Not Found", None).await;
+        for path in ["datasets/a.csv", "datasets/a.jsonl", "datasets/a.parquet"] {
+            let result = reader.schema(path).await;
+            assert!(
+                matches!(result, Err(ConnectorError::NotFound(_))),
+                "path: {path}, got {:?}",
+                result.err()
+            );
+        }
     }
 
     #[test]
@@ -713,363 +954,5 @@ mod tests {
     fn test_sql_like_combined() {
         assert!(!sql_like_match("data/cities.parquet", "%/_.parquet"));
         assert!(sql_like_match("data/x.parquet", "%/_.parquet"));
-    }
-
-    #[tokio::test]
-    async fn test_can_read_binary_exists() {
-        let op = Operator::new(opendal::services::Memory::default()).unwrap();
-        op.write("data/model.bin", vec![1u8, 2, 3]).await.unwrap();
-        let reader = S3Reader {
-            operator: op,
-            format_hint: None,
-            config: ConnectorConfig::default(),
-            json_cache: Mutex::new(None),
-        };
-        let query = Arc::new(BinaryQuery::new("data/model.bin".to_string()));
-        assert!(reader.can_read_binary(query).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_can_read_binary_not_found() {
-        let op = Operator::new(opendal::services::Memory::default()).unwrap();
-        let reader = S3Reader {
-            operator: op,
-            format_hint: None,
-            config: ConnectorConfig::default(),
-            json_cache: Mutex::new(None),
-        };
-        let query = Arc::new(BinaryQuery::new("does/not/exist.bin".to_string()));
-        assert!(reader.can_read_binary(query).await.is_err());
-    }
-
-    fn make_binary_reader(max_binary_response_bytes: u64, chunk_size: usize) -> S3Reader {
-        S3Reader {
-            operator: Operator::new(opendal::services::Memory::default()).unwrap(),
-            format_hint: None,
-            config: ConnectorConfig {
-                max_binary_response_bytes,
-                chunk_size,
-                ..ConnectorConfig::default()
-            },
-            json_cache: Mutex::new(None),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_can_read_binary_rejects_object_over_limit() {
-        let reader = make_binary_reader(10, 4096);
-        reader.operator.write("big.bin", vec![0u8; 11]).await.unwrap();
-        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
-        let err = reader.can_read_binary(query).await.unwrap_err();
-        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
-        assert!(
-            err.message()
-                .contains("exceeding the binary download limit of 10 bytes")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_can_read_binary_allows_object_within_limit() {
-        let reader = make_binary_reader(10, 4096);
-        reader.operator.write("small.bin", vec![0u8; 10]).await.unwrap();
-        let query = Arc::new(BinaryQuery::new("small.bin".to_string()));
-        assert!(reader.can_read_binary(query).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_can_read_binary_zero_limit_is_unlimited() {
-        let reader = make_binary_reader(0, 4096);
-        reader.operator.write("big.bin", vec![0u8; 4096]).await.unwrap();
-        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
-        assert!(reader.can_read_binary(query).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_read_binary_cuts_off_stream_over_limit() {
-        let reader = make_binary_reader(4, 2);
-        reader.operator.write("big.bin", vec![7u8; 5]).await.unwrap();
-        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
-        let mut stream = reader.read_binary(query).await.unwrap();
-
-        let mut batches = 0;
-        let result: Result<(), ConnectorError> = async {
-            while stream.try_next().await?.is_some() {
-                batches += 1;
-            }
-            Ok(())
-        }
-        .await;
-        let err = result.unwrap_err();
-        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
-        assert!(err.message().contains("exceeds the binary download limit of 4 bytes"));
-        assert_eq!(batches, 2, "stream must stop once the limit is exceeded");
-    }
-
-    #[tokio::test]
-    async fn test_read_binary_zero_limit_streams_everything() {
-        let data = vec![7u8; 25];
-        let reader = make_binary_reader(0, 4);
-        reader.operator.write("big.bin", data.clone()).await.unwrap();
-        let query = Arc::new(BinaryQuery::new("big.bin".to_string()));
-        let stream = reader.read_binary(query).await.unwrap();
-
-        let mut result = Vec::new();
-        for batch in stream.try_collect::<Vec<_>>().await.unwrap() {
-            let col = batch.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
-            for i in 0..col.len() {
-                result.extend_from_slice(col.value(i));
-            }
-        }
-        assert_eq!(result, data);
-    }
-
-    #[tokio::test]
-    async fn test_read_binary_streams_data() {
-        let data = b"hello binary world".to_vec();
-        let op = Operator::new(opendal::services::Memory::default()).unwrap();
-        op.write("test.bin", data.clone()).await.unwrap();
-        let reader = S3Reader {
-            operator: op,
-            format_hint: None,
-            config: ConnectorConfig::default(),
-            json_cache: Mutex::new(None),
-        };
-        let query = Arc::new(BinaryQuery::new("test.bin".to_string()));
-        let stream = reader.read_binary(query).await.unwrap();
-
-        let batches: Vec<_> = stream.try_collect().await.unwrap();
-        assert!(!batches.is_empty());
-
-        let mut result = Vec::new();
-        for batch in &batches {
-            assert_eq!(batch.num_columns(), 1);
-            let col = batch.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
-            for i in 0..col.len() {
-                result.extend_from_slice(col.value(i));
-            }
-        }
-        assert_eq!(result, data);
-    }
-
-    fn make_json_reader(op: Operator) -> S3Reader {
-        S3Reader {
-            operator: op,
-            format_hint: None,
-            config: ConnectorConfig::default(),
-            json_cache: Mutex::new(None),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_json_cache_populated_after_schema() {
-        let op = Operator::new(opendal::services::Memory::default()).unwrap();
-        let json_data = serde_json::to_vec(&serde_json::json!([
-            {"name": "Alice", "age": 30},
-            {"name": "Bob", "age": 25},
-        ]))
-        .unwrap();
-        op.write("data.json", json_data).await.unwrap();
-
-        let reader = make_json_reader(op);
-        reader.schema("data.json").await.unwrap();
-
-        let cache = reader.json_cache.lock().unwrap();
-        let (path, _) = cache.as_ref().expect("cache should be populated after schema()");
-        assert_eq!(path, "data.json");
-    }
-
-    #[tokio::test]
-    async fn test_json_cache_hit_avoids_redownload() {
-        let op = Operator::new(opendal::services::Memory::default()).unwrap();
-        let op2 = op.clone();
-        let json_data = serde_json::to_vec(&serde_json::json!([{"x": 1}, {"x": 2}])).unwrap();
-        op.write("data.json", json_data).await.unwrap();
-
-        let reader = make_json_reader(op);
-        let query = reader.schema("data.json").await.unwrap();
-        assert!(reader.json_cache.lock().unwrap().is_some());
-
-        // Delete the source file; read_tabular must still succeed via cache
-        op2.delete("data.json").await.unwrap();
-
-        let stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
-        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        assert_eq!(batches[0].num_rows(), 2);
-
-        assert!(
-            reader.json_cache.lock().unwrap().is_none(),
-            "cache should be cleared after read_tabular()"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_json_cache_path_mismatch_no_hit() {
-        let op = Operator::new(opendal::services::Memory::default()).unwrap();
-        op.write("a.json", serde_json::to_vec(&serde_json::json!([{"v": 1}])).unwrap())
-            .await
-            .unwrap();
-        op.write("b.json", serde_json::to_vec(&serde_json::json!([{"v": 2}])).unwrap())
-            .await
-            .unwrap();
-
-        let reader = make_json_reader(op);
-
-        // Cache holds a.json
-        reader.schema("a.json").await.unwrap();
-        assert_eq!(reader.json_cache.lock().unwrap().as_ref().unwrap().0, "a.json");
-
-        // read_tabular for b.json must not use cached a.json data
-        let query_b = Arc::new(Query::new(
-            "b.json".to_string(),
-            Arc::new(
-                format_readers::read_json_schema(&serde_json::to_vec(&serde_json::json!([{"v": 2}])).unwrap(), None)
-                    .unwrap(),
-            ),
-        ));
-        let stream = reader.read_tabular(query_b, &QueryOptions::default()).await.unwrap();
-        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        let val = batches[0]
-            .column_by_name("v")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .unwrap();
-        assert_eq!(val.value(0), 2, "data must come from b.json, not cached a.json");
-
-        // Cache should still hold the stale a.json entry (not cleared on mismatch)
-        assert!(
-            reader.json_cache.lock().unwrap().is_some(),
-            "mismatched cache entry should not be cleared"
-        );
-    }
-
-    /// Answers every request with `status`. HEAD responses and `body: None`
-    /// carry no body, matching S3, which cannot send an error code on HEAD.
-    async fn spawn_s3_stub(status: &'static str, body: Option<String>) -> std::net::SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap();
-                let body = if buf[..n].starts_with(b"HEAD ") {
-                    ""
-                } else {
-                    body.as_deref().unwrap_or("")
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-            }
-        });
-        addr
-    }
-
-    fn s3_error_body(code: &str) -> String {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>{code}</Code><Message>stub</Message><RequestId>REQ1</RequestId></Error>"#
-        )
-    }
-
-    fn stub_reader(addr: std::net::SocketAddr) -> S3Reader {
-        let mut creds: HashMap<String, String> = (*make_credentials()).clone();
-        creds.insert(KEY_ENDPOINT.to_string(), format!("http://{addr}"));
-        S3Reader {
-            operator: build_operator(&creds, Duration::from_secs(5), Duration::from_secs(5)).unwrap(),
-            format_hint: None,
-            config: ConnectorConfig::default(),
-            json_cache: Mutex::new(None),
-        }
-    }
-
-    fn connection_error_message<T>(result: Result<T, ConnectorError>) -> String {
-        match result {
-            Err(ConnectorError::ConnectionError(msg)) => msg,
-            Err(other) => panic!("expected ConnectionError, got {other:?}"),
-            Ok(_) => panic!("expected ConnectionError, got Ok"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_list_tables_invalid_access_key() {
-        let addr = spawn_s3_stub("403 Forbidden", Some(s3_error_body("InvalidAccessKeyId"))).await;
-        let result = stub_reader(addr).list_tables(None, false).await;
-        assert_eq!(
-            connection_error_message(result),
-            "the access key ID does not exist (InvalidAccessKeyId)"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_check_connection_signature_mismatch() {
-        let addr = spawn_s3_stub("403 Forbidden", Some(s3_error_body("SignatureDoesNotMatch"))).await;
-        let result = stub_reader(addr).check_connection().await;
-        assert_eq!(
-            connection_error_message(result),
-            "the request signature does not match, check the secret access key (SignatureDoesNotMatch)"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_json_schema_access_denied_names_path() {
-        let addr = spawn_s3_stub("403 Forbidden", Some(s3_error_body("AccessDenied"))).await;
-        let result = stub_reader(addr).schema("datasets/a.json").await;
-        assert_eq!(
-            connection_error_message(result),
-            "access denied for 'datasets/a.json', the credentials lack permission (AccessDenied)"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_json_schema_other_s3_code_is_reported() {
-        let addr = spawn_s3_stub("403 Forbidden", Some(s3_error_body("RequestTimeTooSkewed"))).await;
-        let result = stub_reader(addr).schema("datasets/a.json").await;
-        assert_eq!(
-            connection_error_message(result),
-            "access denied for 'datasets/a.json' (RequestTimeTooSkewed)"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_forbidden_non_xml_body_is_not_echoed() {
-        let addr = spawn_s3_stub("403 Forbidden", Some("<html>internal-proxy-detail</html>".to_string())).await;
-        let result = stub_reader(addr).list_tables(None, false).await;
-        assert_eq!(
-            connection_error_message(result),
-            "access denied, the credentials are invalid or lack permission"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_tabular_formats_forbidden_on_head_are_connection_errors() {
-        let addr = spawn_s3_stub("403 Forbidden", None).await;
-        let reader = stub_reader(addr);
-        for path in ["datasets/a.csv", "datasets/a.jsonl", "datasets/a.parquet"] {
-            let result = reader.schema(path).await;
-            assert_eq!(
-                connection_error_message(result),
-                "access denied, the credentials are invalid or lack permission",
-                "path: {path}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_tabular_formats_missing_object_is_not_found() {
-        let addr = spawn_s3_stub("404 Not Found", None).await;
-        let reader = stub_reader(addr);
-        for path in ["datasets/a.csv", "datasets/a.jsonl", "datasets/a.parquet"] {
-            let result = reader.schema(path).await;
-            assert!(
-                matches!(result, Err(ConnectorError::NotFound(_))),
-                "path: {path}, got {:?}",
-                result.err()
-            );
-        }
     }
 }

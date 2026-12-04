@@ -143,6 +143,9 @@ pub async fn spawn_http_server(responses: HashMap<String, CannedHttpResponse>) -
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        206 => "Partial Content",
+        403 => "Forbidden",
+        416 => "Range Not Satisfiable",
         404 => "Not Found",
         _ => "Unknown",
     }
@@ -190,4 +193,180 @@ async fn read_request_line<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Res
 /// response is not cut off by a reset from unread request bytes.
 async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<()> {
     read_request_line(stream).await.map(|_| ())
+}
+
+/// An in-process stand-in for an S3-compatible endpoint.
+///
+/// Serves a fixed set of objects over the three operations the S3 connector
+/// uses — `HEAD`, ranged `GET`, and `ListObjectsV2` — so tests exercise the
+/// real request path, signing included, without reaching the network.
+pub struct S3Stub {
+    pub endpoint: String,
+    pub bucket: String,
+}
+
+pub async fn spawn_s3_stub(bucket: &str, objects: HashMap<String, Vec<u8>>) -> S3Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bucket_name = bucket.to_string();
+    let objects = Arc::new(objects);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let objects = objects.clone();
+            let bucket = bucket_name.clone();
+            tokio::spawn(async move {
+                let Ok((method, target, headers)) = read_request_head(&mut tcp).await else {
+                    return;
+                };
+                let (path, query) = match target.split_once('?') {
+                    Some((path, query)) => (path, query),
+                    None => (target.as_str(), ""),
+                };
+                let prefix = format!("/{bucket}");
+
+                let (status, body) = if path == prefix && query.contains("list-type=2") {
+                    (200, list_response(&objects, list_prefix(query)).into_bytes())
+                } else if let Some(key) = path.strip_prefix(&format!("{prefix}/")) {
+                    serve_object(&objects, &percent_decode(key), headers.get("range").map(String::as_str))
+                } else {
+                    (404, s3_error("NoSuchKey"))
+                };
+
+                let head = format!(
+                    "HTTP/1.1 {status} {}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    reason(status),
+                    body.len()
+                );
+                if tcp.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                if method != "HEAD" {
+                    let _ = tcp.write_all(&body).await;
+                }
+                let _ = tcp.shutdown().await;
+            });
+        }
+    });
+
+    S3Stub {
+        endpoint: format!("http://127.0.0.1:{}", addr.port()),
+        bucket: bucket.to_string(),
+    }
+}
+
+fn serve_object(objects: &HashMap<String, Vec<u8>>, key: &str, range: Option<&str>) -> (u16, Vec<u8>) {
+    let Some(data) = objects.get(key) else {
+        return (404, s3_error("NoSuchKey"));
+    };
+    let total = data.len() as u64;
+
+    let Some(spec) = range.and_then(|r| r.trim().strip_prefix("bytes=")) else {
+        return (200, data.clone());
+    };
+    if let Some(suffix) = spec.strip_prefix('-') {
+        let n: u64 = suffix.parse().unwrap_or(0);
+        return (206, data[total.saturating_sub(n) as usize..].to_vec());
+    }
+    let (start, end) = spec.split_once('-').unwrap_or((spec, ""));
+    let start: u64 = start.parse().unwrap_or(0);
+    if start >= total {
+        return (416, s3_error("InvalidRange"));
+    }
+    let end = match end {
+        "" => total - 1,
+        value => value.parse::<u64>().unwrap_or(total - 1).min(total - 1),
+    };
+    (206, data[start as usize..=end as usize].to_vec())
+}
+
+fn list_prefix(query: &str) -> String {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("prefix="))
+        .map(percent_decode)
+        .unwrap_or_default()
+}
+
+/// A single untruncated page; no test here needs pagination, which is covered
+/// against a lower-level stub in the connector's own suite.
+fn list_response(objects: &HashMap<String, Vec<u8>>, prefix: String) -> String {
+    let mut keys: Vec<_> = objects.keys().filter(|key| key.starts_with(&prefix)).collect();
+    keys.sort();
+
+    let contents: String = keys
+        .iter()
+        .map(|key| {
+            format!(
+                "<Contents><Key>{}</Key><Size>{}</Size></Contents>",
+                xml_escape(key),
+                objects[*key].len()
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"#
+    )
+}
+
+fn s3_error(code: &str) -> Vec<u8> {
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code><Message>stub</Message></Error>")
+        .into_bytes()
+}
+
+fn xml_escape(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Reads one request, returning its method, target and lowercased headers.
+async fn read_request_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> std::io::Result<(String, String, HashMap<String, String>)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.lines();
+    let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+    let method = request_line.next().unwrap_or_default().to_string();
+    let target = request_line.next().unwrap_or_default().to_string();
+
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+
+    Ok((method, target, headers))
 }

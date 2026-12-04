@@ -10,19 +10,23 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
-commons = { workspace = true }
-format-readers = { workspace = true, features = ["opendal"] }
+commons = { workspace = true, features = ["reqwest"] }
+format-readers = { workspace = true }
 arrow = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 async-stream = { workspace = true }
 moka = { workspace = true, features = ["future"] }
-opendal = { workspace = true }
-opendal-http-transport-reqwest = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
-reqwest-opendal = { workspace = true }
+fips-utils = { workspace = true }
+chrono = { workspace = true }
+url = { workspace = true }
+reqwest = { workspace = true }
+quick-xml = { workspace = true }
+serde = { workspace = true }
+parquet = { workspace = true }
 
 [dev-dependencies]
-opendal = { workspace = true, features = ["services-fs"] }
 serde_json = { workspace = true }
+test-support = { workspace = true }
