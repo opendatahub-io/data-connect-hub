@@ -1,3 +1,5 @@
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ptr;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, StringArray};
@@ -16,7 +18,8 @@ use commons::api::connector::FlightConnector;
 use commons::utils::config::ConnectorConfig;
 use moka::future::Cache;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Column, Executor, Row, SqlitePool, Statement, TypeInfo};
+use sqlx::{AssertSqlSafe, Column, Executor, Row, SqlSafeStr, SqlitePool, Statement, TypeInfo};
+use sqlx_fips_sqlite as sqlx;
 
 const KEY_URI: &str = "URI";
 
@@ -72,6 +75,13 @@ impl FlightConnector for SqliteConnector {
 
                 sqlx::pool::PoolOptions::<sqlx::Sqlite>::new()
                     .acquire_timeout(connection_timeout)
+                    .after_connect(|conn, _| {
+                        Box::pin(async move {
+                            let mut locked = conn.lock_handle().await?;
+                            install_authorizer(locked.as_raw_handle())?;
+                            Ok(())
+                        })
+                    })
                     .connect(url.as_str())
                     .await
                     .map_err(|e| ConnectorError::ConnectionError(format!("unable to connect to SQLite: {e}")))
@@ -83,8 +93,39 @@ impl FlightConnector for SqliteConnector {
     }
 }
 
+#[allow(unsafe_code)]
+unsafe extern "C" fn authorize(
+    _user_data: *mut c_void,
+    action_code: c_int,
+    _arg1: *const c_char,
+    arg2: *const c_char,
+    _database_name: *const c_char,
+    _trigger_name: *const c_char,
+) -> c_int {
+    if action_code == libsqlite3_sys::SQLITE_FUNCTION && !arg2.is_null() {
+        let function_name = unsafe { CStr::from_ptr(arg2) }.to_bytes();
+        if function_name.eq_ignore_ascii_case(b"random") || function_name.eq_ignore_ascii_case(b"randomblob") {
+            return libsqlite3_sys::SQLITE_DENY;
+        }
+    }
+
+    libsqlite3_sys::SQLITE_OK
+}
+
 pub struct SqliteReader {
     pool: SqlitePool,
+}
+
+#[allow(unsafe_code)]
+fn install_authorizer(handle: std::ptr::NonNull<libsqlite3_sys::sqlite3>) -> Result<(), sqlx::Error> {
+    let result = unsafe { libsqlite3_sys::sqlite3_set_authorizer(handle.as_ptr(), Some(authorize), ptr::null_mut()) };
+    if result != libsqlite3_sys::SQLITE_OK {
+        return Err(sqlx::Error::Configuration(
+            format!("unable to install SQLite authorizer: {result}").into(),
+        ));
+    }
+
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -97,7 +138,7 @@ impl DataReader for SqliteReader {
     async fn schema(&self, query: &str) -> Result<Arc<Query>, ConnectorError> {
         let statement = self
             .pool
-            .prepare(query)
+            .prepare(AssertSqlSafe(query.to_string()).into_sql_str())
             .await
             .map_err(|e| ConnectorError::SQLError(e.to_string()))?;
 
@@ -124,7 +165,7 @@ impl DataReader for SqliteReader {
                 .await
                 .map_err(|e| ConnectorError::SQLError(e.to_string()))?;
 
-            let mut rows = sqlx::query(query.as_str()).fetch(&mut *conn);
+            let mut rows = sqlx::query(AssertSqlSafe(query)).fetch(&mut *conn);
             let mut chunk = Vec::with_capacity(batch_size);
 
             while let Some(row) = rows.next().await {
@@ -193,7 +234,7 @@ impl DataReader for SqliteReader {
                 let query = format!("SELECT * FROM \"{}\" LIMIT 0", table_name.replace('"', "\"\""));
                 let statement = self
                     .pool
-                    .prepare(&query)
+                    .prepare(AssertSqlSafe(query).into_sql_str())
                     .await
                     .map_err(|e| ConnectorError::SQLError(e.to_string()))?;
 
@@ -293,6 +334,12 @@ fn build_array(sqlite_type: &str, rows: &[SqliteRow], col_idx: usize) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commons::api::ResourceMetadata;
+    use commons::api::connections::{
+        CredentialsRef, DataConnection, DataConnectionResource, DataConnectionState, DataConnectionStatus, DataFormat,
+    };
+    use commons::api::connector::CredentialsResolver;
+    use std::collections::HashMap;
 
     #[test]
     fn test_sqlite_type_to_arrow_boolean() {
@@ -331,5 +378,151 @@ mod tests {
     fn test_sqlite_connector_new() {
         let connector = SqliteConnector::new(ConnectorConfig::default());
         assert_eq!(connector.provider(), "sqlite");
+    }
+
+    struct TestCredentialsResolver {
+        uri: String,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialsResolver for TestCredentialsResolver {
+        async fn resolve(
+            &self,
+            _connection: &DataConnectionResource,
+        ) -> Result<HashMap<String, String>, ConnectorError> {
+            Ok(HashMap::from([(KEY_URI.to_string(), self.uri.clone())]))
+        }
+    }
+
+    fn sqlite_connection() -> DataConnectionResource {
+        DataConnectionResource {
+            metadata: ResourceMetadata {
+                id: "sqlite-test".to_string(),
+                tenant_id: Some("default".to_string()),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            resource: DataConnection {
+                name: "SQLite test".to_string(),
+                description: None,
+                data_connection_type_id: PROVIDER.to_string(),
+                format: DataFormat::Tabular,
+                credentials_ref: CredentialsRef {
+                    secret: "fake".to_string(),
+                },
+                properties: HashMap::new(),
+            },
+            status: DataConnectionStatus {
+                state: DataConnectionState::NotReady,
+                message: None,
+                updated_at: None,
+            },
+        }
+    }
+
+    async fn sqlite_reader(connector: &SqliteConnector, uri: &str) -> Arc<dyn DataReader> {
+        connector
+            .get_reader(&sqlite_connection(), &TestCredentialsResolver { uri: uri.to_string() })
+            .await
+            .unwrap()
+    }
+
+    fn single_column_query(query: &str, data_type: DataType) -> Arc<Query> {
+        Arc::new(Query::new(
+            query.to_string(),
+            Arc::new(Schema::new(vec![Field::new("value", data_type, true)])),
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_normal_sqlite_query_remains_available() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let connector = SqliteConnector::new(ConnectorConfig::default());
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        reader.schema("SELECT 1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_random_sql_functions_are_denied() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let connector = SqliteConnector::new(ConnectorConfig::default());
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        for query in [
+            "SELECT random()",
+            "SELECT RANDOM()",
+            "SELECT randomblob(16)",
+            "SELECT RandomBlob(16)",
+            "SELECT hex(randomblob(16))",
+        ] {
+            let error = match reader.schema(query).await {
+                Err(error) => error,
+                Ok(_) => panic!("{query} unexpectedly succeeded"),
+            };
+            assert!(error.to_string().contains("not authorized"), "{query}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_random_sql_functions_are_denied_when_reading_rows() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let connector = SqliteConnector::new(ConnectorConfig::default());
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        let queries = [
+            single_column_query("SELECT random()", DataType::Int64),
+            single_column_query("SELECT randomblob(16)", DataType::Binary),
+        ];
+
+        for query in queries {
+            let mut stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("not authorized"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_non_random_sql_functions_remain_available_when_reading_rows() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let connector = SqliteConnector::new(ConnectorConfig::default());
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        for query in ["SELECT hex('abc') || ''", "SELECT length('abc') || ''"] {
+            reader.schema(query).await.unwrap();
+        }
+
+        let queries = [
+            single_column_query("SELECT hex('abc') || ''", DataType::Utf8),
+            single_column_query("SELECT length('abc') || ''", DataType::Utf8),
+        ];
+
+        for query in queries {
+            let mut stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+            let batch = stream.next().await.unwrap().unwrap();
+            assert_eq!(batch.num_rows(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_random_sql_functions_are_denied_on_multiple_connections() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let connector = SqliteConnector::new(ConnectorConfig::default());
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        let (first, second) = tokio::join!(reader.schema("SELECT random()"), reader.schema("SELECT randomblob(16)"),);
+
+        for result in [first, second] {
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("random SQL function unexpectedly succeeded"),
+            };
+            assert!(error.to_string().contains("not authorized"), "{error}");
+        }
     }
 }
