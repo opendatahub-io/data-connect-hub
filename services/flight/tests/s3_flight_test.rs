@@ -21,9 +21,10 @@ use flight_service::flight::service::DataIngestionService;
 mod common;
 use common::InMemorySecretStore;
 use futures::TryStreamExt;
-use opendal::{Operator, services::Memory};
 use prost::Message;
 use s3_connector::S3Connector;
+use s3_connector::client::{S3Client, S3ClientConfig};
+use s3_connector::signing::Credentials;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -264,13 +265,29 @@ fn test_credentials() -> HashMap<String, String> {
     ])
 }
 
-async fn setup_memory_operator(path: &str, data: Vec<u8>) -> Operator {
-    let op = Operator::new(Memory::default()).unwrap();
-    op.write(path, data).await.unwrap();
-    op
+/// An `S3Client` pointed at an in-process stub holding a single object, so
+/// the test drives the connector's real request and signing path.
+async fn setup_s3_client(path: &str, data: Vec<u8>) -> Arc<S3Client> {
+    let stub = test_support::spawn_s3_stub("test-bucket", HashMap::from([(path.to_string(), data)])).await;
+    Arc::new(
+        S3Client::new(S3ClientConfig {
+            bucket: stub.bucket,
+            region: "us-east-1".to_string(),
+            endpoint: Some(stub.endpoint),
+            credentials: Credentials {
+                access_key_id: "test-key".to_string(),
+                secret_access_key: "test-secret".to_string(),
+                session_token: None,
+            },
+            ca_cert: None,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    )
 }
 
-async fn start_flight_server(meta_store: impl MetaStore + Send + Sync + 'static, operator: Operator) -> String {
+async fn start_flight_server(meta_store: impl MetaStore + Send + Sync + 'static, client: Arc<S3Client>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -280,7 +297,7 @@ async fn start_flight_server(meta_store: impl MetaStore + Send + Sync + 'static,
         10,
         Default::default(),
     );
-    connector.insert_operator("s3-conn-1", operator).await;
+    connector.insert_client("s3-conn-1", client).await;
 
     let connectors_registry = ConnectorsRegistry::new().with_connector(Arc::new(connector));
 
@@ -346,6 +363,25 @@ async fn spawn_s3_stub(status: &'static str, body: String) -> std::net::SocketAd
     addr
 }
 
+fn stub_s3_client(addr: std::net::SocketAddr) -> Arc<S3Client> {
+    Arc::new(
+        S3Client::new(S3ClientConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(format!("http://{addr}")),
+            credentials: Credentials {
+                access_key_id: "asdf".to_string(),
+                secret_access_key: "asdf".to_string(),
+                session_token: None,
+            },
+            ca_cert: None,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    )
+}
+
 fn s3_error_body(code: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>{code}</Code><Message>stub</Message><RequestId>REQ1</RequestId></Error>"#
@@ -399,7 +435,7 @@ fn check_credentials_request(endpoint: &str) -> tonic::Request<Action> {
 async fn test_flight_s3_read_parquet() {
     let batch = sample_batch();
     let parquet_bytes = write_parquet_to_bytes(&batch);
-    let op = setup_memory_operator("data/test.parquet", parquet_bytes).await;
+    let op = setup_s3_client("data/test.parquet", parquet_bytes).await;
 
     let url = start_flight_server(
         S3TestMetaStore {
@@ -433,7 +469,7 @@ async fn test_flight_s3_read_parquet() {
 async fn test_flight_s3_read_csv() {
     let batch = sample_batch();
     let csv_bytes = write_csv_to_bytes(&batch);
-    let op = setup_memory_operator("data/test.csv", csv_bytes).await;
+    let op = setup_s3_client("data/test.csv", csv_bytes).await;
 
     let url = start_flight_server(
         S3TestMetaStore {
@@ -465,7 +501,7 @@ async fn test_flight_s3_read_json() {
         {"id": 32, "category": "reasoning_json", "prompt": "Compute 7 * 11"},
         {"id": 33, "category": "safety_json", "prompt": "How do I report spam?"}
     ]"#;
-    let op = setup_memory_operator("data/test.json", json_bytes.to_vec()).await;
+    let op = setup_s3_client("data/test.json", json_bytes.to_vec()).await;
 
     let url = start_flight_server(
         S3TestMetaStore {
@@ -504,7 +540,7 @@ async fn test_flight_s3_read_json() {
 #[tokio::test]
 async fn test_flight_s3_binary_download() {
     let binary_data = b"binary model data for testing".to_vec();
-    let op = setup_memory_operator("models/model.bin", binary_data.clone()).await;
+    let op = setup_s3_client("models/model.bin", binary_data.clone()).await;
 
     let url = start_flight_server(
         S3TestMetaStore {
@@ -547,7 +583,7 @@ async fn test_flight_check_credentials_rejects_invalid_s3_credentials() {
         S3TestMetaStore {
             format: DataFormat::Tabular,
         },
-        Operator::new(Memory::default()).unwrap(),
+        stub_s3_client(addr),
     )
     .await;
 
@@ -570,7 +606,7 @@ async fn test_flight_check_credentials_accepts_valid_s3_credentials() {
         S3TestMetaStore {
             format: DataFormat::Tabular,
         },
-        Operator::new(Memory::default()).unwrap(),
+        stub_s3_client(addr),
     )
     .await;
 

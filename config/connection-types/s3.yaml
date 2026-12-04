@@ -13,6 +13,12 @@ credentials_fields:
     required: true
     type: string
     sensitive: true
+  - name: AWS_SESSION_TOKEN
+    label: Session Token
+    description: Temporary session token for STS or IRSA credentials
+    required: false
+    type: string
+    sensitive: true
   - name: AWS_S3_BUCKET
     label: Bucket
     description: Bucket name

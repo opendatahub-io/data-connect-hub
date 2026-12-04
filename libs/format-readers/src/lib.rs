@@ -1,8 +1,6 @@
 mod csv;
 mod json;
 mod jsonl;
-#[cfg(feature = "opendal")]
-mod opendal_error;
 mod parquet;
 
 use bytes::Bytes;
@@ -10,27 +8,17 @@ use commons::api::connector::QueryOutput;
 use commons::api::errors::ConnectorError;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-#[cfg(feature = "opendal")]
-use opendal::Reader;
 
-pub use csv::{read_csv_batches_bytes, read_csv_schema_bytes};
+pub use csv::{read_csv_batches_bytes, read_csv_batches_from, read_csv_schema_bytes, read_csv_schema_from};
 pub use json::{read_json_batches, read_json_schema};
-pub use jsonl::{read_jsonl_batches_bytes, read_jsonl_schema_bytes};
-pub use parquet::{read_parquet_batches_bytes, read_parquet_schema_bytes};
-
-#[cfg(feature = "opendal")]
-pub use csv::{read_csv_batches, read_csv_schema};
-#[cfg(feature = "opendal")]
-pub use jsonl::{read_jsonl_batches, read_jsonl_schema};
-#[cfg(feature = "opendal")]
-pub use opendal_error::map_opendal_error;
-#[cfg(feature = "opendal")]
-pub use parquet::{read_parquet_batches, read_parquet_schema};
+pub use jsonl::{read_jsonl_batches_bytes, read_jsonl_batches_from, read_jsonl_schema_bytes, read_jsonl_schema_from};
+pub use parquet::{
+    read_parquet_batches_bytes, read_parquet_batches_from, read_parquet_schema_bytes, read_parquet_schema_from,
+};
 
 /// How much of a reader to pull before inferring a schema. Only the streaming
 /// path samples: a response already in memory is inferred in full, since
 /// sampling it would save no I/O.
-#[cfg(any(feature = "opendal", test))]
 const MAX_SCHEMA_SAMPLE: usize = 1_048_576;
 
 /// The single input the format decoders consume.
@@ -40,28 +28,19 @@ const MAX_SCHEMA_SAMPLE: usize = 1_048_576;
 /// Keeping the decoders behind one type means the chunk-boundary handling
 /// below is written once, and lets the in-memory path avoid `opendal` -- and
 /// the statically linked cryptography it carries -- entirely.
-pub(crate) type ByteStream = BoxStream<'static, Result<Bytes, ConnectorError>>;
+pub type ByteStream = BoxStream<'static, Result<Bytes, ConnectorError>>;
 
 /// Present an in-memory buffer as a single-chunk [`ByteStream`].
 pub(crate) fn bytes_stream(data: Bytes) -> ByteStream {
     futures::stream::once(async move { Ok(data) }).boxed()
 }
 
-/// Present an `opendal` reader as a [`ByteStream`].
-#[cfg(feature = "opendal")]
-pub(crate) async fn reader_stream(reader: Reader, format: &str) -> Result<ByteStream, ConnectorError> {
-    let owned = format.to_owned();
-    let stream = reader
-        .into_stream(..)
-        .await
-        .map_err(|e| map_opendal_error(&e, &format!("Failed to open {format} stream"), None))?;
-
-    Ok(stream
-        .map(move |result| match result {
-            Ok(buffer) => Ok(buffer.to_bytes()),
-            Err(e) => Err(map_opendal_error(&e, &format!("{owned} stream read error"), None)),
-        })
-        .boxed())
+/// A [`ByteStream`] that yields `data` in fixed-size pieces, so tests can
+/// drive records across chunk boundaries the way a network read does.
+#[cfg(test)]
+pub(crate) fn chunked_stream(data: &[u8], chunk_size: usize) -> ByteStream {
+    let chunks: Vec<Bytes> = data.chunks(chunk_size.max(1)).map(Bytes::copy_from_slice).collect();
+    futures::stream::iter(chunks.into_iter().map(Ok)).boxed()
 }
 
 enum Decoder {
@@ -125,7 +104,6 @@ async fn decode_stream(mut byte_stream: ByteStream, mut decoder: Decoder, format
     Ok(Box::pin(stream))
 }
 
-#[cfg(feature = "opendal")]
 async fn read_sample(mut byte_stream: ByteStream) -> Result<Vec<u8>, ConnectorError> {
     let mut buf = Vec::new();
     let mut hit_limit = false;

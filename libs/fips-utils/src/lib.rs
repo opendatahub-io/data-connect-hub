@@ -1,5 +1,7 @@
 //! Shared FIPS policy and OpenSSL-backed Rustls provider initialization.
 
+pub mod hash;
+
 use anyhow::Result;
 
 #[allow(unsafe_code)]
@@ -56,7 +58,13 @@ fn retain_fips_kx_groups(provider: &mut rustls::crypto::CryptoProvider) {
 /// tracing initialization, which may open an OTLP exporter over TLS, so no
 /// subscriber exists yet and anything logged here would be discarded.
 pub struct CryptoStatus {
+    /// FIPS state of the private library context `rustls-ossl` owns, which
+    /// carries rustls TLS and the SigV4 hashing in [`crate::hash`].
     context_fips: bool,
+    /// FIPS state of the OpenSSL *default* library context. Separate from
+    /// the above and configured independently, so one can be in FIPS mode
+    /// while the other is not. See [`default_context_fips`].
+    default_context_fips: bool,
     provider_fips: bool,
     cipher_suites_fips: bool,
     kx_groups_fips: bool,
@@ -73,6 +81,7 @@ impl CryptoStatus {
     pub fn log(&self) {
         tracing::info!(
             context_fips = self.context_fips,
+            default_context_fips = self.default_context_fips,
             provider_fips = self.provider_fips,
             cipher_suites_fips = self.cipher_suites_fips,
             kx_groups_fips = self.kx_groups_fips,
@@ -86,6 +95,26 @@ impl CryptoStatus {
             "installed OpenSSL-backed rustls crypto provider"
         );
     }
+}
+
+/// Whether the OpenSSL *default* library context has FIPS as its default
+/// property query.
+///
+/// This is the context `native-tls` uses, since the `openssl` crate's API
+/// takes no library context — so it carries TLS for every `reqwest` and
+/// SQLx connection in the process, the S3, URI, PostgreSQL and SQLite
+/// connectors among them. `rustls-ossl` builds a private context instead,
+/// and the two are configured independently: one can be in FIPS mode while
+/// the other is not.
+///
+/// Reports the context's configuration, not what any particular operation
+/// did with it. Only the negative test against a base-provider-only
+/// configuration can establish the latter.
+fn default_context_fips() -> bool {
+    // `OsslContext::from_ctx` documents the null pointer as the OpenSSL
+    // default context, and its `Drop` is a no-op on that context, so this
+    // neither takes ownership of nor frees anything.
+    ossl::OsslContext::from_ctx(std::ptr::null_mut()).fips_is_enabled()
 }
 
 /// Installs the OpenSSL-backed Rustls provider as the process default, so TLS
@@ -132,6 +161,7 @@ pub fn install_crypto_provider() -> Result<CryptoStatus> {
     let key_provider_fips = provider.key_provider.fips();
     let provider_fips = provider.fips();
     let context_fips = rustls_ossl::osslctx().fips_is_enabled();
+    let default_context_fips = default_context_fips();
 
     CryptoProvider::install_default(provider)
         .map_err(|_| anyhow::anyhow!("a rustls CryptoProvider was already installed"))?;
@@ -147,13 +177,25 @@ pub fn install_crypto_provider() -> Result<CryptoStatus> {
     let require_fips = require_fips_from_env()?;
     if require_fips && !config_fips {
         return Err(anyhow::anyhow!(
-            "DCH_REQUIRE_FIPS is enabled but the TLS configuration does not report FIPS \
+            "DCH_REQUIRE_FIPS is enabled but the rustls configuration does not report FIPS \
              (provider_fips={provider_fips}, config_fips={config_fips}); refusing to start"
+        ));
+    }
+    // Checked separately from the rustls configuration above, and with its
+    // own message: this is a different library context, so passing one says
+    // nothing about the other. Everything reaching the network through
+    // native-tls rather than rustls depends on this one.
+    if require_fips && !default_context_fips {
+        return Err(anyhow::anyhow!(
+            "DCH_REQUIRE_FIPS is enabled but the OpenSSL default library context is not in FIPS \
+             mode, so TLS through native-tls — the S3, URI, PostgreSQL and SQLite connectors — \
+             would not use the validated module; refusing to start"
         ));
     }
 
     Ok(CryptoStatus {
         context_fips,
+        default_context_fips,
         provider_fips,
         cipher_suites_fips,
         kx_groups_fips,
@@ -187,7 +229,21 @@ fn parse_require_fips(raw: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_require_fips;
+    use super::{default_context_fips, parse_require_fips};
+
+    /// Grabbing the default context means handing `OsslContext` a null
+    /// pointer and letting it drop. The crate documents both as safe; this
+    /// repeats the cycle so a regression there shows up as a crash here
+    /// rather than in a service at startup.
+    ///
+    /// The value is not asserted: it is false off a FIPS host, which is
+    /// where this normally runs.
+    #[test]
+    fn default_context_can_be_queried_repeatedly() {
+        for _ in 0..100 {
+            let _ = default_context_fips();
+        }
+    }
 
     #[test]
     fn parse_require_fips_accepts_enabled_values() {
