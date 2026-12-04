@@ -8,8 +8,8 @@ Before you begin, make sure you have the following:
 * An OpenShift cluster (version 4.20 or later)  
 * The `oc` command
 * Cluster admin permissions  
-* [Helm](https://helm.sh/docs/intro/install/), jq, curl, grpcurl, openssl, python3.11+ installed. Install grpcurl with go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest
-* RHOAI installed and DataScienceClusterInitialization is ready:
+* jq, curl, grpcurl, openssl, python3.11+ installed. Install grpcurl with go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest
+* RHOAI or ODH installed and DataScienceClusterInitialization is ready:
 
   ```sh
   oc get dsci -A
@@ -21,8 +21,15 @@ Before you begin, make sure you have the following:
   NAME           AGE   PHASE   CREATED AT
   default-dsci   83d   Ready   2026-05-08T12:41:52Z
   ```
+* Check the existing DataScienceCluster (DSC):
+
+  ```sh
+  oc get dsc
+  ```
+
+  The installation steps below update `default-dsc` if it exists or create it if there is no DSC.
 * DCH uses a Postgres database to store its metadata. As a cluster admin, you can create a Postgres database with the CloudNativePG operator as follows:
-  * Install the Postgres operator:
+  * If it is not already installed, install the Postgres operator:
 
 
     ```sh
@@ -77,20 +84,18 @@ Before you begin, make sure you have the following:
 * Give the gateway's Route a dedicated TLS certificate
 
 
-  HAProxy refuses ALPN on routes using the router's shared default certificate (to prevent connection coalescing across hostnames), so enabling HTTP/2 alone is not enough. Reuse the cluster's trusted wildcard cert:
+  HAProxy refuses ALPN on routes using the router's shared default certificate (to prevent connection coalescing across hostnames), so enabling HTTP/2 alone is not enough. If the IngressController has a configured trusted wildcard certificate, reuse it on the Route:
 
   ```sh
   INGRESS_CERT=$(oc get ingresscontroller default -n openshift-ingress-operator -o jsonpath='{.spec.defaultCertificate.name}')
 
-  oc get secret $INGRESS_CERT -n openshift-ingress \
-    -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/route.crt
-  oc get secret $INGRESS_CERT -n openshift-ingress \
-    -o jsonpath='{.data.tls\.key}' | base64 -d > /tmp/route.key
-  oc patch route data-science-gateway -n openshift-ingress --type=merge -p "$(python3 -c "
-  import json
-  print(json.dumps({'spec': {'tls': {'certificate': open('/tmp/route.crt').read(), 'key': open('/tmp/route.key').read()}}}))
-  ")"
+  test -n "$INGRESS_CERT"
+  oc get secret "$INGRESS_CERT" -n openshift-ingress -o json \
+    | jq '{spec:{tls:{certificate:(.data["tls.crt"] | @base64d),key:(.data["tls.key"] | @base64d)}}}' \
+    | oc patch route data-science-gateway -n openshift-ingress --type=merge --patch-file=/dev/stdin
   ```
+
+  If no certificate is configured, ask the cluster administrator for a trusted certificate covering the Route hostname. Refresh the Route certificate when the source certificate rotates. Keep the gateway managed.
 
 # Roles
 
@@ -104,45 +109,31 @@ Neither platform admin nor tenant admin should be assumed to be a cluster admin 
 
 # Install DCH
 
-## Install DCH operator
-
-As a cluster admin, you can install the DCH operator as follows:
-
-* Clone the DCH repo into the current directory. You can choose a branch to install. This example chooses `odh-3.6` branch:
-
-  ```sh
-  git clone -b odh-3.6 https://github.com/opendatahub-io/data-connect-hub
-  ```
-
-* Install the DCH operator:
-
-  ```sh
-  cd data-connect-hub
-  helm install dc-controller dc-controller/charts/ --namespace redhat-ods-applications --create-namespace --set serviceCA.enabled=true
-  ```
-
-* Check the operator:
-
-  ```sh
-
-      oc get po -n redhat-ods-applications -l app.kubernetes.io/name=dc-controller
-  ```
-
-  You should see:  
-  ```
-  NAME                                                READY   STATUS    RESTARTS   AGE
-  dc-controller-controller-manager-849cc9b557-5zjdx   1/1     Running   0          100s
-  ```
-
 ## Install DCH database
 
 DCH uses a Postgres database to store its metadata. For FIPS compliance, PostgreSQL password authentication is disabled, so the metadata database uses only client-certificate authentication.
 
+* Select and create the DCH infrastructure namespace before installing the database. Use the RHOAI command:
+
+  ```sh
+  DCH_NAMESPACE=redhat-dch-infra
+  ```
+
+  For ODH, use this command instead:
+
+  ```sh
+  DCH_NAMESPACE=odh-dch-infra
+  ```
+
+  ```sh
+  oc create namespace "$DCH_NAMESPACE"
+  ```
+
+  If the namespace already exists, use it without recreating it. Keep `DCH_NAMESPACE` in the same shell for the following steps.
+
 * Create the CloudNativePG cluster. CloudNativePG generates the PostgreSQL server certificate and CA automatically:
   ```sh
-  oc new-project dch-services
-
-  oc apply -n dch-services -f - <<'EOF'
+  oc apply -n "$DCH_NAMESPACE" -f - <<'EOF'
   apiVersion: postgresql.cnpg.io/v1
   kind: Cluster
   metadata:
@@ -163,14 +154,14 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
 * Wait for the cluster to become healthy:
   ```sh
   oc wait --for=condition=Ready cluster/dch-postgres \
-    -n dch-services --timeout=180s
+    -n "$DCH_NAMESPACE" --timeout=180s
   ```
 * Extract the CloudNativePG CA certificate and key:
   ```sh
-  oc get secret dch-postgres-ca -n dch-services \
+  oc get secret dch-postgres-ca -n "$DCH_NAMESPACE" \
     -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/cnpg-ca.crt
 
-  oc get secret dch-postgres-ca -n dch-services \
+  oc get secret dch-postgres-ca -n "$DCH_NAMESPACE" \
     -o jsonpath='{.data.ca\.key}' | base64 -d > /tmp/cnpg-ca.key
   ```
 
@@ -193,15 +184,15 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
 * Create the REST database secret with the CloudNativePG CA, client certificate, and client key. The PostgreSQL URL has no password and names the three mounted certificate files:
   ```sh
   oc create secret generic dch-database-config \
-    --from-literal=secret-config.toml='[database]
-  url = "postgresql://dch@dch-postgres-rw.dch-services.svc.cluster.local:5432/dataconnecthub?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key"' \
+    --from-literal=secret-config.toml="[database]
+  url = \"postgresql://dch@dch-postgres-rw.${DCH_NAMESPACE}.svc.cluster.local:5432/dataconnecthub?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key\"" \
     --from-file=postgresql-ca.crt=/tmp/cnpg-ca.crt \
     --from-file=postgresql-client.crt=client.crt \
     --from-file=postgresql-client.key=client.key \
-    -n dch-services
+    -n "$DCH_NAMESPACE"
   ```
   ```sh
-  oc get secret -n dch-services dch-database-config
+  oc get secret -n "$DCH_NAMESPACE" dch-database-config
   ```
 
   You should see:
@@ -210,12 +201,50 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
   dch-database-config   Opaque   4      25h
   ```
 
+## Install DCH operator
+
+Enable DCH through the DataScienceCluster. If `default-dsc` already exists, update only DCH:
+
+```sh
+oc patch dsc default-dsc --type=merge \
+  -p '{"spec":{"components":{"data":{"dataConnectHub":{"managementState":"Managed"}}}}}'
+```
+
+If no DSC exists, create one:
+
+```sh
+oc create -f - <<'EOF'
+apiVersion: datasciencecluster.opendatahub.io/v3
+kind: DataScienceCluster
+metadata:
+  name: default-dsc
+spec:
+  components:
+    data:
+      dataConnectHub:
+        managementState: Managed
+EOF
+```
+
+Wait for the Data module and DCH operator:
+
+```sh
+oc wait dsc/default-dsc --for=condition=DataReady --timeout=600s
+APPLICATIONS_NAMESPACE=$(oc get dsci default-dsci -o jsonpath='{.spec.applicationsNamespace}')
+test -n "$APPLICATIONS_NAMESPACE"
+oc rollout status deployment/dc-controller-manager -n "$APPLICATIONS_NAMESPACE" --timeout=300s
+oc get crd dataconnectservices.dataconnecthub.opendatahub.io
+```
+
+DataReady reports the Data controllers' readiness. The DCH application and database readiness are reported separately by the DataConnectService.
+
 ## Install DCH services
 
 As a platform admin, you can install DCH services. Currently DCH only supports \`soft tenancy\` where there's only 1 instance of DCH service for the whole cluster. You can install it by running:
 
 ```sh
 export tokenReviewAudiences=`oc get authentication cluster -o jsonpath='{.spec.serviceAccountIssuer}'`
+tokenReviewAudiences=${tokenReviewAudiences:-https://kubernetes.default.svc}
 echo "tokenReviewAudiences=$tokenReviewAudiences"
 
 oc apply -f - <<EOF
@@ -223,7 +252,7 @@ apiVersion: dataconnecthub.opendatahub.io/v1alpha1
 kind: DataConnectService
 metadata:
   name: default-dataconnectservice
-  namespace: dch-services
+  namespace: $DCH_NAMESPACE
 spec:
   restService: {}
   flightService: {}
@@ -244,10 +273,17 @@ EOF
 
 You can verify the DataConnectService as follows:
 
+* Wait for the service to become ready:
+
+  ```sh
+  oc wait dataconnectservice/default-dataconnectservice -n "$DCH_NAMESPACE" \
+    --for=condition=Ready --timeout=600s
+  ```
+
 * Verify all pods are up and running:
 
   ```sh
-  oc get po -n dch-services -l app.kubernetes.io/part-of=data-connect-hub
+  oc get po -n "$DCH_NAMESPACE" -l app.kubernetes.io/part-of=data-connect-hub
   ```
   
   You should see:
@@ -258,7 +294,7 @@ You can verify the DataConnectService as follows:
   ```
 * Verify HttpRoute has been created:
   ```sh
-  oc get HttpRoutes -n dch-services
+  oc get HttpRoutes -n "$APPLICATIONS_NAMESPACE"
   ```
 
   You should see:
@@ -269,36 +305,16 @@ You can verify the DataConnectService as follows:
 
 # Configure Gateway
 
-DCH service is exposed behind the data-science-gateway in openshift-ingress namespace. As a cluster admin, you can configure the gateway as follows:  
-If it’s absent or set to false then move to next step, if not then set it to false
+DCH service is exposed behind the data-science-gateway in the openshift-ingress namespace. The gateway remains managed by the platform. The DCH HTTPRoute is in the applications namespace, and its backend Services are in the DCH infrastructure namespace.
 
 ```sh
-oc annotate gateway data-science-gateway -n openshift-ingress  opendatahub.io/managed=false --overwrite
-oc annotate ingresscontroller default -n openshift-ingress-operator     ingress.operator.openshift.io/default-enable-http2=true
-
-oc patch gateway data-science-gateway -n openshift-ingress --type=json -p '[{"op":"replace","path":"/spec/listeners/0/allowedRoutes/namespaces/selector/matchExpressions/0/values","value":["openshift-ingress","redhat-ods-applications","dch-services"]}]'
 oc rollout status -n openshift-ingress deploy/router-default
-```
-
-You should see the following:  
-
-```
-
-gateway.gateway.networking.k8s.io/data-science-gateway annotated
-ingresscontroller.operator.openshift.io/default annotated
-gateway.gateway.networking.k8s.io/data-science-gateway patched
-
-Waiting for deployment "router-default" rollout to finish: 1 old replicas are pending termination...
-Waiting for deployment "router-default" rollout to finish: 1 old replicas are pending termination...
-Waiting for deployment "router-default" rollout to finish: 1 old replicas are pending termination...
-Waiting for deployment "router-default" rollout to finish: 1 old replicas are pending termination...
-deployment "router-default" successfully rolled out
 ```
 
 You can check the route status:
 
 ```sh
-oc get httproute default-dataconnectservice-route  -n dch-services -o jsonpath='{range .status.parents[*].conditions[*]}{.type}: {.status}{"\n"}{end}'
+oc get httproute default-dataconnectservice-route -n "$APPLICATIONS_NAMESPACE" -o jsonpath='{range .status.parents[*].conditions[*]}{.type}: {.status}{"\n"}{end}'
 ```
 
     
@@ -310,41 +326,15 @@ Accepted: True
 ResolvedRefs: True
 ```
 
-     
-Check gateway opendatahub.io/managed=false annotation (so ODH won't revert your manual edits):
+Check the external Route's trusted TLS connection and HTTP/2 negotiation:
 
 ```sh
-  oc get gateway data-science-gateway -n openshift-ingress \
-    -o jsonpath='{.metadata.annotations.opendatahub\.io/managed}{"\n"}'
+GW_HOST=$(oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}')
+openssl s_client -connect "${GW_HOST}:443" -servername "$GW_HOST" \
+  -alpn h2 -verify_hostname "$GW_HOST" -verify_return_error </dev/null
 ```
 
-   
-  You should expect it to be false.
-
-Check IngressController HTTP/2 enabled:  
- 
-
-```sh
- oc get ingresscontroller default -n openshift-ingress-operator \
-    -o jsonpath='{.metadata.annotations.ingress\.operator\.openshift\.io/default-enable-http2}{"\n"}'
-```
-
-  You should expect it to be true.
-
-Check gateway listener allowedRoutes namespaces:  
-   
-
-```sh
- oc get gateway data-science-gateway -n openshift-ingress \
-      -o jsonpath='{.spec.listeners[0].allowedRoutes.namespaces.selector.matchExpressions[0].values}{"\n"}'
-```
-
-    
-  You should expect to see 
-
-```
-["openshift-ingress","redhat-ods-applications","dch-services"]
-```
+You should see successful certificate verification and `ALPN protocol: h2`. If the certificate is signed by a private CA, configure the client to trust that CA.
 
 # Setup Tenant
 
@@ -536,8 +526,8 @@ new client certificate, and update the Secret. Then restart the Flight deploymen
 so existing PostgreSQL connection pools are recreated with the updated credentials:
 
 ```sh
-oc rollout restart deployment/flight-service -n dch-services
-oc rollout status deployment/flight-service -n dch-services
+oc rollout restart deployment/dch-default-dataconnectservice-flight -n "$DCH_NAMESPACE"
+oc rollout status deployment/dch-default-dataconnectservice-flight -n "$DCH_NAMESPACE"
 ```
 
 Grant DCH service to access the secret:
@@ -568,7 +558,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: dch-default-dataconnectservice-flight-sa
-    namespace: dch-services
+    namespace: $DCH_NAMESPACE
 EOF
 ```
 
