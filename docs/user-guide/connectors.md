@@ -104,7 +104,7 @@ spec:
 
 Omitting `requestTimeout` leaves the connector on the 30-second default.
 
-> **Caution**: this limit is a session default applied by the connector. A database role can lower, raise, or disable its own `statement_timeout` within a session, so treat it as a guardrail against accidental resource exhaustion rather than a hard security boundary. A hard maximum requires an independent enforcement mechanism outside the client session.
+> **Caution**: this limit is a session default applied by the connector. The connector sends its own `statement_timeout` on every connection, which takes precedence over any role-level default set with `ALTER ROLE ... SET`. A database role can lower, raise, or disable its own `statement_timeout` within a session, so treat it as a guardrail against accidental resource exhaustion rather than a hard security boundary. A hard maximum requires an independent enforcement mechanism outside the client session.
 
 # 5. Credential least privilege
 
@@ -123,5 +123,9 @@ GRANT SELECT ON ALL TABLES IN SCHEMA my_schema TO dch_reader;
 ALTER DEFAULT PRIVILEGES FOR ROLE app_owner IN SCHEMA my_schema
 GRANT SELECT ON TABLES TO dch_reader;
 -- Repeat with FOR ROLE for each role that creates tables in this schema.
-ALTER ROLE dch_reader SET statement_timeout = '5min';  -- session default, not a maximum
+-- Applies only to sessions that do not set their own statement_timeout
+-- (for example psql); DCH sessions always send the connector's requestTimeout.
+ALTER ROLE dch_reader SET statement_timeout = '5min';
 ```
+
+The role-level `statement_timeout` above does not govern DCH sessions — the connector sends its own `statement_timeout` on every connection, which takes precedence. To allow longer queries through Data Connect Hub, set `requestTimeout: 5m` on the `postgres` connector entry as shown in [Configure the limits](#configure-the-limits).

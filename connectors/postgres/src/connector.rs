@@ -110,16 +110,19 @@ fn pg_connect_options(
         },
     }
 
-    // statement_timeout bounds each statement. lc_messages is pinned so
-    // map_sqlx_error can classify statement timeouts by message text regardless
-    // of the server's locale. Appended last so they win over any `options` in
-    // the URI; a timeout of 0 disables it, matching the HTTP connectors.
+    // Session-level guardrails against runaway queries: statement_timeout bounds
+    // each statement and idle_in_transaction_session_timeout drops connections
+    // whose read transaction stops making progress. Appended last so they win
+    // over any `options` in the URI; 0 disables each timeout.
     options = options.options([
         (
             "statement_timeout",
             format!("{}ms", config.request_timeout().as_millis()),
         ),
-        ("lc_messages", "C".to_string()),
+        (
+            "idle_in_transaction_session_timeout",
+            format!("{}ms", config.read_timeout().as_millis()),
+        ),
     ]);
 
     Ok(options)
@@ -777,7 +780,7 @@ mod tests {
         let options = pg_connect_options(&credentials, &config).expect("options should build");
         let startup_options = options.get_options().expect("timeout options should be set");
         assert!(startup_options.contains("-c statement_timeout=45000ms"));
-        assert!(!startup_options.contains("idle_in_transaction_session_timeout"));
+        assert!(startup_options.contains("-c idle_in_transaction_session_timeout=15000ms"));
     }
 
     #[test]
@@ -793,7 +796,7 @@ mod tests {
         let options = pg_connect_options(&credentials, &ConnectorConfig::default()).expect("options should build");
         let startup_options = options.get_options().expect("timeout options should be set");
         assert!(startup_options.contains("-c statement_timeout=30000ms"));
-        assert!(!startup_options.contains("idle_in_transaction_session_timeout"));
+        assert!(startup_options.contains("-c idle_in_transaction_session_timeout=30000ms"));
     }
 
     #[test]
@@ -814,22 +817,7 @@ mod tests {
         let options = pg_connect_options(&credentials, &config).expect("options should build");
         let startup_options = options.get_options().expect("timeout options should be set");
         assert!(startup_options.contains("-c statement_timeout=0ms"));
-        assert!(!startup_options.contains("idle_in_transaction_session_timeout"));
-    }
-
-    #[test]
-    fn test_lc_messages_is_pinned_to_c() {
-        let credentials = HashMap::from([
-            (
-                KEY_URI.to_string(),
-                "postgresql://user@localhost/db?sslmode=verify-full".to_string(),
-            ),
-            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
-        ]);
-
-        let options = pg_connect_options(&credentials, &ConnectorConfig::default()).expect("options should build");
-        let startup_options = options.get_options().expect("lc_messages should be set");
-        assert!(startup_options.contains("-c lc_messages=C"));
+        assert!(startup_options.contains("-c idle_in_transaction_session_timeout=0ms"));
     }
 
     #[derive(Debug)]
