@@ -30,6 +30,7 @@ use tracing::info;
 use crate::pgvector;
 
 const PG_READ_ONLY_SQL_TRANSACTION: &str = "25006";
+const PG_QUERY_CANCELED: &str = "57014";
 const KEY_URI: &str = "URI";
 const KEY_CA_CERT: &str = "CA_CERT";
 const KEY_CLIENT_CERT: &str = "CLIENT_CERT";
@@ -41,6 +42,12 @@ pub(crate) fn map_sqlx_error(e: sqlx::Error) -> ConnectorError {
     {
         return ConnectorError::InvalidRequest("data source is read-only".to_string());
     }
+    if let sqlx::Error::Database(ref db_err) = e
+        && db_err.code().as_deref() == Some(PG_QUERY_CANCELED)
+        && db_err.message().contains("statement timeout")
+    {
+        return ConnectorError::InvalidRequest("query exceeded the statement timeout".to_string());
+    }
     ConnectorError::SQLError(e.to_string())
 }
 
@@ -49,7 +56,10 @@ pub struct PgConnector {
     config: ConnectorConfig,
 }
 
-fn pg_connect_options(credentials: &HashMap<String, String>) -> Result<PgConnectOptions, ConnectorError> {
+fn pg_connect_options(
+    credentials: &HashMap<String, String>,
+    config: &ConnectorConfig,
+) -> Result<PgConnectOptions, ConnectorError> {
     let url = credentials
         .get(KEY_URI)
         .filter(|url| !url.is_empty())
@@ -100,6 +110,21 @@ fn pg_connect_options(credentials: &HashMap<String, String>) -> Result<PgConnect
         },
     }
 
+    // Session-level guardrails against runaway queries: statement_timeout bounds
+    // each statement and idle_in_transaction_session_timeout drops connections
+    // whose read transaction stops making progress. Appended last so they win
+    // over any `options` in the URI; 0 disables each timeout.
+    options = options.options([
+        (
+            "statement_timeout",
+            format!("{}ms", config.request_timeout().as_millis()),
+        ),
+        (
+            "idle_in_transaction_session_timeout",
+            format!("{}ms", config.read_timeout().as_millis()),
+        ),
+    ]);
+
     Ok(options)
 }
 
@@ -142,13 +167,14 @@ impl FlightConnector for PgConnector {
         info!("Creating Postgres reader");
 
         let connection_timeout = self.config.connection_timeout();
+        let config = self.config;
         let cache_key = data_connection.metadata.id.clone();
 
         let pool = self
             .pools
             .try_get_with(cache_key, async {
                 let credentials = credentials_resolver.resolve(data_connection).await?;
-                let options = pg_connect_options(&credentials)?;
+                let options = pg_connect_options(&credentials, &config)?;
 
                 sqlx::pool::PoolOptions::<sqlx::Postgres>::new()
                     .acquire_timeout(connection_timeout)
@@ -649,7 +675,8 @@ mod tests {
             (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
         ]);
 
-        let options = pg_connect_options(&credentials).expect("client credentials should be optional");
+        let options = pg_connect_options(&credentials, &ConnectorConfig::default())
+            .expect("client credentials should be optional");
         assert!(matches!(options.get_ssl_mode(), PgSslMode::VerifyFull));
     }
 
@@ -663,7 +690,7 @@ mod tests {
             (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
             (KEY_CLIENT_CERT.to_string(), "client certificate".to_string()),
         ]);
-        let error = pg_connect_options(&credentials).unwrap_err();
+        let error = pg_connect_options(&credentials, &ConnectorConfig::default()).unwrap_err();
         assert!(error.to_string().contains(KEY_CLIENT_CERT));
         assert!(error.to_string().contains(KEY_CLIENT_KEY));
 
@@ -675,7 +702,7 @@ mod tests {
             (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
             (KEY_CLIENT_KEY.to_string(), "client key".to_string()),
         ]);
-        let error = pg_connect_options(&credentials).unwrap_err();
+        let error = pg_connect_options(&credentials, &ConnectorConfig::default()).unwrap_err();
         assert!(error.to_string().contains(KEY_CLIENT_CERT));
         assert!(error.to_string().contains(KEY_CLIENT_KEY));
     }
@@ -694,7 +721,7 @@ mod tests {
                 (KEY_URI.to_string(), uri.to_string()),
                 (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
             ]);
-            let error = pg_connect_options(&credentials).unwrap_err();
+            let error = pg_connect_options(&credentials, &ConnectorConfig::default()).unwrap_err();
             assert!(error.to_string().contains("sslmode=verify-full"));
         }
     }
@@ -705,7 +732,7 @@ mod tests {
             KEY_URI.to_string(),
             "postgresql://user@localhost/db?sslmode=verify-full".to_string(),
         )]);
-        let error = pg_connect_options(&credentials).unwrap_err();
+        let error = pg_connect_options(&credentials, &ConnectorConfig::default()).unwrap_err();
         assert!(error.to_string().contains(KEY_CA_CERT));
     }
 
@@ -718,7 +745,7 @@ mod tests {
             ),
             (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
         ]);
-        let error = pg_connect_options(&credentials).unwrap_err();
+        let error = pg_connect_options(&credentials, &ConnectorConfig::default()).unwrap_err();
         assert!(error.to_string().contains("must not contain a password"));
     }
 
@@ -731,8 +758,151 @@ mod tests {
             ),
             (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
         ]);
-        let error = pg_connect_options(&credentials).unwrap_err();
+        let error = pg_connect_options(&credentials, &ConnectorConfig::default()).unwrap_err();
         assert!(error.to_string().contains("must not contain a password"));
+    }
+
+    #[test]
+    fn test_statement_timeouts_are_set_from_config() {
+        let credentials = HashMap::from([
+            (
+                KEY_URI.to_string(),
+                "postgresql://user@localhost/db?sslmode=verify-full".to_string(),
+            ),
+            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+        ]);
+        let config = ConnectorConfig {
+            request_timeout_secs: 45,
+            read_timeout_secs: 15,
+            ..ConnectorConfig::default()
+        };
+
+        let options = pg_connect_options(&credentials, &config).expect("options should build");
+        let startup_options = options.get_options().expect("timeout options should be set");
+        assert!(startup_options.contains("-c statement_timeout=45000ms"));
+        assert!(startup_options.contains("-c idle_in_transaction_session_timeout=15000ms"));
+    }
+
+    #[test]
+    fn test_statement_timeouts_default_to_config_defaults() {
+        let credentials = HashMap::from([
+            (
+                KEY_URI.to_string(),
+                "postgresql://user@localhost/db?sslmode=verify-full".to_string(),
+            ),
+            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+        ]);
+
+        let options = pg_connect_options(&credentials, &ConnectorConfig::default()).expect("options should build");
+        let startup_options = options.get_options().expect("timeout options should be set");
+        assert!(startup_options.contains("-c statement_timeout=30000ms"));
+        assert!(startup_options.contains("-c idle_in_transaction_session_timeout=30000ms"));
+    }
+
+    #[test]
+    fn test_statement_timeouts_zero_disables() {
+        let credentials = HashMap::from([
+            (
+                KEY_URI.to_string(),
+                "postgresql://user@localhost/db?sslmode=verify-full".to_string(),
+            ),
+            (KEY_CA_CERT.to_string(), "CA certificate".to_string()),
+        ]);
+        let config = ConnectorConfig {
+            request_timeout_secs: 0,
+            read_timeout_secs: 0,
+            ..ConnectorConfig::default()
+        };
+
+        let options = pg_connect_options(&credentials, &config).expect("options should build");
+        let startup_options = options.get_options().expect("timeout options should be set");
+        assert!(startup_options.contains("-c statement_timeout=0ms"));
+        assert!(startup_options.contains("-c idle_in_transaction_session_timeout=0ms"));
+    }
+
+    #[derive(Debug)]
+    struct FakeDbError {
+        code: &'static str,
+        message: String,
+    }
+
+    impl FakeDbError {
+        fn new(code: &'static str, message: &str) -> Self {
+            Self {
+                code,
+                message: message.to_string(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.message)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            &self.message
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn test_map_sqlx_error_read_only() {
+        let error = map_sqlx_error(sqlx::Error::Database(Box::new(FakeDbError::new(
+            PG_READ_ONLY_SQL_TRANSACTION,
+            "cannot execute DROP TABLE in a read-only transaction",
+        ))));
+        assert!(error.to_string().contains("data source is read-only"));
+    }
+
+    #[test]
+    fn test_map_sqlx_error_statement_timeout() {
+        let error = map_sqlx_error(sqlx::Error::Database(Box::new(FakeDbError::new(
+            PG_QUERY_CANCELED,
+            "canceling statement due to statement timeout",
+        ))));
+        assert!(error.to_string().contains("query exceeded the statement timeout"));
+    }
+
+    #[test]
+    fn test_map_sqlx_error_other_cancellation_is_sql_error() {
+        let error = map_sqlx_error(sqlx::Error::Database(Box::new(FakeDbError::new(
+            PG_QUERY_CANCELED,
+            "canceling statement due to user request",
+        ))));
+        assert!(matches!(error, ConnectorError::SQLError(_)));
+    }
+
+    #[test]
+    fn test_map_sqlx_error_other_is_sql_error() {
+        let error = map_sqlx_error(sqlx::Error::Database(Box::new(FakeDbError::new(
+            "42601",
+            "syntax error at or near \"FROM\"",
+        ))));
+        assert!(matches!(error, ConnectorError::SQLError(_)));
     }
 
     #[test]
