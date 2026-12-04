@@ -427,6 +427,13 @@ mod tests {
             .unwrap()
     }
 
+    fn single_column_query(query: &str, data_type: DataType) -> Arc<Query> {
+        Arc::new(Query::new(
+            query.to_string(),
+            Arc::new(Schema::new(vec![Field::new("value", data_type, true)])),
+        ))
+    }
+
     #[tokio::test]
     async fn test_normal_sqlite_query_remains_available() {
         let database = tempfile::NamedTempFile::new().unwrap();
@@ -456,6 +463,48 @@ mod tests {
                 Ok(_) => panic!("{query} unexpectedly succeeded"),
             };
             assert!(error.to_string().contains("not authorized"), "{query}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_random_sql_functions_are_denied_when_reading_rows() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let connector = SqliteConnector::new(ConnectorConfig::default());
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        let queries = [
+            single_column_query("SELECT random()", DataType::Int64),
+            single_column_query("SELECT randomblob(16)", DataType::Binary),
+        ];
+
+        for query in queries {
+            let mut stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("not authorized"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_non_random_sql_functions_remain_available_when_reading_rows() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let connector = SqliteConnector::new(ConnectorConfig::default());
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        for query in ["SELECT hex('abc') || ''", "SELECT length('abc') || ''"] {
+            reader.schema(query).await.unwrap();
+        }
+
+        let queries = [
+            single_column_query("SELECT hex('abc') || ''", DataType::Utf8),
+            single_column_query("SELECT length('abc') || ''", DataType::Utf8),
+        ];
+
+        for query in queries {
+            let mut stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+            let batch = stream.next().await.unwrap().unwrap();
+            assert_eq!(batch.num_rows(), 1);
         }
     }
 
