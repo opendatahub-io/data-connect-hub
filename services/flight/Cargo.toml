@@ -70,7 +70,7 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 
 [dev-dependencies]
-sqlx = { workspace = true }
+sqlx-fips-sqlite = { workspace = true }
 test-support = { workspace = true }
 parquet = { workspace = true }
 arrow-csv = { workspace = true }

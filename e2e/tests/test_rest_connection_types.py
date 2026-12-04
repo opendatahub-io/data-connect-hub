@@ -48,6 +48,7 @@ EXPECTED_CREDENTIAL_FIELDS = {
         "AWS_S3_ENDPOINT",
         "AWS_DEFAULT_REGION",
         "AWS_S3_CA_CERT",
+        "AWS_SESSION_TOKEN",
     },
 }
 
@@ -60,6 +61,7 @@ SENSITIVE_CREDENTIAL_FIELDS = {
     "TOKEN",
     "API_KEY",
     "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
     ".dockerconfigjson",
     "CLIENT_KEY",
 }

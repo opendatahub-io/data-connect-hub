@@ -82,11 +82,12 @@ clap = { version = "4.6", features = ["derive"] }
 # tls-native-tls, not tls-rustls: sqlx-core calls
 # ClientConfig::builder_with_provider(ring) and so ignores the process-default
 # provider. native-tls is OpenSSL on Linux.
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
 # The metadata store and PostgreSQL connector use a fork with PostgreSQL
-# password authentication omitted. The SQLite connector retains the workspace
-# SQLx dependency above.
+# password authentication omitted. The SQLite connector uses a separate alias
+# so a SQLite-only build does not enable the PostgreSQL driver.
 sqlx-fips = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "18f9f82a33a935a8aaa3502aa6d01890c294ec99", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
+sqlx-fips-sqlite = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "18f9f82a33a935a8aaa3502aa6d01890c294ec99", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "tls-none"] }
+libsqlite3-sys = "=0.30.1"
 bigdecimal = "0.4"
 async-trait = "0.1"
 async-stream = "0.3"

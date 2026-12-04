@@ -25,7 +25,7 @@ use common::InMemorySecretStore;
 use futures::TryStreamExt;
 use prost::Message;
 use sqlite_connector::SqliteConnector;
-use sqlx::SqlitePool;
+use sqlx_fips_sqlite as sqlx;
 use std::collections::HashMap;
 use tokio::net::TcpListener;
 use tonic::transport::{Channel, Server};
@@ -232,7 +232,7 @@ async fn setup_sqlite_db() -> String {
     let db_path = std::env::temp_dir().join("flight_test.db");
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
 
-    let pool = SqlitePool::connect(&url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS prompts (
@@ -326,10 +326,7 @@ async fn setup_sqlite_db() -> String {
     url
 }
 
-#[tokio::test]
-async fn test_flight_sql_select_prompts() {
-    let sqlite_url = setup_sqlite_db().await;
-
+async fn sqlite_flight_client(sqlite_url: String) -> FlightSqlServiceClient<Channel> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -368,6 +365,13 @@ async fn test_flight_sql_select_prompts() {
     let mut client = FlightSqlServiceClient::new(channel);
     client.set_header(X_DATA_CONNECTION_ID, "1234");
     client.set_header(X_TENANT_ID, "default");
+    client
+}
+
+#[tokio::test]
+async fn test_flight_sql_select_prompts() {
+    let sqlite_url = setup_sqlite_db().await;
+    let mut client = sqlite_flight_client(sqlite_url).await;
 
     let flight_info = client.execute("SELECT * FROM prompts".to_string(), None).await.unwrap();
 
@@ -398,6 +402,21 @@ async fn test_flight_sql_select_prompts() {
             println!("prompt[{}]: {}", i, prompts.value(i));
         }
     }
+}
+
+#[tokio::test]
+async fn test_flight_sql_rejects_random_query() {
+    let database = tempfile::NamedTempFile::new().unwrap();
+    let sqlite_url = format!("sqlite://{}?mode=rwc", database.path().display());
+    let mut client = sqlite_flight_client(sqlite_url).await;
+
+    let error = client.execute("SELECT random()".to_string(), None).await.unwrap_err();
+    let arrow_flight::error::FlightError::Tonic(status) = error else {
+        panic!("expected a tonic status from the Flight SQL client");
+    };
+
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(status.message(), "query execution failed");
 }
 
 #[tokio::test]
