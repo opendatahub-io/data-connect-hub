@@ -363,6 +363,25 @@ async fn spawn_s3_stub(status: &'static str, body: String) -> std::net::SocketAd
     addr
 }
 
+fn stub_s3_client(addr: std::net::SocketAddr) -> Arc<S3Client> {
+    Arc::new(
+        S3Client::new(S3ClientConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(format!("http://{addr}")),
+            credentials: Credentials {
+                access_key_id: "asdf".to_string(),
+                secret_access_key: "asdf".to_string(),
+                session_token: None,
+            },
+            ca_cert: None,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    )
+}
+
 fn s3_error_body(code: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>{code}</Code><Message>stub</Message><RequestId>REQ1</RequestId></Error>"#
@@ -564,7 +583,7 @@ async fn test_flight_check_credentials_rejects_invalid_s3_credentials() {
         S3TestMetaStore {
             format: DataFormat::Tabular,
         },
-        Operator::new(Memory::default()).unwrap(),
+        stub_s3_client(addr),
     )
     .await;
 
@@ -587,7 +606,7 @@ async fn test_flight_check_credentials_accepts_valid_s3_credentials() {
         S3TestMetaStore {
             format: DataFormat::Tabular,
         },
-        Operator::new(Memory::default()).unwrap(),
+        stub_s3_client(addr),
     )
     .await;
 
