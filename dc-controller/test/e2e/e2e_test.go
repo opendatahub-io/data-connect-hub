@@ -86,6 +86,17 @@ var _ = Describe("dc-controller", Ordered, func() {
 			It("overrides connector defaults", func() {
 				fixture.OverrideFlightConnectorDefaults("postgres")
 			})
+
+			It("renders the URI exact-origin allowlist", func() {
+				fixture.ConfigureURIOriginPolicy(
+					[]string{"https://data.example.com:443", "http://10.20.30.40:8080"},
+					false,
+				)
+			})
+
+			It("renders the URI allow-all escape hatch", func() {
+				fixture.ConfigureURIOriginPolicy(nil, true)
+			})
 		})
 
 		Context("audit logging", func() {

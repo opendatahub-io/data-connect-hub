@@ -643,6 +643,28 @@ setup_uri_server_and_secret() {
     E2E_URI_ENABLED="true"
 }
 
+configure_uri_policy() {
+    [[ "$E2E_URI_ENABLED" == "true" ]] || return 0
+
+    local uri="https://${URI_SERVER_NAME}.${DCH_TENANT_ID}.svc:8443"
+    local cr_name="${DCH_DCS_CR_NAME:-}"
+    if [[ -z "$cr_name" ]]; then
+        cr_name=$(kubectl get dataconnectservices.dataconnecthub.opendatahub.io \
+            -n "$DCH_SERVICE_NAMESPACE" \
+            -o jsonpath='{.items[0].metadata.name}')
+    fi
+    [[ -n "$cr_name" ]] || {
+        echo "ERROR: no DataConnectService found in '$DCH_SERVICE_NAMESPACE'" >&2
+        exit 1
+    }
+    echo "Configuring URI connector to allow only ${uri}"
+    kubectl patch "dataconnectservices.dataconnecthub.opendatahub.io/${cr_name}" \
+        -n "$DCH_SERVICE_NAMESPACE" \
+        --type=merge \
+        -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"uri\",\"enabled\":true,\"allowedOrigins\":[\"${uri}\"],\"allowAllOrigins\":false}]}}}" \
+        >/dev/null
+}
+
 # -------------------------------------------------------------------
 # Setup: seed test data
 # -------------------------------------------------------------------
@@ -900,6 +922,7 @@ setup_es_basic_secret
 setup_es_apikey_secret
 setup_neo4j_secret
 setup_uri_server_and_secret
+configure_uri_policy
 setup_service_rbac
 
 SECRETS_MSG=""

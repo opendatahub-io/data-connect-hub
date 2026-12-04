@@ -51,6 +51,9 @@ const (
 	testOpenShiftGatewayNamespace     = "openshift-ingress"
 	testOperandNamespace              = "operand-ns"
 	testSQLiteConnector               = "sqlite"
+	testURIConnector                  = "uri"
+	testURIAllowedOrigin              = "https://data.example.com:443"
+	testURIAllowedPrivateOrigin       = "http://10.20.30.40:8080"
 	testTOMLEnabledKey                = "enabled"
 	testTOMLConnectionTimeoutSecsKey  = "connection_timeout_secs"
 	testTOMLRequestTimeoutSecsKey     = "request_timeout_secs"
@@ -275,7 +278,7 @@ func TestSetConfigMapFlightConnectorSettingsBinaryLimit(t *testing.T) {
 	if err := setConfigMapFlightConnectorSettings([]*unstructured.Unstructured{configMap}, nameFlightService, &dchv1alpha1.ServiceOverrides{
 		Connectors: []dchv1alpha1.ConnectorConfig{
 			{Name: "s3", Enabled: &enabled, MaxBinaryResponseBytes: &limit},
-			{Name: "uri", Enabled: &enabled, MaxBinaryResponseBytes: &unlimited},
+			{Name: testURIConnector, Enabled: &enabled, MaxBinaryResponseBytes: &unlimited},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -293,6 +296,48 @@ func TestSetConfigMapFlightConnectorSettingsBinaryLimit(t *testing.T) {
 	}
 	if _, exists := uri[testTOMLConnectionTimeoutSecsKey]; exists {
 		t.Error("expected no connection_timeout_secs for uri when not set in the CR")
+	}
+}
+
+func TestSetConfigMapFlightURIOriginPolicy(t *testing.T) {
+	allowAll := false
+	configMap := flightServiceConfigMap("[connectors.default]\nenabled = true\n")
+
+	err := setConfigMapFlightConnectorSettings([]*unstructured.Unstructured{configMap}, nameFlightService, &dchv1alpha1.ServiceOverrides{
+		Connectors: []dchv1alpha1.ConnectorConfig{{
+			Name:            testURIConnector,
+			AllowedOrigins:  []string{testURIAllowedOrigin, testURIAllowedPrivateOrigin},
+			AllowAllOrigins: &allowAll,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	config := parsedConfigMapTOML(t, configMap)
+	connectors := config["connectors"].(map[string]any)
+	uri := connectors["uri"].(map[string]any)
+	if got, want := uri["allowed_origins"], []any{testURIAllowedOrigin, testURIAllowedPrivateOrigin}; !reflect.DeepEqual(got, want) {
+		t.Errorf("allowed_origins = %#v, want %#v", got, want)
+	}
+	if got := uri["allow_all_origins"]; got != false {
+		t.Errorf("allow_all_origins = %#v, want false", got)
+	}
+}
+
+func TestSetConfigMapFlightURIOriginPolicyRejectsConflictingSettings(t *testing.T) {
+	allowAll := true
+	configMap := flightServiceConfigMap("[connectors.default]\nenabled = true\n")
+
+	err := setConfigMapFlightConnectorSettings([]*unstructured.Unstructured{configMap}, nameFlightService, &dchv1alpha1.ServiceOverrides{
+		Connectors: []dchv1alpha1.ConnectorConfig{{
+			Name:            testURIConnector,
+			AllowedOrigins:  []string{testURIAllowedOrigin},
+			AllowAllOrigins: &allowAll,
+		}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected mutually exclusive URI policy error, got: %v", err)
 	}
 }
 

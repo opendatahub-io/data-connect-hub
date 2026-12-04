@@ -131,6 +131,41 @@ func (e *E2EFixture) OverrideFlightConnectorDefaults(name string) {
 	)
 }
 
+// ConfigureURIOriginPolicy applies an administrator URI destination policy and
+// verifies that it is rendered into the Flight configuration.
+func (e *E2EFixture) ConfigureURIOriginPolicy(allowedOrigins []string, allowAllOrigins bool) {
+	DeferCleanup(e.ResetFlightConnectorConfig)
+	allowAll := allowAllOrigins
+	connector := dchv1alpha1.ConnectorConfig{
+		Name:            "uri",
+		Enabled:         ptr.To(true),
+		AllowAllOrigins: &allowAll,
+	}
+	if allowedOrigins != nil {
+		connector.AllowedOrigins = allowedOrigins
+	}
+
+	expectedURI := map[string]any{
+		"enabled":           true,
+		"allow_all_origins": allowAllOrigins,
+	}
+	if allowedOrigins != nil {
+		expectedOrigins := make([]any, len(allowedOrigins))
+		for i, origin := range allowedOrigins {
+			expectedOrigins[i] = origin
+		}
+		expectedURI["allowed_origins"] = expectedOrigins
+	}
+
+	e.ReconcileFlightConnectorConfig(
+		[]dchv1alpha1.ConnectorConfig{connector},
+		map[string]map[string]any{
+			"uri":     expectedURI,
+			"default": defaultFlightConnectorSettings(),
+		},
+	)
+}
+
 func defaultFlightConnectorSettings() map[string]any {
 	return map[string]any{
 		"enabled":                 true,

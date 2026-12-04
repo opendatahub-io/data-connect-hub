@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,6 +85,7 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
         .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_URI}' credential is required")))?;
     let mut base_url =
         url::Url::parse(&raw_url).map_err(|e| ConnectorError::ConnectionError(format!("Invalid URI: {e}")))?;
+    validate_base_url(&base_url, &config)?;
     base_url.set_query(None);
     base_url.set_fragment(None);
     if !base_url.path().ends_with('/') {
@@ -95,10 +97,35 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
         .connect_timeout(config.connection_timeout())
         .read_timeout(config.read_timeout())
         .timeout(config.request_timeout())
+        .redirect(reqwest::redirect::Policy::none())
         // Stated rather than inherited: every TLS backend reqwest can be built
         // against currently defaults to a 1.2 floor, but the connector's own
         // policy should be readable here instead of inferred from the backend.
         .min_tls_version(reqwest::tls::Version::TLS_1_2);
+
+    if !config.allow_all_origins {
+        let port = base_url
+            .port_or_known_default()
+            .ok_or_else(|| ConnectorError::ConnectionError("URI must include a port".to_string()))?;
+        let host = base_url
+            .host_str()
+            .ok_or_else(|| ConnectorError::ConnectionError("URI must include a host".to_string()))?;
+        let addresses = resolve_host(host, port)?;
+        if addresses.is_empty() {
+            return Err(ConnectorError::ConnectionError(format!(
+                "URI host '{host}' has no addresses"
+            )));
+        }
+        for address in &addresses {
+            if is_blocked_address(address.ip()) {
+                return Err(ConnectorError::HostRestriction(format!(
+                    "URI resolves to blocked address '{}'",
+                    address.ip()
+                )));
+            }
+            builder = builder.resolve(host, *address);
+        }
+    }
 
     if let Some(ca_pem) = credentials.get(KEY_CA_CERT) {
         builder = commons::utils::tls::add_root_certificates(builder, ca_pem)?;
@@ -120,6 +147,116 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
     };
 
     Ok(UriClient { http, base_url, auth })
+}
+
+fn validate_base_url(base_url: &url::Url, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+    validate_policy(config)?;
+    if !matches!(base_url.scheme(), "http" | "https") {
+        return Err(ConnectorError::ConnectionError(
+            "URI scheme must be http or https".to_string(),
+        ));
+    }
+    if base_url.host_str().is_none() || base_url.username() != "" || base_url.password().is_some() {
+        return Err(ConnectorError::ConnectionError(
+            "URI must contain a host and must not contain user credentials".to_string(),
+        ));
+    }
+    if base_url.query().is_some() || base_url.fragment().is_some() {
+        return Err(ConnectorError::ConnectionError(
+            "URI must not contain a query or fragment".to_string(),
+        ));
+    }
+    if config.allow_all_origins {
+        tracing::warn!("URI connector allow_all_origins is enabled; outbound HTTP(S) destinations are unrestricted");
+        return Ok(());
+    }
+    if config.allowed_origins.is_empty() {
+        return Err(ConnectorError::HostRestriction(
+            "URI origin is not allowed: allowed_origins is empty".to_string(),
+        ));
+    }
+    let origin = origin_key(base_url)?;
+    let allowed = config
+        .allowed_origins
+        .iter()
+        .map(|raw| parse_origin(raw).and_then(|url| origin_key(&url)))
+        .collect::<Result<Vec<_>, _>>()?;
+    if allowed.iter().any(|allowed| allowed == &origin) {
+        Ok(())
+    } else {
+        Err(ConnectorError::HostRestriction(format!(
+            "URI origin '{origin}' is not in allowed_origins"
+        )))
+    }
+}
+
+fn validate_policy(config: &ConnectorConfig) -> Result<(), ConnectorError> {
+    if config.allow_all_origins && !config.allowed_origins.is_empty() {
+        return Err(ConnectorError::ConnectionError(
+            "allow_all_origins and allowed_origins are mutually exclusive".to_string(),
+        ));
+    }
+    for raw in &config.allowed_origins {
+        parse_origin(raw)?;
+    }
+    Ok(())
+}
+
+fn parse_origin(raw: &str) -> Result<url::Url, ConnectorError> {
+    let origin = url::Url::parse(raw)
+        .map_err(|e| ConnectorError::ConnectionError(format!("Invalid allowed origin '{raw}': {e}")))?;
+    if !matches!(origin.scheme(), "http" | "https")
+        || origin.host_str().is_none()
+        || origin.username() != ""
+        || origin.password().is_some()
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+        || (origin.path() != "" && origin.path() != "/")
+    {
+        return Err(ConnectorError::ConnectionError(format!(
+            "Allowed origin '{raw}' must be an HTTP(S) origin without credentials, query, fragment, or path"
+        )));
+    }
+    Ok(origin)
+}
+
+fn origin_key(url: &url::Url) -> Result<String, ConnectorError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| ConnectorError::ConnectionError("URI must include a host".to_string()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| ConnectorError::ConnectionError("URI must include a port".to_string()))?;
+    Ok(format!(
+        "{}://{}:{port}",
+        url.scheme().to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    ))
+}
+
+fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, ConnectorError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    (host, port)
+        .to_socket_addrs()
+        .map(|addresses| addresses.collect())
+        .map_err(|e| ConnectorError::ConnectionError(format!("Failed to resolve URI host '{host}': {e}")))
+}
+
+fn is_blocked_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast(),
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            ip.to_ipv4()
+                .is_some_and(|mapped| is_blocked_address(IpAddr::V4(mapped)))
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfe80
+        },
+    }
 }
 
 const PROVIDER: &str = "uri";
@@ -156,7 +293,7 @@ impl FlightConnector for UriConnector {
             .clients
             .try_get_with(cache_key, async {
                 let credentials = credentials_resolver.resolve(data_connection).await?;
-                build_client(&credentials, self.config)
+                build_client(&credentials, self.config.clone())
             })
             .await
             .map_err(|e| Arc::try_unwrap(e).unwrap_or_else(|arc| (*arc).clone()))?;
@@ -427,6 +564,13 @@ mod tests {
     use arrow::array::Array;
     use reqwest::header::HeaderValue;
 
+    fn test_config() -> ConnectorConfig {
+        ConnectorConfig {
+            allow_all_origins: true,
+            ..ConnectorConfig::default()
+        }
+    }
+
     #[test]
     fn test_connector_provider() {
         let connector = UriConnector::new(
@@ -448,7 +592,7 @@ mod tests {
             (KEY_URI.to_string(), server.url.clone()),
             (KEY_CA_CERT.to_string(), server.ca_bundle_pem),
         ]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
 
         let response = client
             .request(reqwest::Method::GET, "")
@@ -472,13 +616,13 @@ mod tests {
             (KEY_URI.to_string(), "https://example.com".to_string()),
             (KEY_CA_CERT.to_string(), "   \n".to_string()),
         ]);
-        assert!(build_client(&creds, ConnectorConfig::default()).is_ok());
+        assert!(build_client(&creds, test_config()).is_ok());
     }
 
     #[test]
     fn test_build_client_no_auth() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         assert_eq!(client.base_url.as_str(), "http://example.com/");
         assert!(matches!(client.auth, UriAuth::None));
     }
@@ -489,7 +633,7 @@ mod tests {
             (KEY_URI.to_string(), "http://example.com".to_string()),
             (KEY_TOKEN.to_string(), "my-token".to_string()),
         ]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         assert!(matches!(client.auth, UriAuth::Token { .. }));
     }
 
@@ -500,7 +644,7 @@ mod tests {
             (KEY_USERNAME.to_string(), "user".to_string()),
             (KEY_PASSWORD.to_string(), "pass".to_string()),
         ]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         assert!(matches!(client.auth, UriAuth::Basic { .. }));
     }
 
@@ -512,7 +656,7 @@ mod tests {
             (KEY_USERNAME.to_string(), "user".to_string()),
             (KEY_PASSWORD.to_string(), "pass".to_string()),
         ]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         assert!(matches!(client.auth, UriAuth::Token { .. }));
     }
 
@@ -520,6 +664,54 @@ mod tests {
     fn test_build_client_missing_uri() {
         let creds = HashMap::new();
         assert!(build_client(&creds, ConnectorConfig::default()).is_err());
+    }
+
+    #[test]
+    fn test_build_client_denies_origins_by_default() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "https://example.com".to_string())]);
+        let err = match build_client(&creds, ConnectorConfig::default()) {
+            Ok(_) => panic!("expected the default policy to deny the origin"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("allowed_origins is empty"));
+    }
+
+    #[test]
+    fn test_build_client_allows_exact_private_ip_origin() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://10.20.30.40:8080".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://10.20.30.40:8080".to_string()],
+            ..ConnectorConfig::default()
+        };
+        assert!(build_client(&creds, config).is_ok());
+    }
+
+    #[test]
+    fn test_build_client_rejects_loopback_even_when_allowlisted() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://127.0.0.1:8080".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://127.0.0.1:8080".to_string()],
+            ..ConnectorConfig::default()
+        };
+        let err = match build_client(&creds, config) {
+            Ok(_) => panic!("expected loopback to be blocked"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("blocked address"));
+    }
+
+    #[test]
+    fn test_build_client_rejects_non_http_scheme() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "ftp://example.com".to_string())]);
+        let config = ConnectorConfig {
+            allow_all_origins: true,
+            ..ConnectorConfig::default()
+        };
+        let err = match build_client(&creds, config) {
+            Ok(_) => panic!("expected the non-HTTP scheme to be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("scheme must be http or https"));
     }
 
     #[test]
@@ -623,7 +815,7 @@ mod tests {
     #[test]
     fn test_url_join_relative_path() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         let req = client.request(reqwest::Method::GET, "api/data").unwrap();
         assert_eq!(req.build().unwrap().url().as_str(), "http://example.com/api/data");
     }
@@ -631,7 +823,7 @@ mod tests {
     #[test]
     fn test_url_join_trailing_slash_base() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com/".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         let req = client.request(reqwest::Method::GET, "api/data").unwrap();
         assert_eq!(req.build().unwrap().url().as_str(), "http://example.com/api/data");
     }
@@ -639,7 +831,7 @@ mod tests {
     #[test]
     fn test_url_join_base_with_path_prefix() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com/v1".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         let req = client.request(reqwest::Method::GET, "data").unwrap();
         assert_eq!(req.build().unwrap().url().as_str(), "http://example.com/v1/data");
     }
@@ -647,7 +839,7 @@ mod tests {
     #[test]
     fn test_url_rejects_absolute_url_with_scheme() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         let err = client
             .request(reqwest::Method::GET, "https://evil.com/steal")
             .unwrap_err();
@@ -657,7 +849,7 @@ mod tests {
     #[test]
     fn test_url_scheme_colon_treated_as_relative() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         let req = client.request(reqwest::Method::GET, "http:evil.com").unwrap();
         assert_eq!(req.build().unwrap().url().host_str(), Some("example.com"));
     }
@@ -665,7 +857,7 @@ mod tests {
     #[test]
     fn test_url_rejects_different_port() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com:8080".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         let err = client
             .request(reqwest::Method::GET, "http://example.com:9090/x")
             .unwrap_err();
@@ -675,7 +867,7 @@ mod tests {
     #[test]
     fn test_url_rejects_path_escape() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com/v1".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).unwrap();
         let err = client
             .request(reqwest::Method::GET, "http://example.com/admin")
             .unwrap_err();
@@ -686,9 +878,10 @@ mod tests {
         let creds = HashMap::from([(KEY_URI.to_string(), url)]);
         let config = ConnectorConfig {
             max_binary_response_bytes,
+            allow_all_origins: true,
             ..ConnectorConfig::default()
         };
-        let client = build_client(&creds, config).unwrap();
+        let client = build_client(&creds, config.clone()).unwrap();
         UriReader {
             client,
             binary_limit: config.binary_response_limit(),

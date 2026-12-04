@@ -12,8 +12,9 @@ from __future__ import annotations
 import json
 
 import pyarrow as pa
+import pytest
 
-from data_connect_hub import DataConnectClient
+from data_connect_hub import DataConnectClient, DCHQueryError, InlineCredentials
 
 CITIES = {"Tokyo", "London", "Paris", "New York", "Berlin"}
 
@@ -177,6 +178,37 @@ class TestFlightUriFormatOverride:
         assert table.num_rows == 5
         rows = table.to_pydict()
         assert set(rows["name"]) == CITIES
+
+
+class TestFlightUriDestinationPolicy:
+    @pytest.mark.parametrize(
+        "blocked_origin",
+        [
+            "http://10.20.30.40:8080",
+            "http://127.0.0.1:8080",
+            "http://169.254.169.254:80",
+        ],
+    )
+    def test_unlisted_private_origin_is_rejected(
+        self,
+        dch_client: DataConnectClient,
+        uri_flight_connection: str,
+        create_connection_type,
+        create_connection,
+        blocked_origin: str,
+    ) -> None:
+        """The Flight service rejects private and sensitive URI destinations."""
+        connection_type = create_connection_type(provider="uri")
+        connection = create_connection(
+            connection_type_id=connection_type.id,
+            credentials=InlineCredentials(
+                secret="e2e-uri-policy-private",
+                properties={"URI": blocked_origin},
+            ),
+        )
+
+        with pytest.raises(DCHQueryError, match="data source connection failed due to host restriction policy"):
+            dch_client.read(json.dumps({"path": "/api/cities.json"}), connection.id)
 
     def test_explicit_format_jsonl(self, dch_client: DataConnectClient, uri_flight_connection: str) -> None:
         """Explicit 'format' field works for JSONL."""

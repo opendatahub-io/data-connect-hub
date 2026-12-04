@@ -213,7 +213,7 @@ impl FlightConnector for S3Connector {
         Ok(Arc::new(S3Reader {
             operator,
             format_hint,
-            config: self.config,
+            config: self.config.clone(),
             json_cache: Mutex::new(None),
         }))
     }
