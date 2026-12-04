@@ -7,8 +7,8 @@
 //!
 //! Ignored by default so a run without a backend reports them as ignored
 //! rather than as passing. `make test-s3-live` brings SeaweedFS up and runs
-//! them; the `DCH_S3_TEST_ENDPOINT` gate then turns a missing backend into a
-//! clear skip instead of a connection error.
+//! them; running them without `DCH_S3_TEST_ENDPOINT` fails so a missing backend
+//! cannot produce a silently green run.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,16 +30,17 @@ struct Backend {
     secret_access_key: String,
 }
 
-/// `None` when the backend is not configured, so the suite stays green
-/// without one rather than failing for an absent dependency.
-fn backend() -> Option<Backend> {
-    let endpoint = std::env::var("DCH_S3_TEST_ENDPOINT").ok().filter(|v| !v.is_empty())?;
-    Some(Backend {
+fn backend() -> Backend {
+    let endpoint = std::env::var("DCH_S3_TEST_ENDPOINT")
+        .ok()
+        .filter(|endpoint| !endpoint.is_empty())
+        .expect("DCH_S3_TEST_ENDPOINT must point to a running S3-compatible backend");
+    Backend {
         endpoint,
         bucket: std::env::var("DCH_S3_TEST_BUCKET").unwrap_or_else(|_| "dch-test".to_string()),
         access_key_id: std::env::var("DCH_S3_TEST_ACCESS_KEY").unwrap_or_else(|_| "dchtestkey".to_string()),
         secret_access_key: std::env::var("DCH_S3_TEST_SECRET_KEY").unwrap_or_else(|_| "dchtestsecret123".to_string()),
-    })
+    }
 }
 
 fn client_with(backend: &Backend, secret: &str) -> S3Client {
@@ -67,13 +68,10 @@ fn reader_for(backend: &Backend) -> S3Reader {
     )
 }
 
-/// Runs `body` against the backend, or reports the skip and returns.
+/// Runs `body` against the configured backend.
 macro_rules! with_backend {
     ($body:expr) => {
-        match backend() {
-            Some(backend) => $body(backend).await,
-            None => eprintln!("skipped: DCH_S3_TEST_ENDPOINT is not set"),
-        }
+        $body(backend()).await
     };
 }
 
