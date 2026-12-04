@@ -15,6 +15,7 @@ A connector is a data-source integration that enables Data Connect Hub to connec
 | `uri` | User provides a base URI with `http://`. Example: `http://host/` | User provides a base URI with `https://` and may set a custom CA via `CA_CERT`. Example: `https://host/` | Binary or tabular | • **Input:** JSON with `path` (required). Optional: `data_path` (nested-array selector for JSON responses), `format` (override auto-detection).<br>• **Tabular formats:** Parquet, CSV, JSON, JSONL — inferred from response `Content-Type` header, then file extension, unless `format` is set.<br>• **Example:** `{"path":"/api/data"}` | Planned — TLS is the only cryptography involved. The connector signs no requests: it authenticates with a bearer token or HTTP Basic header, and buffers responses in memory rather than through the object-storage stack used by `s3` |
 
 > **Note**: Binary downloads from the `s3` and `uri` connectors are subject to a configurable per-download size limit — see [Binary download size limit](#4-binary-download-size-limit).
+> **Note**: Queries through the `postgres` connector are bounded by configurable statement timeouts and run with the connection's database privileges — see [Query timeouts](#4-query-timeouts) and [Credential least privilege](#5-credential-least-privilege).
 
 # 2. URI destination policy
 
@@ -163,3 +164,54 @@ Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the con
 
 - If the size is known before the transfer starts (S3 object stat, URI `HEAD`), the download is rejected with HTTP `413 Content Too Large` and no bytes are transferred.
 - If the size cannot be determined in advance (for example, a URI response without a `Content-Length` header), the transfer is cut off once the limit is reached and the client receives a truncated stream.
+
+# 4. Query timeouts
+
+The `postgres` connector sets a server-side limit on every pooled connection so that a single runaway query cannot exhaust the database:
+
+| | |
+|---|---|
+| `requestTimeout` | Applied as PostgreSQL's `statement_timeout`. Any single SQL statement that runs longer is cancelled; the client receives a `query exceeded the statement timeout` error. |
+
+`requestTimeout` defaults to 30 seconds. PostgreSQL `readTimeout` consumer-progress enforcement is not currently implemented; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
+
+## Configure the limits
+
+Connector configuration is service-level: only a platform admin can change it. Set it on the DataConnectService CR, per connector:
+
+```yaml
+spec:
+  flightService:
+    connectors:
+      - name: postgres
+        enabled: true
+        requestTimeout: 5m
+```
+
+Omitting `requestTimeout` leaves the connector on the 30-second default.
+
+> **Caution**: this limit is a session default applied by the connector. The connector sends its own `statement_timeout` on every connection, which takes precedence over any role-level default set with `ALTER ROLE ... SET`. A database role can lower, raise, or disable its own `statement_timeout` within a session, so treat it as a guardrail against accidental resource exhaustion rather than a hard security boundary. A hard maximum requires an independent enforcement mechanism outside the client session.
+
+# 5. Credential least privilege
+
+Data Connect Hub executes queries verbatim under the database role stored in the connection's credentials; it does not parse, rewrite, or restrict them beyond the timeouts above. For PostgreSQL connections this means:
+
+- **Reads are bounded by the database role.** Anyone who can query a connection through Data Connect Hub can read exactly what that connection's role can read. Grant the role `SELECT` only on the schemas and tables the connection is meant to expose.
+- **Writes to non-temporary tables are rejected.** Queries run inside a read-only transaction, so `INSERT`, `UPDATE`, `DELETE`, and DDL affecting non-temporary tables fail regardless of the role's privileges. PostgreSQL may permit modifications to existing temporary tables in a read-only transaction. Non-transactional side effects (for example `pg_sleep` or functions that reach other systems) are not blocked by read-only mode.
+- **Avoid privileged roles.** A connection whose credentials have `SUPERUSER` — or otherwise access to system catalogs such as `pg_authid` — exposes that data to everyone who can query the connection. Provision a dedicated role per connection, without `SUPERUSER`, `CREATEROLE`, or ownership of the tables it reads.
+
+Recommended role setup:
+
+```sql
+CREATE ROLE dch_reader LOGIN;
+GRANT USAGE ON SCHEMA my_schema TO dch_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA my_schema TO dch_reader;
+ALTER DEFAULT PRIVILEGES FOR ROLE app_owner IN SCHEMA my_schema
+GRANT SELECT ON TABLES TO dch_reader;
+-- Repeat with FOR ROLE for each role that creates tables in this schema.
+-- Applies only to sessions that do not set their own statement_timeout
+-- (for example psql); DCH sessions always send the connector's requestTimeout.
+ALTER ROLE dch_reader SET statement_timeout = '5min';
+```
+
+The role-level `statement_timeout` above does not govern DCH sessions — the connector sends its own `statement_timeout` on every connection, which takes precedence. To allow longer queries through Data Connect Hub, set `requestTimeout: 5m` on the `postgres` connector entry as shown in [Configure the limits](#configure-the-limits).
