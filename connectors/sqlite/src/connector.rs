@@ -408,7 +408,7 @@ mod tests {
                 data_connection_type_id: PROVIDER.to_string(),
                 format: DataFormat::Tabular,
                 credentials_ref: CredentialsRef {
-                    secret: "sqlite-test".to_string(),
+                    secret: "fake".to_string(),
                 },
                 properties: HashMap::new(),
             },
