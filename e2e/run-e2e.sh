@@ -704,7 +704,7 @@ print(json.dumps({"spec": {"flightService": {"connectors": connectors}}}, separa
         exit 1
     fi
 
-    flight_deployment=$(kubectl get deployment -n "$DCH_SERVICE_NAMESPACE" \
+    flight_deployment=$(kubectl get service -n "$DCH_SERVICE_NAMESPACE" \
         -l app.kubernetes.io/name=flight-service -o jsonpath='{.items[0].metadata.name}')
     [[ -n "$flight_deployment" ]] || {
         echo "ERROR: no Flight Service Deployment found in '$DCH_SERVICE_NAMESPACE'" >&2
