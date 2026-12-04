@@ -64,6 +64,7 @@ impl S3Client {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             // Stated rather than inherited from the TLS backend, so the
             // connector's own floor is readable here.
             .min_tls_version(reqwest::tls::Version::TLS_1_2);
@@ -516,6 +517,19 @@ mod tests {
 
         let requests = stub.requests.lock().await;
         assert!(!requests[0].to_lowercase().contains("range:"), "{}", requests[0]);
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let stub = spawn_stub(vec![(301, "")]).await;
+        let error = client_for(stub.addr).get("data/a.csv", None).await.unwrap_err();
+        assert_eq!(
+            error.message(),
+            "Failed to read 'data/a.csv': S3 redirected the request; check the endpoint and AWS_DEFAULT_REGION"
+        );
+
+        let requests = stub.requests.lock().await;
+        assert_eq!(requests.len(), 1);
     }
 
     #[tokio::test]

@@ -23,6 +23,10 @@ pub fn map_response_error(status: u16, body: &str, context: &str, path: Option<&
             Some(p) => format!("'{p}' not found"),
             None => "object not found".to_string(),
         }),
+        301 => ConnectorError::ConfigError(match path {
+            Some(p) => format!("{context} '{p}': S3 redirected the request; check the endpoint and AWS_DEFAULT_REGION"),
+            None => format!("{context}: S3 redirected the request; check the endpoint and AWS_DEFAULT_REGION"),
+        }),
         401 | 403 => ConnectorError::ConnectionError(permission_denied_message(code.as_deref(), path)),
         _ => ConnectorError::IOError(match path {
             Some(p) => format!("{context} '{p}'"),
@@ -169,5 +173,15 @@ mod tests {
         let error = map_response_error(500, "", "Failed to read", Some("a.csv"));
         assert!(matches!(error, ConnectorError::IOError(_)));
         assert_eq!(message(error), "Failed to read 'a.csv'");
+    }
+
+    #[test]
+    fn redirect_reports_an_endpoint_or_region_mismatch() {
+        let error = map_response_error(301, "", "Failed to read", Some("data/a.csv"));
+        assert!(matches!(error, ConnectorError::ConfigError(_)));
+        assert_eq!(
+            message(error),
+            "Failed to read 'data/a.csv': S3 redirected the request; check the endpoint and AWS_DEFAULT_REGION"
+        );
     }
 }
