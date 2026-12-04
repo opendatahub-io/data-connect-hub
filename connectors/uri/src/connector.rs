@@ -126,8 +126,8 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
                     address.ip()
                 )));
             }
-            builder = builder.resolve(host, *address);
         }
+        builder = builder.resolve_to_addrs(host, &addresses);
     }
 
     if let Some(ca_pem) = credentials.get(KEY_CA_CERT) {
