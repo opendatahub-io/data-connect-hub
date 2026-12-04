@@ -110,7 +110,8 @@ class TestRestTestCredentials:
                 },
             )
         assert exc_info.value.status_code == 502
-        assert "must not contain a password" in exc_info.value.body
+        assert "The connection check failed" in exc_info.value.body
+        assert "must not contain a password" not in exc_info.value.body
 
     def test_weak_ssl_mode_is_rejected(
         self,
@@ -127,7 +128,8 @@ class TestRestTestCredentials:
                 },
             )
         assert exc_info.value.status_code == 502
-        assert "sslmode=verify-full" in exc_info.value.body
+        assert "The connection check failed" in exc_info.value.body
+        assert "sslmode=verify-full" not in exc_info.value.body
 
     def test_s3_empty_region(
         self,

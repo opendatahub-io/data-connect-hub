@@ -1,6 +1,6 @@
 use actix_web::body::MessageBody;
 use actix_web::dev::{ServiceRequest, ServiceResponse};
-use actix_web::http::header::HeaderMap;
+use actix_web::http::header::{HeaderMap, HeaderName, HeaderValue};
 use actix_web::middleware::Next;
 use actix_web::{HttpMessage, HttpResponse, ResponseError, web};
 use std::time::Instant;
@@ -98,7 +98,13 @@ pub async fn trace_request(
     // configured, and the span is absent when filtered out by `RUST_LOG`.
     let _ = span.set_parent(parent);
 
-    let response = next.call(req).instrument(span.clone()).await;
+    let response = next.call(req).instrument(span.clone()).await.map(|mut response| {
+        let request_id_header = HeaderValue::from_str(&request_id).expect("UUID is a valid header value");
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), request_id_header);
+        response
+    });
 
     // A handler can record what the request actually read (for example the
     // path of a binary download) in the request extensions as `AuditQuery`,
@@ -367,6 +373,8 @@ mod tests {
 
             let response = awtest::call_service(&app, request).await;
             assert_eq!(response.status(), 200);
+            assert!(response.headers().contains_key("x-request-id"));
+            assert!(Uuid::parse_str(response.headers().get("x-request-id").unwrap().to_str().unwrap()).is_ok());
         }
         .with_subscriber(subscriber)
         .await;
@@ -386,6 +394,37 @@ mod tests {
                 .get("request_id")
                 .is_some_and(|value| Uuid::parse_str(value).is_ok())
         );
+    }
+
+    #[actix_web::test]
+    async fn test_error_response_includes_request_id() {
+        let app = awtest::init_service(
+            App::new().app_data(web::Data::new(AuditConfig::default())).service(
+                web::scope("/api/v1alpha1/data")
+                    .wrap(actix_web::middleware::from_fn(validate_headers))
+                    .wrap(actix_web::middleware::from_fn(trace_request))
+                    .route(
+                        "/error",
+                        web::get().to(|| async {
+                            Err::<actix_web::HttpResponse, RestErrorResponse>(RestErrorResponse {
+                                code: "flight_service_error".to_string(),
+                                message: "The Flight service request failed".to_string(),
+                                status: 500,
+                            })
+                        }),
+                    ),
+            ),
+        )
+        .await;
+        let request = awtest::TestRequest::get()
+            .uri("/api/v1alpha1/data/error")
+            .insert_header((X_TENANT_ID, "tenant"))
+            .to_request();
+
+        let response = awtest::call_service(&app, request).await;
+
+        assert_eq!(response.status(), 500);
+        assert!(Uuid::parse_str(response.headers().get("x-request-id").unwrap().to_str().unwrap()).is_ok());
     }
 
     #[actix_web::test]
