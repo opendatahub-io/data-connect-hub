@@ -354,6 +354,18 @@ func TestSetConfigMapFlightURIOriginPolicyRejectsInvalidOrigin(t *testing.T) {
 	}
 }
 
+func TestValidateRestServiceConnectorSettingsRejectsURIOriginPolicy(t *testing.T) {
+	err := validateRestServiceConnectorSettings(&dchv1alpha1.ServiceOverrides{
+		Connectors: []dchv1alpha1.ConnectorConfig{{
+			Name:           testURIConnector,
+			AllowedOrigins: []string{testURIAllowedOrigin},
+		}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "does not support URI destination policy") {
+		t.Fatalf("expected rest-service URI policy error, got: %v", err)
+	}
+}
+
 func TestSetConfigMapFlightConnectorSettingsRejectsNegativeBinaryLimit(t *testing.T) {
 	enabled := true
 	negative := int64(-1)

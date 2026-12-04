@@ -508,6 +508,21 @@ func applyFlightConnectorSettings(section map[string]any, connector dchv1alpha1.
 	return nil
 }
 
+func validateRestServiceConnectorSettings(overrides *dchv1alpha1.ServiceOverrides) error {
+	if overrides == nil {
+		return nil
+	}
+	for _, connector := range overrides.Connectors {
+		if connector.AllowedOrigins != nil || connector.AllowAllOrigins != nil {
+			return fmt.Errorf(
+				"restService connector %s does not support URI destination policy; configure allowedOrigins or allowAllOrigins under flightService",
+				connector.Name,
+			)
+		}
+	}
+	return nil
+}
+
 func validateURIAllowedOrigins(origins []string) error {
 	for _, raw := range origins {
 		parsed, err := url.Parse(raw)

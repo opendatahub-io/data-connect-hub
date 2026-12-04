@@ -147,7 +147,7 @@ type ConnectorConfig struct {
 
 	// allowedOrigins lists exact HTTP(S) origins that the URI connector may
 	// contact. An empty list denies all URI connector requests by default.
-	// This field is only used when name is "uri".
+	// This field is only used when name is "uri" under flightService.
 	// +kubebuilder:validation:MaxItems=100
 	// +kubebuilder:validation:items:MaxLength=2048
 	// +optional
@@ -155,7 +155,7 @@ type ConnectorConfig struct {
 
 	// allowAllOrigins permits the URI connector to contact any HTTP(S) origin.
 	// This is an administrator-only escape hatch and is mutually exclusive with
-	// allowedOrigins. This field is only used when name is "uri".
+	// allowedOrigins. This field is only used when name is "uri" under flightService.
 	// +optional
 	AllowAllOrigins *bool `json:"allowAllOrigins,omitempty"`
 }

@@ -658,10 +658,36 @@ configure_uri_policy() {
         exit 1
     }
     echo "Configuring URI connector to allow only ${uri}"
+    local patch
+    patch=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${cr_name}" \
+        -n "$DCH_SERVICE_NAMESPACE" -o json |
+        "$VENV_PYTHON" -c '
+import json
+import sys
+
+resource = json.load(sys.stdin)
+flight_service = resource.setdefault("spec", {}).setdefault("flightService", {})
+connectors = flight_service.setdefault("connectors", [])
+for connector in connectors:
+    if connector.get("name") == "uri":
+        connector["enabled"] = True
+        connector["allowedOrigins"] = [sys.argv[1]]
+        connector["allowAllOrigins"] = False
+        break
+else:
+    connectors.append({
+        "name": "uri",
+        "enabled": True,
+        "allowedOrigins": [sys.argv[1]],
+        "allowAllOrigins": False,
+    })
+
+print(json.dumps({"spec": {"flightService": {"connectors": connectors}}}, separators=(",", ":")))
+' "$uri")
     kubectl patch "dataconnectservices.dataconnecthub.opendatahub.io/${cr_name}" \
         -n "$DCH_SERVICE_NAMESPACE" \
         --type=merge \
-        -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"uri\",\"enabled\":true,\"allowedOrigins\":[\"${uri}\"],\"allowAllOrigins\":false}]}}}" \
+        -p "$patch" \
         >/dev/null
 
     local generation observed_generation flight_deployment
