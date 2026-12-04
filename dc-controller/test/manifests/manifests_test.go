@@ -96,14 +96,14 @@ func TestControllerMemoryLimit(t *testing.T) {
 						if env.Name != "GOMEMLIMIT" {
 							continue
 						}
-						if env.Value != "192MiB" || env.ValueFrom != nil {
-							t.Fatalf("controller GOMEMLIMIT = %+v, want literal 192MiB", env)
+						if env.Value != "768MiB" || env.ValueFrom != nil {
+							t.Fatalf("controller GOMEMLIMIT = %+v, want literal 768MiB", env)
 						}
-						if container.Resources.Limits.Memory().Cmp(resource.MustParse("256Mi")) != 0 {
-							t.Fatalf("controller memory limit = %s, want 256Mi", container.Resources.Limits.Memory())
+						if container.Resources.Limits.Memory().Cmp(resource.MustParse("1Gi")) != 0 {
+							t.Fatalf("controller memory limit = %s, want 1Gi", container.Resources.Limits.Memory())
 						}
-						if container.Resources.Requests.Memory().Cmp(resource.MustParse("128Mi")) != 0 {
-							t.Fatal("controller memory request must be 128Mi")
+						if container.Resources.Requests.Memory().Cmp(resource.MustParse("256Mi")) != 0 {
+							t.Fatal("controller memory request must be 256Mi")
 						}
 						return
 					}
@@ -118,8 +118,8 @@ func TestControllerMemoryLimit(t *testing.T) {
 		t.Fatalf("reading controller Containerfile: %v", err)
 	}
 	_, runtimeStage, ok := strings.Cut(string(containerfile), "FROM ${RUNTIME_BASE_IMAGE}\n")
-	if !ok || !strings.Contains(runtimeStage, "\nENV GOMEMLIMIT=192MiB\n") {
-		t.Fatal("controller runtime image must override inherited GOMEMLIMIT with 192MiB")
+	if !ok || !strings.Contains(runtimeStage, "\nENV GOMEMLIMIT=768MiB\n") {
+		t.Fatal("controller runtime image must set GOMEMLIMIT to 768MiB")
 	}
 }
 
