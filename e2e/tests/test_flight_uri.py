@@ -207,7 +207,10 @@ class TestFlightUriDestinationPolicy:
             ),
         )
 
-        with pytest.raises(DCHConnectionError, match=r"data source connection failed(?: due to host restriction policy)?"):
+        with pytest.raises(
+            DCHConnectionError,
+            match=r"data source connection failed(?: due to host restriction policy)?",
+        ):
             dch_client.read(json.dumps({"path": "/api/cities.json"}), connection.id)
 
     def test_explicit_format_jsonl(self, dch_client: DataConnectClient, uri_flight_connection: str) -> None:
