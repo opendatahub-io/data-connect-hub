@@ -188,7 +188,7 @@ pub fn install_crypto_provider() -> Result<CryptoStatus> {
     if require_fips && !default_context_fips {
         return Err(anyhow::anyhow!(
             "DCH_REQUIRE_FIPS is enabled but the OpenSSL default library context is not in FIPS \
-             mode, so TLS through native-tls — the S3, URI, PostgreSQL and SQLite connectors — \
+             mode, so TLS through native-tls — the S3, URI, Milvus, PostgreSQL and SQLite connectors — \
              would not use the validated module; refusing to start"
         ));
     }

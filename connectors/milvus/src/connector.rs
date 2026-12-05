@@ -12,6 +12,7 @@ use commons::api::connector::{DataReader, FlightConnector, Query, QueryOptions, 
 use commons::api::errors::ConnectorError;
 use commons::utils::config::ConnectorConfig;
 use moka::future::Cache;
+use url::Url;
 
 use crate::query::{MilvusOperation, MilvusRequestInput};
 
@@ -97,8 +98,8 @@ fn build_client(
 ) -> Result<MilvusClient, ConnectorError> {
     let base_url = credentials
         .get(KEY_URI)
-        .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_URI}' credential is required")))?
-        .clone();
+        .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_URI}' credential is required")))?;
+    let base_url = parse_https_uri(base_url)?;
     let token = credentials.get(KEY_TOKEN).cloned();
     let database = credentials.get(KEY_DATABASE).cloned();
 
@@ -121,6 +122,18 @@ fn build_client(
         token,
         database,
     })
+}
+
+fn parse_https_uri(raw_uri: &str) -> Result<String, ConnectorError> {
+    let parsed_uri =
+        Url::parse(raw_uri).map_err(|e| ConnectorError::ConfigError(format!("Invalid '{KEY_URI}' credential: {e}")))?;
+    if parsed_uri.scheme() != "https" {
+        return Err(ConnectorError::ConfigError(format!(
+            "'{KEY_URI}' credential must use https://, got {}",
+            parsed_uri.scheme()
+        )));
+    }
+    Ok(parsed_uri.to_string())
 }
 
 const PROVIDER: &str = "milvus";
@@ -401,6 +414,44 @@ mod tests {
             ConnectorConfig::default(),
         );
         assert_eq!(connector.provider(), "milvus");
+    }
+
+    #[test]
+    fn test_build_client_accepts_https_uri() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "https://milvus.example.com:8080".to_string())]);
+        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+
+        assert_eq!(client.base_url, "https://milvus.example.com:8080/");
+    }
+
+    #[test]
+    fn test_build_client_rejects_http_uri() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://milvus.example.com:8080".to_string())]);
+        let error = build_client(&creds, ConnectorConfig::default())
+            .map(|_| ())
+            .unwrap_err();
+
+        assert!(error.message().contains("must use https://"), "{error}");
+    }
+
+    #[test]
+    fn test_build_client_rejects_uri_without_scheme() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "milvus.example.com:8080".to_string())]);
+        let error = build_client(&creds, ConnectorConfig::default())
+            .map(|_| ())
+            .unwrap_err();
+
+        assert!(error.message().contains("must use https://"), "{error}");
+    }
+
+    #[test]
+    fn test_build_client_rejects_malformed_uri() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "https://".to_string())]);
+        let error = build_client(&creds, ConnectorConfig::default())
+            .map(|_| ())
+            .unwrap_err();
+
+        assert!(error.message().contains("Invalid 'URI' credential"), "{error}");
     }
 
     /// `CA_CERT` may be a PEM bundle (intermediate plus root, or service CA plus

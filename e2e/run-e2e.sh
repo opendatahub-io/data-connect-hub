@@ -93,6 +93,9 @@ fi
 DCH_S3_SEED_DATASET="${DCH_S3_SEED_DATASET:-false}"
 DCH_S3_SEED_IMAGE="${DCH_S3_SEED_IMAGE:-docker.io/amazon/aws-cli:2.31.0}"
 
+# Milvus connector
+E2E_FIPS_MILVUS_ENABLED="${E2E_FIPS_MILVUS_ENABLED:-false}"
+
 # Elasticsearch connector
 DCH_TENANT_ES_NAMESPACE="${DCH_TENANT_ES_NAMESPACE:-$DCH_TENANT_ID}"
 
@@ -504,6 +507,20 @@ setup_s3_secret() {
 
 setup_milvus_secret() {
     E2E_MILVUS_ENABLED="false"
+    if [[ "$E2E_FIPS_MILVUS_ENABLED" == "true" ]]; then
+        [[ -n "${DCH_TENANT_MILVUS_URI:-}" ]] || {
+            echo "ERROR: E2E_FIPS_MILVUS_ENABLED=true requires DCH_TENANT_MILVUS_URI" >&2
+            exit 1
+        }
+        [[ "$DCH_TENANT_MILVUS_URI" == https://* ]] || {
+            echo "ERROR: E2E_FIPS_MILVUS_ENABLED=true requires an HTTPS DCH_TENANT_MILVUS_URI" >&2
+            exit 1
+        }
+        [[ -n "${DCH_TENANT_MILVUS_CA_CERT:-}" ]] || {
+            echo "ERROR: E2E_FIPS_MILVUS_ENABLED=true requires DCH_TENANT_MILVUS_CA_CERT" >&2
+            exit 1
+        }
+    fi
     if [[ -n "${DCH_TENANT_MILVUS_URI:-}" ]]; then
         local -a args=(
             --from-literal="URI=${DCH_TENANT_MILVUS_URI}"
@@ -817,6 +834,8 @@ EOF
         cat >> "$ENV_FILE" <<'MILVUS_EOF'
 DCH_MILVUS_SECRET=dch-e2e-milvus-creds
 MILVUS_EOF
+        [[ "$E2E_FIPS_MILVUS_ENABLED" == "true" ]] && \
+            echo "DCH_FIPS_MILVUS_E2E=true" >> "$ENV_FILE"
     fi
 
     if [[ "$E2E_ES_BASIC_ENABLED" == "true" ]]; then
