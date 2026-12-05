@@ -14,11 +14,110 @@ A connector is a data-source integration that enables Data Connect Hub to connec
 | `s3` | User sets `AWS_S3_ENDPOINT` to an `http://` endpoint. Example: `http://host:9000` | User provides an HTTPS S3 endpoint and may provide a custom PEM CA via `AWS_S3_CA_CERT`. Example: `https://s3.amazonaws.com` | Binary or tabular | • **Input:** S3 object path.<br>• **Tabular formats:** Parquet, CSV, JSON, JSONL — inferred from file extension unless the connection's `format` property is set.<br>• **Example:** `data/events.parquet` | Under evaluation — S3 request signing uses digest algorithms that are not FIPS-approved |
 | `uri` | User provides a base URI with `http://`. Example: `http://host/` | User provides a base URI with `https://` and may set a custom CA via `CA_CERT`. Example: `https://host/` | Binary or tabular | • **Input:** JSON with `path` (required). Optional: `data_path` (nested-array selector for JSON responses), `format` (override auto-detection).<br>• **Tabular formats:** Parquet, CSV, JSON, JSONL — inferred from response `Content-Type` header, then file extension, unless `format` is set.<br>• **Example:** `{"path":"/api/data"}` | Planned — TLS is the only cryptography involved. The connector signs no requests: it authenticates with a bearer token or HTTP Basic header, and buffers responses in memory rather than through the object-storage stack used by `s3` |
 
-> **Note**: Binary downloads from the `s3` and `uri` connectors are subject to a configurable per-download size limit — see [Binary download size limit](#3-binary-download-size-limit).
-
+> **Note**: Binary downloads from the `s3` and `uri` connectors are subject to a configurable per-download size limit — see [Binary download size limit](#4-binary-download-size-limit).
 > **Note**: Queries through the `postgres` connector are bounded by configurable statement timeouts and run with the connection's database privileges — see [Query timeouts](#4-query-timeouts) and [Credential least privilege](#5-credential-least-privilege).
 
-# 2. Connection Type
+# 2. URI destination policy
+
+The URI connector denies outbound requests by default. An administrator configures
+the allowed destinations through the `DataConnectService` custom resource:
+
+```yaml
+spec:
+  flightService:
+    connectors:
+      - name: uri
+        enabled: true
+        allowedOrigins:
+          - "https://data.example.com:443"
+          - "https://10.20.30.40:8443"
+```
+
+The connector applies the policy in this order:
+
+1. The URI must use `http` or `https` and contain a valid host.
+2. The URI's exact origin must be present in `allowedOrigins`. The origin includes the scheme, host, and port. DNS resolution alone never grants access.
+3. The hostname is resolved to one or more IP addresses.
+4. Every resolved address is validated before the connection is established.
+5. The resolved addresses are pinned for the HTTP client to reduce DNS-rebinding bypasses.
+6. The requested path must remain under the configured base URI.
+
+An empty `allowedOrigins` list denies all URI requests. Paths below an allowed
+origin are permitted, but changing the scheme, host, or port is not:
+
+```text
+Allowed:  https://data.example.com:443/files/data.csv
+Rejected: http://data.example.com:443/files/data.csv       # Scheme differs
+Rejected: https://other.example.com:443/files/data.csv     # Host differs
+Rejected: https://data.example.com:8443/files/data.csv     # Port differs
+```
+
+Private IP addresses require an exact origin entry:
+
+```yaml
+allowedOrigins:
+  - "http://10.20.30.40:8080"
+```
+
+```text
+Allowed:  http://10.20.30.40:8080/data.json
+Rejected: http://10.20.30.41:8080/data.json                # IP differs
+Rejected: http://10.20.30.40:9090/data.json                # Port differs
+```
+
+The connector rejects loopback, cloud metadata, link-local, multicast, and
+unspecified addresses even when their hostname or IP literal is listed:
+
+```text
+Rejected: http://127.0.0.1:8080/admin
+Rejected: http://169.254.169.254:80/latest/meta-data/
+Rejected: http://100.100.100.200:80/latest/meta-data/
+Rejected: http://[::1]:8080/admin
+Rejected: http://[fd00:ec2::254]:80/latest/meta-data/
+```
+
+For example, if `https://api.example.com:443` is allowlisted and resolves to
+`10.20.30.40`, the request is allowed because the exact origin was approved.
+If it resolves to `127.0.0.1`, the request is rejected because the resolved
+address is blocked. A hostname resolving to an address is never automatically
+approved.
+
+When Flight rejects a destination for this policy, the client receives the
+sanitized error:
+
+```text
+data source connection failed due to host restriction policy
+```
+
+The response does not include the requested hostname or resolved IP address.
+
+In restricted mode, the URI connector does not use `HTTP_PROXY`, `HTTPS_PROXY`,
+or other system proxy settings. It connects directly to the validated address.
+This prevents a proxy from resolving the hostname independently and routing the
+request to a different internal address.
+
+When `allowAllOrigins: true` is enabled, proxy behavior is unchanged. This is
+the administrator-controlled unrestricted mode and should only be used in
+trusted environments.
+
+The administrator-only escape hatch permits any HTTP(S) destination, including
+private addresses:
+
+```yaml
+spec:
+  flightService:
+    connectors:
+      - name: uri
+        enabled: true
+        allowAllOrigins: true
+```
+
+`allowAllOrigins` and `allowedOrigins` are mutually exclusive. Non-HTTP(S)
+schemes remain blocked, and path-boundary checks remain enforced. Use this
+option only in explicitly trusted environments because it removes the
+destination allowlist protection.
+
+# 3. Connection Type
 
 A connection type defines the credentials and configuration required to connect to a specific data source.
 
@@ -41,7 +140,7 @@ A connection type defines the credentials and configuration required to connect 
 | [oci-v1](https://github.com/opendatahub-io/odh-dashboard/blob/main/manifests/base/connection-types/oci-v1.yaml) | Covered by built-in | `oci` | • `ACCESS_TYPE`<br>• `.dockerconfigjson`<br>• `OCI_HOST` | Handled by the built-in OCI connection type; the `oci-v1` ConfigMap is not imported. |
 | [uri-v1](https://github.com/opendatahub-io/odh-dashboard/blob/main/manifests/base/connection-types/uri-v1.yaml) | Covered by built-in | `uri` | • `URI` | Handled by the built-in URI connection type; the `uri-v1` ConfigMap is not imported. |
 
-# 3. Binary download size limit
+# 4. Binary download size limit
 
 Binary downloads from the `s3` and `uri` connectors — the only connectors that support binary ingestion — are subject to a configurable size limit. The limit is the maximum number of bytes a single download request may return.
 

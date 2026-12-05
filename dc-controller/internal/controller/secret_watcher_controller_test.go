@@ -307,7 +307,7 @@ var _ = Describe("Secret Watcher Controller", func() {
 						},
 						{
 							Metadata: ResourceMetadata{ID: "uri-uuid"},
-							Resource: ConnectionType{Name: "URI", Provider: "uri"},
+							Resource: ConnectionType{Name: "URI", Provider: testURIConnector},
 						},
 					}, nil
 				},

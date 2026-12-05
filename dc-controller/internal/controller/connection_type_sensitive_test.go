@@ -32,7 +32,9 @@ const (
 
 	testFieldAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
 	testFieldAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
+	testFieldAWSSessionToken    = "AWS_SESSION_TOKEN"
 	testFieldAWSS3Endpoint      = "AWS_S3_ENDPOINT"
+	testFieldClientKey          = "CLIENT_KEY"
 	testFieldAccessType         = "ACCESS_TYPE"
 	testFieldDockerConfigJSON   = ".dockerconfigjson"
 )
@@ -47,6 +49,8 @@ var builtinSensitiveFields = map[string]bool{
 	testFieldToken:              true,
 	testFieldAPIKey:             true,
 	testFieldAWSSecretAccessKey: true,
+	testFieldAWSSessionToken:    true,
+	testFieldClientKey:          true,
 	testFieldDockerConfigJSON:   true,
 }
 

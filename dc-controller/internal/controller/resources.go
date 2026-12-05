@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +36,7 @@ import (
 	configv1 "github.com/openshift/api/config/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	apimachtypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -448,39 +450,84 @@ func setConfigMapFlightConnectorSettings(resources []*unstructured.Unstructured,
 				section = make(map[string]any)
 				connectors[connector.Name] = section
 			}
-
-			section["enabled"] = connector.Enabled != nil && *connector.Enabled
-			if connector.ConnectionTimeout != nil {
-				duration := connector.ConnectionTimeout.Duration
-				if duration <= 0 || duration%time.Second != 0 {
-					return fmt.Errorf("connector %s connectionTimeout must be a positive whole number of seconds", connector.Name)
-				}
-				section["connection_timeout_secs"] = int64(duration / time.Second)
-			}
-			if connector.RequestTimeout != nil {
-				duration := connector.RequestTimeout.Duration
-				if duration <= 0 || duration%time.Second != 0 {
-					return fmt.Errorf("connector %s requestTimeout must be a positive whole number of seconds", connector.Name)
-				}
-				section["request_timeout_secs"] = int64(duration / time.Second)
-			}
-			if connector.ReadTimeout != nil {
-				duration := connector.ReadTimeout.Duration
-				if duration <= 0 || duration%time.Second != 0 {
-					return fmt.Errorf("connector %s readTimeout must be a positive whole number of seconds", connector.Name)
-				}
-				section["read_timeout_secs"] = int64(duration / time.Second)
-			}
-			if connector.MaxBinaryResponseBytes != nil {
-				if *connector.MaxBinaryResponseBytes < 0 {
-					return fmt.Errorf("connector %s maxBinaryResponseBytes must not be negative", connector.Name)
-				}
-				section["max_binary_response_bytes"] = *connector.MaxBinaryResponseBytes
+			if err := applyFlightConnectorSettings(section, connector); err != nil {
+				return err
 			}
 		}
 
 		if err := setConfigMapTOML(obj, config, data); err != nil {
 			return fmt.Errorf("updating flight-service ConfigMap %q: %w", obj.GetName(), err)
+		}
+	}
+	return nil
+}
+
+func applyFlightConnectorSettings(section map[string]any, connector dchv1alpha1.ConnectorConfig) error {
+	section["enabled"] = connector.Enabled != nil && *connector.Enabled
+	for _, setting := range []struct {
+		value *metav1.Duration
+		key   string
+		field string
+	}{
+		{connector.ConnectionTimeout, "connection_timeout_secs", "connectionTimeout"},
+		{connector.RequestTimeout, "request_timeout_secs", "requestTimeout"},
+		{connector.ReadTimeout, "read_timeout_secs", "readTimeout"},
+	} {
+		if setting.value == nil {
+			continue
+		}
+		duration := setting.value.Duration
+		if duration <= 0 || duration%time.Second != 0 {
+			return fmt.Errorf("connector %s %s must be a positive whole number of seconds", connector.Name, setting.field)
+		}
+		section[setting.key] = int64(duration / time.Second)
+	}
+	if connector.MaxBinaryResponseBytes != nil {
+		if *connector.MaxBinaryResponseBytes < 0 {
+			return fmt.Errorf("connector %s maxBinaryResponseBytes must not be negative", connector.Name)
+		}
+		section["max_binary_response_bytes"] = *connector.MaxBinaryResponseBytes
+	}
+	if connector.Name != "uri" {
+		return nil
+	}
+	if connector.AllowedOrigins != nil {
+		if err := validateURIAllowedOrigins(connector.AllowedOrigins); err != nil {
+			return err
+		}
+	}
+	if connector.AllowedOrigins != nil && connector.AllowAllOrigins != nil && *connector.AllowAllOrigins {
+		return fmt.Errorf("connector %s allowAllOrigins and allowedOrigins are mutually exclusive", connector.Name)
+	}
+	if connector.AllowedOrigins != nil {
+		section["allowed_origins"] = connector.AllowedOrigins
+	}
+	if connector.AllowAllOrigins != nil {
+		section["allow_all_origins"] = *connector.AllowAllOrigins
+	}
+	return nil
+}
+
+func validateRestServiceConnectorSettings(overrides *dchv1alpha1.ServiceOverrides) error {
+	if overrides == nil {
+		return nil
+	}
+	for _, connector := range overrides.Connectors {
+		if connector.AllowedOrigins != nil || connector.AllowAllOrigins != nil {
+			return fmt.Errorf(
+				"restService connector %s does not support URI destination policy; configure allowedOrigins or allowAllOrigins under flightService",
+				connector.Name,
+			)
+		}
+	}
+	return nil
+}
+
+func validateURIAllowedOrigins(origins []string) error {
+	for _, raw := range origins {
+		parsed, err := url.Parse(raw)
+		if err != nil || !parsed.IsAbs() || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+			return fmt.Errorf("connector uri allowedOrigins entry %q must be an HTTP(S) origin without credentials, query, fragment, or path", raw)
 		}
 	}
 	return nil
