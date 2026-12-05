@@ -130,7 +130,7 @@ rustls-ossl = "=0.0.1"
 # something like an opaque `FailedToGetRandomBytes`, naming neither the
 # call that failed nor the reason.
 ossl = { version = "1.5.4", features = ["log"] }
-metrics = "0.24"
+metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 opentelemetry = "0.32"
 opentelemetry_sdk = "0.32"
