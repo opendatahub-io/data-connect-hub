@@ -365,8 +365,10 @@ wait_for_tenant_bindings() {
             fi
             sleep 2
         done
-        subject=$(kubectl get rolebinding dch-rest-service-secret-access -n "$ns" -o jsonpath='{.subjects[0].name}')
-        subject_ns=$(kubectl get rolebinding dch-rest-service-secret-access -n "$ns" -o jsonpath='{.subjects[0].namespace}')
+        subject=$(kubectl get rolebinding dch-rest-service-secret-access -n "$ns" \
+            -o jsonpath='{range .subjects[*]}{.name}{"\n"}{end}')
+        subject_ns=$(kubectl get rolebinding dch-rest-service-secret-access -n "$ns" \
+            -o jsonpath='{range .subjects[*]}{.namespace}{"\n"}{end}')
         if [[ "$subject" != "$DCH_REST_SA" || "$subject_ns" != "$DCH_SERVICE_NAMESPACE" ]]; then
             echo "ERROR: tenant RoleBinding in '$ns' has unexpected subject ${subject_ns}/${subject}" >&2
             exit 1
@@ -651,7 +653,8 @@ configure_uri_policy() {
     if [[ -z "$cr_name" ]]; then
         cr_name=$(kubectl get dataconnectservices.dataconnecthub.opendatahub.io \
             -n "$DCH_SERVICE_NAMESPACE" \
-            -o jsonpath='{.items[0].metadata.name}')
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+            2>/dev/null | sed -n '1p') || true
     fi
     [[ -n "$cr_name" ]] || {
         echo "ERROR: no DataConnectService found in '$DCH_SERVICE_NAMESPACE'" >&2
@@ -705,7 +708,9 @@ print(json.dumps({"spec": {"flightService": {"connectors": connectors}}}, separa
     fi
 
     flight_deployment=$(kubectl get service -n "$DCH_SERVICE_NAMESPACE" \
-        -l app.kubernetes.io/name=flight-service -o jsonpath='{.items[0].metadata.name}')
+        -l app.kubernetes.io/name=flight-service \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+        2>/dev/null | sed -n '1p') || true
     [[ -n "$flight_deployment" ]] || {
         echo "ERROR: no Flight Service Deployment found in '$DCH_SERVICE_NAMESPACE'" >&2
         exit 1
@@ -938,12 +943,24 @@ echo "[1/11] Dependencies ready"
 kubectl cluster-info --request-timeout=10s >/dev/null 2>&1 || {
     echo "ERROR: cannot reach Kubernetes cluster" >&2; exit 1
 }
-kubectl get svc -n "$DCH_SERVICE_NAMESPACE" -l app.kubernetes.io/name=flight-service -o name >/dev/null 2>&1 || {
-    echo "ERROR: flight-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2; exit 1
-}
-kubectl get svc -n "$DCH_SERVICE_NAMESPACE" -l app.kubernetes.io/name=rest-service -o name >/dev/null 2>&1 || {
-    echo "ERROR: rest-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2; exit 1
-}
+if ! flight_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
+    -l app.kubernetes.io/name=flight-service -o name 2>/dev/null); then
+    echo "ERROR: failed to query flight-service in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+    exit 1
+fi
+if [[ -z "$flight_services" ]]; then
+    echo "ERROR: flight-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+    exit 1
+fi
+if ! rest_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
+    -l app.kubernetes.io/name=rest-service -o name 2>/dev/null); then
+    echo "ERROR: failed to query rest-service in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+    exit 1
+fi
+if [[ -z "$rest_services" ]]; then
+    echo "ERROR: rest-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+    exit 1
+fi
 
 # 3. K8s setup
 setup_namespaces
