@@ -102,6 +102,7 @@ DCH_TENANT_NEO4J_PASSWORD="${DCH_TENANT_NEO4J_PASSWORD:-dch_readonly}"
 
 # URI connector
 DCH_TENANT_URI_DEPLOY_SERVER="${DCH_TENANT_URI_DEPLOY_SERVER:-true}"
+DCH_E2E_ROLLOUT_RECREATE="${DCH_E2E_ROLLOUT_RECREATE:-false}"
 
 # The e2e user runs most tests and holds dch-read-write and dch-secret-export.
 E2E_SA_NAME="dch-e2e-user"
@@ -720,7 +721,21 @@ print(json.dumps({"spec": {"flightService": {"connectors": connectors}}}, separa
         echo "ERROR: no Flight Service Deployment found in '$DCH_SERVICE_NAMESPACE'" >&2
         exit 1
     }
-    kubectl rollout status "deployment/${flight_deployment}" -n "$DCH_SERVICE_NAMESPACE" --timeout=5m >/dev/null
+    if [[ "$DCH_E2E_ROLLOUT_RECREATE" == "true" ]]; then
+        kubectl patch deployment "$flight_deployment" \
+            -n "$DCH_SERVICE_NAMESPACE" \
+            --type=merge \
+            -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}' \
+            >/dev/null
+    fi
+    if ! kubectl rollout status "deployment/${flight_deployment}" \
+        -n "$DCH_SERVICE_NAMESPACE" --timeout=5m; then
+        echo "ERROR: Flight deployment ${flight_deployment} did not roll out after URI policy update" >&2
+        kubectl get deployment "$flight_deployment" -n "$DCH_SERVICE_NAMESPACE" -o wide >&2 || true
+        kubectl get pods -n "$DCH_SERVICE_NAMESPACE" \
+            -l app.kubernetes.io/part-of=data-connect-hub -o wide >&2 || true
+        exit 1
+    fi
 }
 
 # -------------------------------------------------------------------
