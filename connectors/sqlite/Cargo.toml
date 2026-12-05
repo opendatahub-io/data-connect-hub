@@ -11,10 +11,14 @@ workspace = true
 [dependencies]
 async-trait = { workspace = true }
 commons = { workspace = true }
-sqlx = { workspace = true }
+sqlx-fips-sqlite = { workspace = true }
+libsqlite3-sys = { workspace = true }
 arrow = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 async-stream = { workspace = true }
 moka = { workspace = true, features = ["future"] }
 tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
