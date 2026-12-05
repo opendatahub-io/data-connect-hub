@@ -468,6 +468,50 @@ def milvus_secret() -> str | None:
 
 
 @pytest.fixture(scope="session")
+def milvus_fips_e2e(service_namespace: str) -> bool:
+    """Verify Flight has strict FIPS enforcement before the Milvus FIPS test."""
+
+    if os.environ.get("DCH_FIPS_MILVUS_E2E", "").lower() not in ("1", "true", "yes"):
+        return False
+    if not service_namespace:
+        pytest.fail("DCH_SERVICE_NAMESPACE is required for the Milvus FIPS E2E test")
+
+    result = subprocess.run(
+        [
+            "kubectl",
+            "get",
+            "deployments",
+            "--namespace",
+            service_namespace,
+            "--selector=app.kubernetes.io/name=flight-service",
+            "--output=json",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    deployments = json.loads(result.stdout).get("items", [])
+    if len(deployments) != 1:
+        pytest.fail(f"expected exactly one Flight deployment in {service_namespace!r}, found {len(deployments)}")
+
+    containers = deployments[0].get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+    flight_containers = [container for container in containers if container.get("name") == "flight-server"]
+    if len(flight_containers) != 1:
+        pytest.fail("expected exactly one flight-server container in the Flight deployment")
+
+    environment = {
+        entry.get("name"): entry.get("value")
+        for entry in flight_containers[0].get("env", [])
+        if isinstance(entry, dict)
+    }
+    if environment.get("DCH_REQUIRE_FIPS") not in ("1", "true", "yes", "on"):
+        pytest.fail("Flight must be configured with DCH_REQUIRE_FIPS=1 for the Milvus FIPS E2E test")
+
+    return True
+
+
+@pytest.fixture(scope="session")
 def es_secret() -> str | None:
     return os.environ.get("DCH_ES_SECRET") or None
 
