@@ -7,6 +7,7 @@ Skips automatically if Milvus is not configured.
 from __future__ import annotations
 
 import pyarrow as pa
+import pytest
 
 from data_connect_hub import DataConnectClient
 
@@ -14,6 +15,22 @@ from data_connect_hub import DataConnectClient
 
 
 class TestFlightMilvus:
+    def test_milvus_fips_tls(
+        self,
+        dch_client: DataConnectClient,
+        milvus_flight_connection: str,
+        milvus_fips_e2e: bool,
+    ) -> None:
+        if not milvus_fips_e2e:
+            pytest.skip("DCH_FIPS_MILVUS_E2E not set (set E2E_FIPS_MILVUS_ENABLED=true in env file)")
+
+        query = (
+            '{"collectionName":"dch_e2e_prompts","filter":"id > 0","outputFields":["id","category","prompt"],"limit":3}'
+        )
+        table = dch_client.read(query, milvus_flight_connection)
+        assert isinstance(table, pa.Table)
+        assert table.num_rows == 3
+
     def test_milvus_query(self, dch_client: DataConnectClient, milvus_flight_connection: str) -> None:
         query = (
             '{"collectionName":"dch_e2e_prompts","filter":"id > 0",'
