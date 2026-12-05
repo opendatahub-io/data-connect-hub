@@ -707,10 +707,15 @@ print(json.dumps({"spec": {"flightService": {"connectors": connectors}}}, separa
         exit 1
     fi
 
-    flight_deployment=$(kubectl get service -n "$DCH_SERVICE_NAMESPACE" \
-        -l app.kubernetes.io/name=flight-service \
-        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
-        2>/dev/null | sed -n '1p') || true
+    if [[ -n "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
+        flight_deployment=$(kubectl get service "$DCH_FLIGHT_SERVICE_NAME" \
+            -n "$DCH_SERVICE_NAMESPACE" -o jsonpath='{.metadata.name}' 2>/dev/null) || true
+    else
+        flight_deployment=$(kubectl get service -n "$DCH_SERVICE_NAMESPACE" \
+            -l app.kubernetes.io/name=flight-service \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+            2>/dev/null | sed -n '1p') || true
+    fi
     [[ -n "$flight_deployment" ]] || {
         echo "ERROR: no Flight Service Deployment found in '$DCH_SERVICE_NAMESPACE'" >&2
         exit 1
@@ -943,10 +948,18 @@ echo "[1/11] Dependencies ready"
 kubectl cluster-info --request-timeout=10s >/dev/null 2>&1 || {
     echo "ERROR: cannot reach Kubernetes cluster" >&2; exit 1
 }
-if ! flight_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
-    -l app.kubernetes.io/name=flight-service -o name 2>/dev/null); then
-    echo "ERROR: failed to query flight-service in namespace '$DCH_SERVICE_NAMESPACE'" >&2
-    exit 1
+if [[ -n "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
+    if ! flight_services=$(kubectl get svc "$DCH_FLIGHT_SERVICE_NAME" \
+        -n "$DCH_SERVICE_NAMESPACE" -o name 2>/dev/null); then
+        echo "ERROR: failed to query flight-service '$DCH_FLIGHT_SERVICE_NAME' in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+        exit 1
+    fi
+else
+    if ! flight_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
+        -l app.kubernetes.io/name=flight-service -o name 2>/dev/null); then
+        echo "ERROR: failed to query flight-service in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+        exit 1
+    fi
 fi
 if [[ -z "$flight_services" ]]; then
     echo "ERROR: flight-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2
