@@ -89,13 +89,39 @@ Before you begin, make sure you have the following:
   ```sh
   INGRESS_CERT=$(oc get ingresscontroller default -n openshift-ingress-operator -o jsonpath='{.spec.defaultCertificate.name}')
 
-  test -n "$INGRESS_CERT"
+  # An empty defaultCertificate means the router uses its generated certificate.
+  if [ -z "$INGRESS_CERT" ]; then
+    INGRESS_CERT=$(oc get deployment router-default -n openshift-ingress \
+      -o jsonpath='{.spec.template.spec.volumes[?(@.name=="default-certificate")].secret.secretName}')
+  fi
+  if [ -z "$INGRESS_CERT" ]; then
+    echo "Cannot identify the router certificate; ask the cluster administrator." >&2
+    exit 1
+  fi
   oc get secret "$INGRESS_CERT" -n openshift-ingress -o json \
     | jq '{spec:{tls:{certificate:(.data["tls.crt"] | @base64d),key:(.data["tls.key"] | @base64d)}}}' \
     | oc patch route data-science-gateway -n openshift-ingress --type=merge --patch-file=/dev/stdin
   ```
 
-  If no certificate is configured, ask the cluster administrator for a trusted certificate covering the Route hostname. Refresh the Route certificate when the source certificate rotates. Keep the gateway managed.
+  This explicitly configures the existing certificate and key on the Route; it
+  does not issue a new certificate or require the CA signing key. Keep the
+  Gateway managed. No listener namespace change is needed: DCH places its
+  HTTPRoute in the applications namespace and creates ReferenceGrants for its
+  backend Services in the infrastructure namespace.
+
+  For the generated ingress certificate, configure clients to trust the cluster
+  ingress CA instead of disabling certificate verification:
+
+  ```sh
+  oc get configmap default-ingress-cert -n openshift-config-managed \
+    -o jsonpath='{.data.ca-bundle\.crt}' > ingress-ca.crt
+  export DCH_CA_CERT="$PWD/ingress-ca.crt"
+  ```
+
+  If the router uses a custom certificate, use the CA bundle supplied by the
+  administrator that verifies that certificate. Verify the hostname and chain
+  before sending tokens. Refresh the Route certificate when the source
+  certificate rotates; copying it does not configure automatic rotation.
 
 # Roles
 
@@ -229,14 +255,18 @@ EOF
 Wait for the Data module and DCH operator:
 
 ```sh
-oc wait dsc/default-dsc --for=condition=DataReady --timeout=600s
 APPLICATIONS_NAMESPACE=$(oc get dsci default-dsci -o jsonpath='{.spec.applicationsNamespace}')
 test -n "$APPLICATIONS_NAMESPACE"
+oc wait --for=create deployment/dc-controller-manager -n "$APPLICATIONS_NAMESPACE" --timeout=600s
 oc rollout status deployment/dc-controller-manager -n "$APPLICATIONS_NAMESPACE" --timeout=300s
+oc wait dsc/default-dsc --for=condition=DataReady --timeout=600s
 oc get crd dataconnectservices.dataconnecthub.opendatahub.io
 ```
 
 DataReady reports the Data controllers' readiness. The DCH application and database readiness are reported separately by the DataConnectService.
+Wait for the controller Deployment first: immediately after patching the DSC,
+DataReady can still contain the previous True condition until reconciliation
+observes the change.
 
 ## Install DCH services
 
@@ -331,10 +361,12 @@ Check the external Route's trusted TLS connection and HTTP/2 negotiation:
 ```sh
 GW_HOST=$(oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}')
 openssl s_client -connect "${GW_HOST}:443" -servername "$GW_HOST" \
-  -alpn h2 -verify_hostname "$GW_HOST" -verify_return_error </dev/null
+  -alpn h2 -CAfile "$DCH_CA_CERT" -verify_hostname "$GW_HOST" -verify_return_error </dev/null
 ```
 
 You should see successful certificate verification and `ALPN protocol: h2`. If the certificate is signed by a private CA, configure the client to trust that CA.
+Use OpenSSL 3 for this command; macOS's system LibreSSL may not support
+`-verify_hostname`.
 
 # Setup Tenant
 
@@ -355,6 +387,7 @@ oc label namespace dch-tenant-a dataconnecthub.opendatahub.io/tenant=true
 Verify the RoleBinding was created:
 
 ```sh
+oc wait --for=create rolebinding/dch-rest-service-secret-access -n dch-tenant-a --timeout=180s
 oc get rolebinding dch-rest-service-secret-access -n dch-tenant-a
 ```
 
@@ -717,7 +750,7 @@ CT_DATA='{
 "description":"test connection type"
  }'
 
-curl -k -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" -d "$CT_DATA"  "${GW_URL}/api/v1alpha1/data/connection-types" | jq .
+curl --cacert "$DCH_CA_CERT" -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" -d "$CT_DATA"  "${GW_URL}/api/v1alpha1/data/connection-types" | jq .
 ```
 
 You should see something like:
@@ -779,7 +812,7 @@ As a DCH user, you can get connection types, this command will print out the con
 
 ```sh
 
-curl -k -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connection-types" | jq '.items[] | select(.resource.name == "test-postgres-1")'
+curl --cacert "$DCH_CA_CERT" -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connection-types" | jq '.items[] | select(.resource.name == "test-postgres-1")'
 ```
 
 You should see something like: 
@@ -820,7 +853,7 @@ You should see something like:
 Once there are connection types, you can create connections referring to *a connection type id returned above*:
 
 ```sh
-type_id=$(curl -s -k \
+type_id=$(curl -s --cacert "$DCH_CA_CERT" \
   -H "Authorization: Bearer $user_token" \
   -H "x-tenant-id: $TENANT_NAMESPACE" \
   "${GW_URL}/api/v1alpha1/data/connection-types" \
@@ -836,7 +869,7 @@ CONN_DATA="{
 \"properties\": {}
  }"
 
-curl -k -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" -d "$CONN_DATA" "${GW_URL}/api/v1alpha1/data/connections" | jq .
+curl --cacert "$DCH_CA_CERT" -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" -d "$CONN_DATA" "${GW_URL}/api/v1alpha1/data/connections" | jq .
 ```
 
 You should see something like:
@@ -872,7 +905,7 @@ You should see something like:
 As a DCH user, you can get all connections:
 
 ```sh
-curl -k -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connections" | jq .
+curl --cacert "$DCH_CA_CERT" -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connections" | jq .
 ```
 
 You should see something similar to:
@@ -931,7 +964,7 @@ export DCH_HOST="${GW_URL}:443"
 export DCH_TOKEN=$user_token
 export DCH_TENANT_ID="${TENANT_NAMESPACE}"
 export CONN_NAME="test-pg-conn-1"
-export DCH_CONNECTION_ID=$(curl -sk -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connections" | jq -r --arg n "$CONN_NAME" '.items[] | select(.resource.name==$n) | .metadata.id')
+export DCH_CONNECTION_ID=$(curl -s --cacert "$DCH_CA_CERT" -H "Authorization: Bearer $user_token" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connections" | jq -r --arg n "$CONN_NAME" '.items[] | select(.resource.name==$n) | .metadata.id')
 
 python - <<'PY'
 import os
