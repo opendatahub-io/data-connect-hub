@@ -215,7 +215,8 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
     --from-file=postgresql-ca.crt=/tmp/cnpg-ca.crt \
     --from-file=postgresql-client.crt=client.crt \
     --from-file=postgresql-client.key=client.key \
-    -n "$DCH_NAMESPACE"
+    -n "$DCH_NAMESPACE" \
+    --dry-run=client -o yaml | oc apply -f -
   ```
   ```sh
   oc get secret -n "$DCH_NAMESPACE" dch-database-config
@@ -687,31 +688,18 @@ if [ -z "$SA_ISSUER" ]; then
 fi
 echo "Using audience (Service Account Issuer): $SA_ISSUER"
 
-PROXY_PORT=18082
-lsof -ti :$PROXY_PORT 2>/dev/null | xargs kill
-oc proxy --port=$PROXY_PORT &
-proxy_pid=$!
-echo proxy_pid=$proxy_pid
-sleep 1
-
-user_token=$(curl -s -X POST "http://127.0.0.1:${PROXY_PORT}/api/v1/namespaces/${TENANT_NAMESPACE}/serviceaccounts/${SA_NAME}/token" \
-  -H "Content-Type: application/json" \
-  -d "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"TokenRequest\",\"spec\":{\"audiences\":[\"$SA_ISSUER\"],\"expirationSeconds\":3600}}" \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)['status']['token'])")
-
-kill $proxy_pid
-wait $proxy_pid
-proxy_pid=""
-echo user_token=$user_token
-export user_token=$user_token
+user_token=$(oc create token "$SA_NAME" -n "$TENANT_NAMESPACE" \
+  --audience="$SA_ISSUER" --duration=1h)
+export user_token
 ```
 
 You should see something similar to:
 
 ```
 Using audience (Service Account Issuer): https://rh-oidc.s3.us-east-1.amazonaws.com/27bd6cg0vs7nn08mue83fbof94dj4m9a
-user_token=eyJhbGc.................................dU13vaAg
 ```
+
+Keep the token private; do not print it or include it in shared logs.
 
 ## Create Connection Type
 
