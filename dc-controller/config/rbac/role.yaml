@@ -27,17 +27,6 @@ rules:
   - list
   - watch
 - apiGroups:
-  - ""
-  resources:
-  - secrets
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - watch
-- apiGroups:
   - apps
   resources:
   - deployments
@@ -210,13 +199,33 @@ rules:
   - watch
 - apiGroups:
   - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-flight-service-secret-access
+  - dch-rest-service-secret-access
+  resources:
+  - clusterroles
+  verbs:
+  - bind
+  - escalate
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-secret-export
+  resources:
+  - clusterroles
+  verbs:
+  - escalate
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-controller-infrastructure-secret-reader
+  - dch-controller-migration
   resources:
   - rolebindings
   verbs:
-  - create
-  - get
-  - list
-  - watch
+  - delete
+  - patch
+  - update
 - apiGroups:
   - rbac.authorization.k8s.io
   resourceNames:
@@ -238,6 +247,29 @@ rules:
   - rolebindings
   verbs:
   - delete
+  - patch
+  - update
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - rolebindings
+  - roles
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-controller-infrastructure-secret-reader
+  - dch-controller-migration
+  resources:
+  - roles
+  verbs:
+  - bind
+  - delete
+  - escalate
   - patch
   - update
 - apiGroups:

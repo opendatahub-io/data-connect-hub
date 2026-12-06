@@ -21,6 +21,16 @@ configMapGenerator:
 
 replacements:
 - source:
+    kind: ServiceAccount
+    name: manager
+    fieldPath: metadata.name
+  targets:
+  - select:
+      kind: Deployment
+      name: manager
+    fieldPaths:
+    - spec.template.spec.containers.[name=manager].env.[name=CONTROLLER_SERVICE_ACCOUNT].value
+- source:
     kind: ConfigMap
     name: dch-params
     fieldPath: data.RELATED_IMAGE_ODH_DATA_CONNECT_HUB_CONTROLLER_IMAGE
