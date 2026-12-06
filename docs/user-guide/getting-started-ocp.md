@@ -379,6 +379,9 @@ A tenant is a consumer of DCH service. As a tenant admin, you can set up to cons
 oc new-project dch-tenant-a
 ```
 
+If this namespace already exists, reuse it and continue; do not delete an
+existing tenant's data just to repeat the walkthrough.
+
 Label the namespace as a DCH tenant. The dc-controller watches namespaces with this label and automatically creates the RoleBinding that lets the REST service manage connection secrets in this namespace:
 
 ```sh
@@ -614,7 +617,8 @@ Create dch-test-user SA:
 ```sh
 SA_NAME=dch-test-user
 
-oc create serviceaccount $SA_NAME -n $TENANT_NAMESPACE
+oc create serviceaccount "$SA_NAME" -n "$TENANT_NAMESPACE" \
+  --dry-run=client -o yaml | oc apply -f -
 oc apply -f - <<EOF
 apiVersion: v1
 kind: Secret
