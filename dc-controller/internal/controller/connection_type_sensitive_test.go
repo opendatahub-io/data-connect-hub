@@ -33,6 +33,7 @@ const (
 
 	testFieldAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
 	testFieldAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
+	testFieldAWSSessionToken    = "AWS_SESSION_TOKEN"
 	testFieldAWSS3Endpoint      = "AWS_S3_ENDPOINT"
 	testFieldAccessType         = "ACCESS_TYPE"
 	testFieldDockerConfigJSON   = ".dockerconfigjson"
@@ -41,13 +42,15 @@ const (
 // builtinSensitiveFields lists credential field names that must be marked
 // sensitive in every built-in connection type that defines them. URI is
 // included because connection URIs may embed passwords; .dockerconfigjson
-// embeds registry credentials, and CLIENT_KEY holds a TLS private key.
+// embeds registry credentials, CLIENT_KEY holds a TLS private key, and
+// AWS_SESSION_TOKEN is a temporary AWS credential.
 var builtinSensitiveFields = map[string]bool{
 	testFieldURI:                true,
 	testFieldPassword:           true,
 	testFieldToken:              true,
 	testFieldAPIKey:             true,
 	testFieldAWSSecretAccessKey: true,
+	testFieldAWSSessionToken:    true,
 	testFieldDockerConfigJSON:   true,
 	testFieldClientKey:          true,
 }
