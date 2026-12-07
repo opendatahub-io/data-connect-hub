@@ -375,6 +375,7 @@ pub async fn get_binary_data(
 
     let batch_stream = service
         .flight_client(flight.resource.internal_url.as_str())
+        .await
         .download_binary(&ctx.flight_context(), &id, &query.path)
         .await?;
 
@@ -412,6 +413,7 @@ pub async fn create_flight_service(
 
     let connectors = service
         .flight_client(&flight.internal_url)
+        .await
         .get_supported_connectors(&ctx.flight_context())
         .await?;
 
@@ -453,7 +455,9 @@ pub async fn delete_flight_service(
     parts: web::Path<String>,
 ) -> Result<HttpResponse, RestErrorResponse> {
     let id = parts.into_inner();
+    let flight = service.meta_store.get_flight_service(&id).await?;
     service.meta_store.delete_flight_service(&id).await?;
+    service.evict_flight_client(flight.resource.internal_url.as_str()).await;
     audit_data_connection_types(service.as_ref()).await?;
 
     Ok(HttpResponse::NoContent().finish())
@@ -467,6 +471,8 @@ pub async fn patch_flight_service(
     let id = id.into_inner();
     let patch = body.into_inner();
 
+    let current = service.meta_store.get_flight_service(&id).await?;
+
     let update_fn = Arc::new(move |service: FlightService| {
         let mut value = serde_json::to_value(&service)
             .map_err(|e| commons::api::errors::MetaStoreError::Serialization(e.to_string()))?;
@@ -476,7 +482,13 @@ pub async fn patch_flight_service(
         Ok(service)
     });
 
-    service.meta_store.update_flight_service(&id, update_fn).await?;
+    let updated = service.meta_store.update_flight_service(&id, update_fn).await?;
+
+    if updated.resource.internal_url != current.resource.internal_url {
+        service
+            .evict_flight_client(current.resource.internal_url.as_str())
+            .await;
+    }
 
     audit_data_connection_types(service.as_ref()).await?;
 
@@ -512,6 +524,7 @@ pub async fn test_credentials(
 
     service
         .flight_client(flight.resource.internal_url.as_str())
+        .await
         .test_credentials(&ctx.flight_context(), &body)
         .await
         .map_err(|e| ValidationError::ConnectionCheckFailed(e.message().to_string()))?;
@@ -797,8 +810,8 @@ mod tests {
         }
         async fn update_flight_service(
             &self,
-            _: &str,
-            _: std::sync::Arc<
+            id: &str,
+            update_fn: std::sync::Arc<
                 dyn Fn(
                         commons::api::flight_discovery::FlightService,
                     )
@@ -808,7 +821,9 @@ mod tests {
             >,
         ) -> Result<commons::api::flight_discovery::FlightServiceResource, commons::api::errors::MetaStoreError>
         {
-            unimplemented!()
+            let mut resource = self.get_flight_service(id).await?;
+            resource.resource = update_fn(resource.resource)?;
+            Ok(resource)
         }
         async fn delete_flight_service(&self, id: &str) -> Result<(), commons::api::errors::MetaStoreError> {
             if id == "fs-1" {
@@ -2209,7 +2224,8 @@ mod tests {
                 ))
                 .wrap(actix_web::middleware::from_fn(crate::rest::middleware::trace_request))
                 .route("/flights", web::post().to(create_flight_service))
-                .route("/flights/{id}", web::delete().to(delete_flight_service)),
+                .route("/flights/{id}", web::delete().to(delete_flight_service))
+                .route("/flights/{id}", web::patch().to(patch_flight_service)),
         );
     }
 
@@ -2281,6 +2297,48 @@ mod tests {
         let req = test::TestRequest::delete()
             .uri(&discovery_path("/flights/nonexistent"))
             .insert_header(("x-tenant-id", "test-tenant"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 404);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["code"], "not_found");
+    }
+
+    #[actix_web::test]
+    async fn test_patch_flight_service_returns_no_content() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::patch()
+            .uri(&discovery_path("/flights/fs-1"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({ "internal_url": "http://flight-updated:50051" }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 204);
+    }
+
+    #[actix_web::test]
+    async fn test_patch_flight_service_not_found() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::patch()
+            .uri(&discovery_path("/flights/nonexistent"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({ "internal_url": "http://flight-updated:50051" }))
             .to_request();
         let resp = test::call_service(&app, req).await;
 

@@ -102,6 +102,7 @@ pub async fn audit_data_connection(
 
     let result = api_service
         .flight_client(flight.resource.internal_url.as_str())
+        .await
         .check_data_connection(context, &connection_id)
         .await;
 
