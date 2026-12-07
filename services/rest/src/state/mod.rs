@@ -1,7 +1,7 @@
 pub mod audit;
 pub use audit::*;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::auth::RequestAuthorizer;
@@ -49,6 +49,9 @@ impl ApiService {
     /// are cached per endpoint so the gRPC channel (TCP+TLS handshake) is
     /// established once and reused across requests. Connect failures are not
     /// cached: the client connects lazily and retries on its next RPC.
+    /// Requests for an evicted endpoint receive a transient client that is
+    /// not cached, so a request that resolved the URL before the eviction
+    /// cannot restore the entry.
     pub async fn flight_client(&self, endpoint: &str) -> Arc<dyn FlightDataClient + Send + Sync> {
         self.flight_clients
             .get_or_create(endpoint, || {
@@ -61,46 +64,73 @@ impl ApiService {
             .await
     }
 
-    /// evict_flight_client drops the cached client for an endpoint so a
-    /// removed or re-homed flight service does not keep a stale channel.
+    /// evict_flight_client drops the cached client for an endpoint and
+    /// tombstones it so late requests cannot restore the entry.
     pub async fn evict_flight_client(&self, endpoint: &str) {
         self.flight_clients.evict(endpoint).await;
+    }
+
+    /// admit_flight_client clears an endpoint's eviction tombstone so a
+    /// (re-)registered flight service at that URL is cached again.
+    pub async fn admit_flight_client(&self, endpoint: &str) {
+        self.flight_clients.admit(endpoint).await;
     }
 }
 
 /// FlightClientCache reuses one FlightDataClient per flight endpoint so
 /// requests to the same service share a gRPC channel instead of paying a
-/// fresh TCP+TLS handshake on every request.
+/// fresh TCP+TLS handshake on every request. Evicted endpoints are
+/// tombstoned until admitted again by a registration at that URL.
 struct FlightClientCache {
-    clients: Mutex<HashMap<String, Arc<dyn FlightDataClient + Send + Sync>>>,
+    state: Mutex<CacheState>,
+}
+
+struct CacheState {
+    clients: HashMap<String, Arc<dyn FlightDataClient + Send + Sync>>,
+    tombstones: HashSet<String>,
 }
 
 impl FlightClientCache {
     fn new() -> Self {
         Self {
-            clients: Mutex::new(HashMap::new()),
+            state: Mutex::new(CacheState {
+                clients: HashMap::new(),
+                tombstones: HashSet::new(),
+            }),
         }
     }
 
     /// get_or_create returns the cached client for the endpoint, invoking
     /// `build` only on first use so cached hits skip endpoint configuration.
+    /// Tombstoned endpoints get a transient client that is not cached: the
+    /// request still completes, but the evicted entry stays out of the cache.
     async fn get_or_create(
         &self,
         endpoint: &str,
         build: impl FnOnce() -> Arc<dyn FlightDataClient + Send + Sync>,
     ) -> Arc<dyn FlightDataClient + Send + Sync> {
-        let mut clients = self.clients.lock().await;
-        if let Some(client) = clients.get(endpoint) {
+        let mut state = self.state.lock().await;
+        if let Some(client) = state.clients.get(endpoint) {
             return client.clone();
         }
         let client = build();
-        clients.insert(endpoint.to_string(), client.clone());
+        if !state.tombstones.contains(endpoint) {
+            state.clients.insert(endpoint.to_string(), client.clone());
+        }
         client
     }
 
-    /// evict removes the cached client for the endpoint, if present.
+    /// evict removes the cached client for the endpoint, if present, and
+    /// tombstones it so stale admissions cannot restore the entry.
     async fn evict(&self, endpoint: &str) {
-        self.clients.lock().await.remove(endpoint);
+        let mut state = self.state.lock().await;
+        state.clients.remove(endpoint);
+        state.tombstones.insert(endpoint.to_string());
+    }
+
+    /// admit clears an endpoint's tombstone so the URL can be cached again.
+    async fn admit(&self, endpoint: &str) {
+        self.state.lock().await.tombstones.remove(endpoint);
     }
 }
 
@@ -162,17 +192,69 @@ mod tests {
                 Arc::new(FlightClient::new("http://flight-a:50051".to_string(), None, None))
             })
             .await;
-        cache.get_or_create("http://flight-b:50051", || {
-            Arc::new(FlightClient::new("http://flight-b:50051".to_string(), None, None))
-        });
+        cache
+            .get_or_create("http://flight-b:50051", || {
+                Arc::new(FlightClient::new("http://flight-b:50051".to_string(), None, None))
+            })
+            .await;
+        let evicted = cache
+            .get_or_create("http://flight-b:50051", || {
+                Arc::new(FlightClient::new("http://flight-b:50051".to_string(), None, None))
+            })
+            .await;
         cache.evict("http://flight-b:50051").await;
         let still_cached = cache
             .get_or_create("http://flight-a:50051", || {
                 Arc::new(FlightClient::new("http://flight-a:50051".to_string(), None, None))
             })
             .await;
+        let rebuilt = cache
+            .get_or_create("http://flight-b:50051", || {
+                Arc::new(FlightClient::new("http://flight-b:50051".to_string(), None, None))
+            })
+            .await;
 
         assert!(Arc::ptr_eq(&kept, &still_cached));
+        assert!(!Arc::ptr_eq(&evicted, &rebuilt));
+    }
+
+    #[tokio::test]
+    async fn flight_client_cache_evicted_endpoint_is_not_restored() {
+        let cache = FlightClientCache::new();
+        let url = "http://flight:50051";
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let build = || -> Arc<dyn FlightDataClient + Send + Sync> {
+            builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Arc::new(FlightClient::new(url.to_string(), None, None))
+        };
+
+        cache.get_or_create(url, build).await;
+        cache.evict(url).await;
+        let transient = cache.get_or_create(url, build).await;
+        let transient_again = cache.get_or_create(url, build).await;
+
+        assert!(!Arc::ptr_eq(&transient, &transient_again));
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn flight_client_cache_admit_allows_caching_again() {
+        let cache = FlightClientCache::new();
+        let url = "http://flight:50051";
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let build = || -> Arc<dyn FlightDataClient + Send + Sync> {
+            builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Arc::new(FlightClient::new(url.to_string(), None, None))
+        };
+
+        cache.get_or_create(url, build).await;
+        cache.evict(url).await;
+        cache.admit(url).await;
+        let first = cache.get_or_create(url, build).await;
+        let second = cache.get_or_create(url, build).await;
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

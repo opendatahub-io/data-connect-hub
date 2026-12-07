@@ -446,6 +446,10 @@ pub async fn create_flight_service(
 
     let res = api_service.meta_store.create_flight_service(&flight).await?;
 
+    // A service is live at this URL now: clear any eviction tombstone left
+    // by an earlier removal so the client is cached again.
+    api_service.admit_flight_client(flight.internal_url.as_str()).await;
+
     audit_data_connection_types(api_service).await?;
     Ok(HttpResponse::Created().json(res))
 }
@@ -455,9 +459,10 @@ pub async fn delete_flight_service(
     parts: web::Path<String>,
 ) -> Result<HttpResponse, RestErrorResponse> {
     let id = parts.into_inner();
-    let flight = service.meta_store.get_flight_service(&id).await?;
-    service.meta_store.delete_flight_service(&id).await?;
-    service.evict_flight_client(flight.resource.internal_url.as_str()).await;
+    let deleted = service.meta_store.delete_flight_service(&id).await?;
+    service
+        .evict_flight_client(deleted.resource.internal_url.as_str())
+        .await;
     audit_data_connection_types(service.as_ref()).await?;
 
     Ok(HttpResponse::NoContent().finish())
@@ -471,24 +476,37 @@ pub async fn patch_flight_service(
     let id = id.into_inner();
     let patch = body.into_inner();
 
-    let current = service.meta_store.get_flight_service(&id).await?;
+    // update_fn runs inside the store transaction on the locked row, so the
+    // URL it records is the one this update actually replaces, even when a
+    // concurrent update changed it since this request started.
+    let replaced_url = Arc::new(std::sync::Mutex::new(None::<String>));
 
-    let update_fn = Arc::new(move |service: FlightService| {
-        let mut value = serde_json::to_value(&service)
-            .map_err(|e| commons::api::errors::MetaStoreError::Serialization(e.to_string()))?;
-        json_patch::merge(&mut value, &patch);
-        let service = serde_json::from_value(value)
-            .map_err(|e| commons::api::errors::MetaStoreError::Deserialization(e.to_string()))?;
-        Ok(service)
+    let update_fn = Arc::new({
+        let replaced_url = replaced_url.clone();
+        move |service: FlightService| {
+            *replaced_url.lock().unwrap() = Some(service.internal_url.clone());
+            let mut value = serde_json::to_value(&service)
+                .map_err(|e| commons::api::errors::MetaStoreError::Serialization(e.to_string()))?;
+            json_patch::merge(&mut value, &patch);
+            let service = serde_json::from_value(value)
+                .map_err(|e| commons::api::errors::MetaStoreError::Deserialization(e.to_string()))?;
+            Ok(service)
+        }
     });
 
     let updated = service.meta_store.update_flight_service(&id, update_fn).await?;
 
-    if updated.resource.internal_url != current.resource.internal_url {
-        service
-            .evict_flight_client(current.resource.internal_url.as_str())
-            .await;
+    let new_url = updated.resource.internal_url.as_str();
+    let replaced_url = replaced_url.lock().unwrap().take();
+    if let Some(old_url) = replaced_url
+        && old_url != new_url
+    {
+        service.evict_flight_client(old_url.as_str()).await;
     }
+    // The patched service is live at this URL: clear any tombstone so the
+    // client is cached again (covers re-homing back to a previously evicted
+    // URL).
+    service.admit_flight_client(new_url).await;
 
     audit_data_connection_types(service.as_ref()).await?;
 
@@ -825,14 +843,12 @@ mod tests {
             resource.resource = update_fn(resource.resource)?;
             Ok(resource)
         }
-        async fn delete_flight_service(&self, id: &str) -> Result<(), commons::api::errors::MetaStoreError> {
-            if id == "fs-1" {
-                Ok(())
-            } else {
-                Err(commons::api::errors::MetaStoreError::ResourceNotFound(format!(
-                    "flight service '{id}' not found"
-                )))
-            }
+        async fn delete_flight_service(
+            &self,
+            id: &str,
+        ) -> Result<commons::api::flight_discovery::FlightServiceResource, commons::api::errors::MetaStoreError>
+        {
+            self.get_flight_service(id).await
         }
     }
 
