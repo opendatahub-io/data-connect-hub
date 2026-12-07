@@ -85,15 +85,16 @@ var _ = Describe("DataConnectService Controller", func() {
 
 	reconciler := func() *DataConnectServiceReconciler {
 		return &DataConnectServiceReconciler{
-			Client:                k8sClient,
-			Scheme:                k8sClient.Scheme(),
-			ManifestsPath:         manifestsPath,
-			RestImage:             testRestImage,
-			FlightImage:           testFlightImage,
-			KubeRbacProxyImage:    "quay.io/opendatahub/odh-kube-rbac-proxy:odh-stable",
-			ControllerNamespace:   controllerNamespace,
-			GlobalNamespaceConfig: globalNamespaceConfig,
-			APIReader:             k8sClient,
+			Client:                   k8sClient,
+			Scheme:                   k8sClient.Scheme(),
+			ManifestsPath:            manifestsPath,
+			RestImage:                testRestImage,
+			FlightImage:              testFlightImage,
+			KubeRbacProxyImage:       "quay.io/opendatahub/odh-kube-rbac-proxy:odh-stable",
+			ControllerNamespace:      controllerNamespace,
+			ControllerServiceAccount: "test-controller",
+			GlobalNamespaceConfig:    globalNamespaceConfig,
+			APIReader:                k8sClient,
 		}
 	}
 

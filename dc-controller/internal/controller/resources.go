@@ -873,7 +873,17 @@ func (r *DataConnectServiceReconciler) applyResources(
 		err := r.Get(ctx, client.ObjectKeyFromObject(obj), existing)
 
 		if apierrors.IsNotFound(err) {
-			if err := r.Create(ctx, obj); err != nil {
+			var createErr error
+			if obj.GetKind() == kindClusterRole {
+				// Named apply, unlike collection POST, lets the API server check
+				// exact-name escalate for the operand's Secret-access roles.
+				createErr = r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller")) //nolint:staticcheck // Named SSA is required for name-restricted escalation on creation.
+			} else {
+				// SetControllerReference is checked above for every object before this branch.
+				// nosemgrep: go-kubernetes-client-no-owner-reference
+				createErr = r.Create(ctx, obj)
+			}
+			if err := createErr; err != nil {
 				if apierrors.IsAlreadyExists(err) {
 					continue
 				}
@@ -943,7 +953,7 @@ func specHash(obj *unstructured.Unstructured) string {
 func (r *DataConnectServiceReconciler) validateDatabaseSecret(ctx context.Context, namespace string) error {
 	secret := &corev1.Secret{}
 	key := client.ObjectKey{Name: nameDatabaseConfig, Namespace: namespace}
-	if err := r.Get(ctx, key, secret); err != nil {
+	if err := r.getSecret(ctx, key, secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return fmt.Errorf("secret %q not found in namespace %q — it must contain a secret-config.toml key", nameDatabaseConfig, namespace)
 		}
@@ -1246,7 +1256,7 @@ func (r *DataConnectServiceReconciler) computeDeploymentContentHash(
 				continue
 			}
 			var liveSecret corev1.Secret
-			if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &liveSecret); err != nil {
+			if err := r.getSecret(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &liveSecret); err != nil {
 				if apierrors.IsNotFound(err) {
 					continue
 				}
