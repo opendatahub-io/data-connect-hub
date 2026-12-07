@@ -612,6 +612,9 @@ func (r *DataConnectServiceReconciler) reconcileManifests(
 	cr *dchv1alpha1.DataConnectService,
 	platCfg *platformConfig,
 ) error {
+	if err := validateRestServiceConnectorSettings(cr.Spec.RestService); err != nil {
+		return err
+	}
 	manifestPath := filepath.Join(r.ManifestsPath, "base")
 	if r.openShiftMonitoringAvailable(ctx) {
 		manifestPath = filepath.Join(r.ManifestsPath, "overlays", "openshift")
