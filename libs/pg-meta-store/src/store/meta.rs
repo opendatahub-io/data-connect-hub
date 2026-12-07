@@ -1195,23 +1195,29 @@ impl FlightDiscoveryStore for PgMetaStore {
         Ok(existing)
     }
 
-    async fn delete_flight_service(&self, id: &str) -> Result<(), MetaStoreError> {
-        let result = sqlx::query("DELETE FROM flight_services WHERE data->'metadata'->>'id' = $1")
+    async fn delete_flight_service(&self, id: &str) -> Result<FlightServiceResource, MetaStoreError> {
+        let row = sqlx::query("DELETE FROM flight_services WHERE data->'metadata'->>'id' = $1 RETURNING data")
             .bind(id)
-            .execute(&self.pool)
+            .fetch_one(&self.pool)
             .await
-            .map_err(|e| {
-                error!("failed to delete flight service '{id}': {e}");
-                MetaStoreError::Query("failed to delete flight service".to_string())
+            .map_err(|e| match e {
+                sqlx::Error::RowNotFound => {
+                    MetaStoreError::ResourceNotFound(format!("flight service '{id}' not found"))
+                },
+                e => {
+                    error!("failed to delete flight service '{id}': {e}");
+                    MetaStoreError::Query("failed to delete flight service".to_string())
+                },
             })?;
 
-        if result.rows_affected() == 0 {
-            return Err(MetaStoreError::ResourceNotFound(format!(
-                "flight service '{id}' not found"
-            )));
-        }
-
-        Ok(())
+        let json_value: serde_json::Value = row.try_get("data").map_err(|e| {
+            error!("failed to read flight service column: {e}");
+            MetaStoreError::Query("failed to read flight service".to_string())
+        })?;
+        serde_json::from_value(json_value).map_err(|e| {
+            error!("failed to deserialize flight service: {e}");
+            MetaStoreError::Deserialization("failed to deserialize flight service".to_string())
+        })
     }
 }
 
