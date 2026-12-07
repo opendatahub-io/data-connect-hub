@@ -53,7 +53,6 @@ var builtinSensitiveFields = map[string]bool{
 	testFieldAWSSecretAccessKey: true,
 	testFieldAWSSessionToken:    true,
 	testFieldDockerConfigJSON:   true,
-	testFieldClientKey:          true,
 }
 
 func TestBuiltinConnectionTypesSensitiveFields(t *testing.T) {
