@@ -2858,6 +2858,7 @@ dependencies = [
  "test-support",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
