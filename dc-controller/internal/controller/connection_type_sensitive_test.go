@@ -25,10 +25,11 @@ import (
 
 // Credential field names used by the test fixtures and expectations.
 const (
-	testFieldURI      = "URI"
-	testFieldPassword = "PASSWORD"
-	testFieldToken    = "TOKEN"
-	testFieldAPIKey   = "API_KEY"
+	testFieldURI       = "URI"
+	testFieldPassword  = "PASSWORD"
+	testFieldToken     = "TOKEN"
+	testFieldAPIKey    = "API_KEY"
+	testFieldClientKey = "CLIENT_KEY"
 
 	testFieldAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
 	testFieldAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
@@ -48,6 +49,7 @@ var builtinSensitiveFields = map[string]bool{
 	testFieldPassword:           true,
 	testFieldToken:              true,
 	testFieldAPIKey:             true,
+	testFieldClientKey:          true,
 	testFieldAWSSecretAccessKey: true,
 	testFieldAWSSessionToken:    true,
 	testFieldClientKey:          true,

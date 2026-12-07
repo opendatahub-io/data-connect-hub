@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -92,9 +93,22 @@ var _ = Describe("Secret Watcher Controller", func() {
 			_ = k8sClient.Delete(ctx, secret)
 		}
 	}
+	BeforeEach(func() {
+		var ns corev1.Namespace
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: secretNamespace}, &ns)).To(Succeed())
+		if ns.Labels == nil {
+			ns.Labels = map[string]string{}
+		}
+		ns.Labels[labelTenantNamespace] = valueTrue
+		Expect(k8sClient.Update(ctx, &ns)).To(Succeed())
+	})
 
 	AfterEach(func() {
 		cleanup()
+		var ns corev1.Namespace
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: secretNamespace}, &ns)).To(Succeed())
+		delete(ns.Labels, labelTenantNamespace)
+		Expect(k8sClient.Update(ctx, &ns)).To(Succeed())
 	})
 
 	reconciler := func(mock *mockMigrationClient) *SecretWatcherReconciler {
@@ -340,7 +354,7 @@ var _ = Describe("Secret Watcher Controller", func() {
 		r := reconciler(mock)
 
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: secretKey})
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).To(MatchError("unexpected error"))
 
 		Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
 		Expect(secret.Annotations).NotTo(HaveKey(annotationDCHSynced))
