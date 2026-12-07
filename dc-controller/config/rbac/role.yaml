@@ -204,7 +204,8 @@ rules:
   - dch-rest-service-secret-access
   resources:
   - clusterroles
-  verbs:
+  # Exact-name Secret delegation; checked by generation and API authorization tests.
+  verbs: # nosemgrep: k8s-rbac-dangerous-verbs
   - bind
   - escalate
 - apiGroups:
@@ -213,7 +214,8 @@ rules:
   - dch-secret-export
   resources:
   - clusterroles
-  verbs:
+  # Exact-name Secret delegation; checked by generation and API authorization tests.
+  verbs: # nosemgrep: k8s-rbac-dangerous-verbs
   - escalate
 - apiGroups:
   - rbac.authorization.k8s.io
@@ -266,7 +268,8 @@ rules:
   - dch-controller-migration
   resources:
   - roles
-  verbs:
+  # Exact-name Secret delegation; checked by generation and API authorization tests.
+  verbs: # nosemgrep: k8s-rbac-dangerous-verbs
   - bind
   - delete
   - escalate

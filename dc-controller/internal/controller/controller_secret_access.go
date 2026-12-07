@@ -83,6 +83,9 @@ func (a controllerSecretAccess) ensure(ctx context.Context, namespace, name stri
 				// delegation without unscoped escalation. Do not force conflicts.
 				createErr = a.Client.Patch(ctx, obj, client.Apply, client.FieldOwner(controllerAccessFieldOwner)) //nolint:staticcheck // Named SSA is required for name-restricted escalation on creation.
 			} else {
+				// Tenant grants cannot be owned by a DCS in another namespace;
+				// managed labels and capability/application finalizers clean them up.
+				// nosemgrep: go-kubernetes-client-no-owner-reference
 				createErr = a.Client.Create(ctx, obj)
 			}
 			if createErr != nil {

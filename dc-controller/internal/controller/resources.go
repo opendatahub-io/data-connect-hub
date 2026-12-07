@@ -879,6 +879,8 @@ func (r *DataConnectServiceReconciler) applyResources(
 				// exact-name escalate for the operand's Secret-access roles.
 				createErr = r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller")) //nolint:staticcheck // Named SSA is required for name-restricted escalation on creation.
 			} else {
+				// SetControllerReference is checked above for every object before this branch.
+				// nosemgrep: go-kubernetes-client-no-owner-reference
 				createErr = r.Create(ctx, obj)
 			}
 			if err := createErr; err != nil {
