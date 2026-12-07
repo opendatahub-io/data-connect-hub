@@ -207,17 +207,17 @@ def metrics_from_pod(service_namespace: str) -> Callable[[str], str] | None:
                 "--namespace",
                 service_namespace,
                 f"--selector=app.kubernetes.io/name={service}",
-                "--output=jsonpath={.items[0].metadata.name}",
+                '--output=jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
             ],
             check=True,
             capture_output=True,
             text=True,
             timeout=10,
         )
-        service_name = service_result.stdout.strip()
-        if not service_name:
+        service_names = [name for name in service_result.stdout.splitlines() if name]
+        if len(service_names) != 1:
             pytest.fail(f"no {service} service found in {service_namespace!r} for metrics scraping")
-        return service_name
+        return service_names[0]
 
     def _scrape(service: str) -> str:
         service_name = _service_name(service)

@@ -102,6 +102,7 @@ DCH_TENANT_NEO4J_PASSWORD="${DCH_TENANT_NEO4J_PASSWORD:-dch_readonly}"
 
 # URI connector
 DCH_TENANT_URI_DEPLOY_SERVER="${DCH_TENANT_URI_DEPLOY_SERVER:-true}"
+DCH_E2E_ROLLOUT_RECREATE="${DCH_E2E_ROLLOUT_RECREATE:-false}"
 
 # The e2e user runs most tests and holds dch-read-write and dch-secret-export.
 E2E_SA_NAME="dch-e2e-user"
@@ -365,8 +366,10 @@ wait_for_tenant_bindings() {
             fi
             sleep 2
         done
-        subject=$(kubectl get rolebinding dch-rest-service-secret-access -n "$ns" -o jsonpath='{.subjects[0].name}')
-        subject_ns=$(kubectl get rolebinding dch-rest-service-secret-access -n "$ns" -o jsonpath='{.subjects[0].namespace}')
+        subject=$(kubectl get rolebinding dch-rest-service-secret-access -n "$ns" \
+            -o jsonpath='{range .subjects[*]}{.name}{"\n"}{end}')
+        subject_ns=$(kubectl get rolebinding dch-rest-service-secret-access -n "$ns" \
+            -o jsonpath='{range .subjects[*]}{.namespace}{"\n"}{end}')
         if [[ "$subject" != "$DCH_REST_SA" || "$subject_ns" != "$DCH_SERVICE_NAMESPACE" ]]; then
             echo "ERROR: tenant RoleBinding in '$ns' has unexpected subject ${subject_ns}/${subject}" >&2
             exit 1
@@ -643,6 +646,98 @@ setup_uri_server_and_secret() {
     E2E_URI_ENABLED="true"
 }
 
+configure_uri_policy() {
+    [[ "$E2E_URI_ENABLED" == "true" ]] || return 0
+
+    local uri="https://${URI_SERVER_NAME}.${DCH_TENANT_ID}.svc:8443"
+    local cr_name="${DCH_DCS_CR_NAME:-}"
+    if [[ -z "$cr_name" ]]; then
+        cr_name=$(kubectl get dataconnectservices.dataconnecthub.opendatahub.io \
+            -n "$DCH_SERVICE_NAMESPACE" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+            2>/dev/null | sed -n '1p') || true
+    fi
+    [[ -n "$cr_name" ]] || {
+        echo "ERROR: no DataConnectService found in '$DCH_SERVICE_NAMESPACE'" >&2
+        exit 1
+    }
+    echo "Configuring URI connector to allow only ${uri}"
+    local patch
+    patch=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${cr_name}" \
+        -n "$DCH_SERVICE_NAMESPACE" -o json |
+        "$VENV_PYTHON" -c '
+import json
+import sys
+
+resource = json.load(sys.stdin)
+flight_service = resource.setdefault("spec", {}).setdefault("flightService", {})
+connectors = flight_service.setdefault("connectors", [])
+for connector in connectors:
+    if connector.get("name") == "uri":
+        connector["enabled"] = True
+        connector["allowedOrigins"] = [sys.argv[1]]
+        connector["allowAllOrigins"] = False
+        break
+else:
+    connectors.append({
+        "name": "uri",
+        "enabled": True,
+        "allowedOrigins": [sys.argv[1]],
+        "allowAllOrigins": False,
+    })
+
+print(json.dumps({"spec": {"flightService": {"connectors": connectors}}}, separators=(",", ":")))
+' "$uri")
+    kubectl patch "dataconnectservices.dataconnecthub.opendatahub.io/${cr_name}" \
+        -n "$DCH_SERVICE_NAMESPACE" \
+        --type=merge \
+        -p "$patch" \
+        >/dev/null
+
+    local generation observed_generation flight_deployment
+    generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${cr_name}" \
+        -n "$DCH_SERVICE_NAMESPACE" -o jsonpath='{.metadata.generation}')
+    for _ in {1..150}; do
+        observed_generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${cr_name}" \
+            -n "$DCH_SERVICE_NAMESPACE" -o jsonpath='{.status.observedGeneration}' 2>/dev/null || true)
+        [[ "$observed_generation" == "$generation" ]] && break
+        sleep 2
+    done
+    if [[ "$observed_generation" != "$generation" ]]; then
+        echo "ERROR: DataConnectService ${cr_name} did not observe generation ${generation}" >&2
+        exit 1
+    fi
+
+    if [[ -n "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
+        flight_deployment=$(kubectl get service "$DCH_FLIGHT_SERVICE_NAME" \
+            -n "$DCH_SERVICE_NAMESPACE" -o jsonpath='{.metadata.name}' 2>/dev/null) || true
+    else
+        flight_deployment=$(kubectl get service -n "$DCH_SERVICE_NAMESPACE" \
+            -l app.kubernetes.io/name=flight-service \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+            2>/dev/null | sed -n '1p') || true
+    fi
+    [[ -n "$flight_deployment" ]] || {
+        echo "ERROR: no Flight Service Deployment found in '$DCH_SERVICE_NAMESPACE'" >&2
+        exit 1
+    }
+    if [[ "$DCH_E2E_ROLLOUT_RECREATE" == "true" ]]; then
+        kubectl patch deployment "$flight_deployment" \
+            -n "$DCH_SERVICE_NAMESPACE" \
+            --type=merge \
+            -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}' \
+            >/dev/null
+    fi
+    if ! kubectl rollout status "deployment/${flight_deployment}" \
+        -n "$DCH_SERVICE_NAMESPACE" --timeout=5m; then
+        echo "ERROR: Flight deployment ${flight_deployment} did not roll out after URI policy update" >&2
+        kubectl get deployment "$flight_deployment" -n "$DCH_SERVICE_NAMESPACE" -o wide >&2 || true
+        kubectl get pods -n "$DCH_SERVICE_NAMESPACE" \
+            -l app.kubernetes.io/part-of=data-connect-hub -o wide >&2 || true
+        exit 1
+    fi
+}
+
 # -------------------------------------------------------------------
 # Setup: seed test data
 # -------------------------------------------------------------------
@@ -868,12 +963,32 @@ echo "[1/11] Dependencies ready"
 kubectl cluster-info --request-timeout=10s >/dev/null 2>&1 || {
     echo "ERROR: cannot reach Kubernetes cluster" >&2; exit 1
 }
-kubectl get svc -n "$DCH_SERVICE_NAMESPACE" -l app.kubernetes.io/name=flight-service -o name >/dev/null 2>&1 || {
-    echo "ERROR: flight-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2; exit 1
-}
-kubectl get svc -n "$DCH_SERVICE_NAMESPACE" -l app.kubernetes.io/name=rest-service -o name >/dev/null 2>&1 || {
-    echo "ERROR: rest-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2; exit 1
-}
+if [[ -n "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
+    if ! flight_services=$(kubectl get svc "$DCH_FLIGHT_SERVICE_NAME" \
+        -n "$DCH_SERVICE_NAMESPACE" -o name 2>/dev/null); then
+        echo "ERROR: failed to query flight-service '$DCH_FLIGHT_SERVICE_NAME' in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+        exit 1
+    fi
+else
+    if ! flight_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
+        -l app.kubernetes.io/name=flight-service -o name 2>/dev/null); then
+        echo "ERROR: failed to query flight-service in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+        exit 1
+    fi
+fi
+if [[ -z "$flight_services" ]]; then
+    echo "ERROR: flight-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+    exit 1
+fi
+if ! rest_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
+    -l app.kubernetes.io/name=rest-service -o name 2>/dev/null); then
+    echo "ERROR: failed to query rest-service in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+    exit 1
+fi
+if [[ -z "$rest_services" ]]; then
+    echo "ERROR: rest-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+    exit 1
+fi
 
 # 3. K8s setup
 setup_namespaces
@@ -900,6 +1015,7 @@ setup_es_basic_secret
 setup_es_apikey_secret
 setup_neo4j_secret
 setup_uri_server_and_secret
+configure_uri_policy
 setup_service_rbac
 
 SECRETS_MSG=""

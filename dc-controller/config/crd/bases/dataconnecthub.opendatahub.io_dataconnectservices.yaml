@@ -86,6 +86,22 @@ spec:
                     items:
                       description: ConnectorConfig configures an individual data connector.
                       properties:
+                        allowAllOrigins:
+                          description: |-
+                            allowAllOrigins permits the URI connector to contact any HTTP(S) origin.
+                            This is an administrator-only escape hatch and is mutually exclusive with
+                            allowedOrigins. This field is only used when name is "uri" under flightService.
+                          type: boolean
+                        allowedOrigins:
+                          description: |-
+                            allowedOrigins lists exact HTTP(S) origins that the URI connector may
+                            contact. An empty list denies all URI connector requests by default.
+                            This field is only used when name is "uri" under flightService.
+                          items:
+                            maxLength: 2048
+                            type: string
+                          maxItems: 100
+                          type: array
                         connectionTimeout:
                           description: |-
                             connectionTimeout is the maximum duration to wait when establishing
@@ -2528,6 +2544,22 @@ spec:
                     items:
                       description: ConnectorConfig configures an individual data connector.
                       properties:
+                        allowAllOrigins:
+                          description: |-
+                            allowAllOrigins permits the URI connector to contact any HTTP(S) origin.
+                            This is an administrator-only escape hatch and is mutually exclusive with
+                            allowedOrigins. This field is only used when name is "uri" under flightService.
+                          type: boolean
+                        allowedOrigins:
+                          description: |-
+                            allowedOrigins lists exact HTTP(S) origins that the URI connector may
+                            contact. An empty list denies all URI connector requests by default.
+                            This field is only used when name is "uri" under flightService.
+                          items:
+                            maxLength: 2048
+                            type: string
+                          maxItems: 100
+                          type: array
                         connectionTimeout:
                           description: |-
                             connectionTimeout is the maximum duration to wait when establishing
