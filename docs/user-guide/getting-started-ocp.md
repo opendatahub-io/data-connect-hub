@@ -193,12 +193,12 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
 
 * Create a client certificate signed by the CloudNativePG CA. The client certificate’s common name must be exactly `dch`, because PostgreSQL uses that value as the database user name:
   ```sh
-  openssl req -newkey rsa:3072 -nodes \
+  openssl req -newkey rsa:3072 -sha256 -nodes \
     -keyout client.key \
     -out client.csr \
     -subj "/CN=dch"
 
-  openssl x509 -req -in client.csr \
+  openssl x509 -req -sha256 -in client.csr \
     -CA /tmp/cnpg-ca.crt \
     -CAkey /tmp/cnpg-ca.key \
     -CAcreateserial \
@@ -206,6 +206,12 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
     -days 365 \
     -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
   ```
+
+  Specify `-sha256` explicitly for client certificates, including tenant
+  certificates below. macOS LibreSSL can otherwise default to SHA-1 when signing
+  with an EC CA. PostgreSQL can reject that certificate with
+  `CA signature digest algorithm too weak`, even when its key matches and a
+  basic CA verification succeeds. Do not weaken TLS verification to work around it.
 
 * Create the REST database secret with the CloudNativePG CA, client certificate, and client key. The PostgreSQL URL has no password and names the three mounted certificate files:
   ```sh
@@ -513,12 +519,12 @@ oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
 oc get secret dch-tenant-postgres-ca -n "$TENANT_NAMESPACE" \
   -o jsonpath='{.data.ca\.key}' | base64 -d > "$CERT_DIR/ca.key"
 
-openssl req -newkey rsa:3072 -nodes \
+openssl req -newkey rsa:3072 -sha256 -nodes \
   -keyout "$CERT_DIR/client.key" \
   -out "$CERT_DIR/client.csr" \
   -subj "/CN=tenant_a"
 
-openssl x509 -req -in "$CERT_DIR/client.csr" \
+openssl x509 -req -sha256 -in "$CERT_DIR/client.csr" \
   -CA "$CERT_DIR/ca.crt" \
   -CAkey "$CERT_DIR/ca.key" \
   -CAcreateserial \
