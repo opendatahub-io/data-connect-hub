@@ -42,7 +42,8 @@ const (
 // builtinSensitiveFields lists credential field names that must be marked
 // sensitive in every built-in connection type that defines them. URI is
 // included because connection URIs may embed passwords; .dockerconfigjson
-// embeds registry credentials.
+// embeds registry credentials, CLIENT_KEY holds a TLS private key, and
+// AWS_SESSION_TOKEN is a temporary AWS credential.
 var builtinSensitiveFields = map[string]bool{
 	testFieldURI:                true,
 	testFieldPassword:           true,
@@ -52,6 +53,7 @@ var builtinSensitiveFields = map[string]bool{
 	testFieldAWSSecretAccessKey: true,
 	testFieldAWSSessionToken:    true,
 	testFieldDockerConfigJSON:   true,
+	testFieldClientKey:          true,
 }
 
 func TestBuiltinConnectionTypesSensitiveFields(t *testing.T) {
