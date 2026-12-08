@@ -39,6 +39,8 @@ EXPECTED_CREDENTIAL_FIELDS = {
     "Milvus": {"URI", "TOKEN", "DATABASE", "CA_CERT"},
     "Neo4j": {"URI", "USERNAME", "PASSWORD", "DATABASE", "CA_CERT"},
     "OCI": {"ACCESS_TYPE", ".dockerconfigjson", "OCI_HOST"},
+    "PGVector": {"URI", "CA_CERT", "CLIENT_CERT", "CLIENT_KEY"},
+    "Postgres": {"URI", "CA_CERT", "CLIENT_CERT", "CLIENT_KEY"},
     "S3": {
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
@@ -46,13 +48,23 @@ EXPECTED_CREDENTIAL_FIELDS = {
         "AWS_S3_ENDPOINT",
         "AWS_DEFAULT_REGION",
         "AWS_S3_CA_CERT",
+        "AWS_SESSION_TOKEN",
     },
 }
 
 # Credential fields that must be marked sensitive in every OOB type that has them.
 # URI is included because connection URIs may embed passwords; .dockerconfigjson
 # embeds registry credentials.
-SENSITIVE_CREDENTIAL_FIELDS = {"URI", "PASSWORD", "TOKEN", "API_KEY", "AWS_SECRET_ACCESS_KEY", ".dockerconfigjson"}
+SENSITIVE_CREDENTIAL_FIELDS = {
+    "URI",
+    "PASSWORD",
+    "TOKEN",
+    "API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    ".dockerconfigjson",
+    "CLIENT_KEY",
+}
 
 
 class TestRestConnectionType:
@@ -111,7 +123,9 @@ class TestRestConnectionType:
             description="e2e crud test type",
             credentials_fields=[
                 CredentialField(name="URI", label="URI", required=True, type="string", sensitive=True),
-                CredentialField(name="CA_CERT", label="CA Certificate", required=False, type="string"),
+                CredentialField(name="CA_CERT", label="CA Certificate", required=True, type="string"),
+                CredentialField(name="CLIENT_CERT", label="Client Certificate", required=False, type="string"),
+                CredentialField(name="CLIENT_KEY", label="Client Key", required=False, type="string", sensitive=True),
             ],
         )
 
@@ -123,7 +137,12 @@ class TestRestConnectionType:
         assert fetched.provider == "postgres"
         assert fetched.description == "e2e crud test type"
         sensitive = {f.name: f.sensitive for f in fetched.credentials_fields}
-        assert sensitive == {"URI": True, "CA_CERT": False}
+        assert sensitive == {
+            "URI": True,
+            "CA_CERT": False,
+            "CLIENT_CERT": False,
+            "CLIENT_KEY": True,
+        }
 
     def test_delete(self, rest_client: DataConnectClient, create_connection_type) -> None:
         ct = create_connection_type(provider="postgres")

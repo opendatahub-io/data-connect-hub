@@ -9,29 +9,29 @@ pub(crate) fn map_meta_store_error(e: MetaStoreError) -> Status {
         MetaStoreError::InvalidRequest(msg) => Status::invalid_argument(msg),
         MetaStoreError::Validation(msg) => Status::invalid_argument(msg),
         MetaStoreError::UnprocessableEntity(msg) => Status::invalid_argument(msg),
-        e @ MetaStoreError::Connection(_) => {
-            tracing::error!(error = %e, "metadata store connection failed");
+        MetaStoreError::Connection(_) => {
+            tracing::error!(error_kind = "connection", "metadata store connection failed");
             Status::unavailable("metadata service unavailable")
         },
-        e @ MetaStoreError::Config(_) => {
-            tracing::error!(error = %e, "metadata store config error");
+        MetaStoreError::Config(_) => {
+            tracing::error!(error_kind = "configuration", "metadata store config error");
             Status::internal("metadata service configuration error")
         },
-        e @ MetaStoreError::Query(_) => {
-            tracing::error!(error = %e, "metadata store query failed");
+        MetaStoreError::Query(_) => {
+            tracing::error!(error_kind = "query", "metadata store query failed");
             Status::internal("metadata query error")
         },
-        e @ MetaStoreError::Conflict(_) => {
-            tracing::warn!(error = %e, "metadata store conflict");
+        MetaStoreError::Conflict(_) => {
+            tracing::warn!(error_kind = "conflict", "metadata store conflict");
             Status::already_exists("resource already exists")
         },
-        e @ MetaStoreError::Serialization(_) => {
-            tracing::error!(error = %e, "metadata serialization failed");
+        MetaStoreError::Serialization(_) => {
+            tracing::error!(error_kind = "serialization", "metadata serialization failed");
             Status::internal("metadata serialization error")
         },
-        e @ MetaStoreError::Deserialization(_) => {
-            tracing::error!(error = %e, "metadata deserialization failed");
-            Status::internal("metadata deserialization error; see service logs for details")
+        MetaStoreError::Deserialization(_) => {
+            tracing::error!(error_kind = "deserialization", "metadata deserialization failed");
+            Status::internal("metadata deserialization error")
         },
     }
 }
@@ -40,30 +40,40 @@ pub(crate) fn map_connector_error(e: ConnectorError) -> Status {
     match e {
         ConnectorError::InvalidRequest(msg) => Status::invalid_argument(msg),
         ConnectorError::NoDataError => Status::not_found("no data found"),
-        e @ ConnectorError::ConnectionError(_) => {
-            tracing::error!(error = %e, "connector connection failed");
-            Status::unavailable(format!("data source connection failed: {}", e.message()))
+        ConnectorError::HostRestriction(_) => {
+            tracing::warn!(
+                error_kind = "host_restriction",
+                "connector host restriction policy rejected destination"
+            );
+            Status::unavailable("data source connection failed due to host restriction policy")
         },
-        e @ ConnectorError::SQLError(_) => {
-            tracing::error!(error = %e, "connector SQL error");
-            Status::internal(format!("query execution failed: {}", e.message()))
+        ConnectorError::ConnectionError(_) => {
+            tracing::error!(error_kind = "connection", "connector connection failed");
+            Status::unavailable("data source connection failed")
         },
-        e @ ConnectorError::ConfigError(_) => {
-            tracing::error!(error = %e, "connector config error");
-            Status::internal(format!("connector configuration error: {}", e.message()))
+        ConnectorError::SQLError(_) => {
+            tracing::error!(error_kind = "sql", "connector SQL error");
+            Status::internal("query execution failed")
         },
-        e @ ConnectorError::IOError(_) => {
-            tracing::error!(error = %e, "connector IO error");
+        ConnectorError::ConfigError(_) => {
+            tracing::error!(error_kind = "configuration", "connector config error");
+            Status::internal("connector configuration error")
+        },
+        ConnectorError::IOError(_) => {
+            tracing::error!(error_kind = "io", "connector IO error");
             Status::internal("data source IO error")
         },
         ConnectorError::NotFound(msg) => Status::not_found(msg),
-        e @ ConnectorError::UnsupportedOperation(_) => {
-            tracing::error!(error = %e, "connector unsupported operation");
+        ConnectorError::UnsupportedOperation(_) => {
+            tracing::error!(error_kind = "unsupported", "connector unsupported operation");
             Status::unimplemented("unsupported operation")
         },
-        e @ ConnectorError::ResponseTooLarge(_) => {
-            tracing::warn!(error = %e, "connector response exceeds the binary download limit");
-            let mut status = Status::resource_exhausted(format!("binary download limit exceeded: {}", e.message()));
+        ConnectorError::ResponseTooLarge(_) => {
+            tracing::warn!(
+                error_kind = "response_too_large",
+                "connector response exceeds the binary download limit"
+            );
+            let mut status = Status::resource_exhausted("binary download limit exceeded");
             status
                 .metadata_mut()
                 .insert(X_DCH_ERROR, MetadataValue::from_static(DCH_ERROR_RESPONSE_TOO_LARGE));
@@ -82,10 +92,38 @@ mod tests {
             "'data/model.bin' is 21 bytes, exceeding the binary download limit of 10 bytes".to_string(),
         ));
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-        assert!(status.message().contains("binary download limit of 10 bytes"));
+        assert_eq!(status.message(), "binary download limit exceeded");
         assert_eq!(
             status.metadata().get(X_DCH_ERROR).and_then(|value| value.to_str().ok()),
             Some(DCH_ERROR_RESPONSE_TOO_LARGE)
         );
+    }
+
+    #[test]
+    fn host_restriction_maps_to_sanitized_unavailable_error() {
+        let status = map_connector_error(ConnectorError::HostRestriction(
+            "URI origin is not in allowed_origins".to_string(),
+        ));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            status.message(),
+            "data source connection failed due to host restriction policy"
+        );
+    }
+
+    #[test]
+    fn connector_internal_details_are_not_returned() {
+        let cases = [
+            ConnectorError::ConnectionError("postgres://user:secret@db.internal".to_string()),
+            ConnectorError::HostRestriction("https://internal.example".to_string()),
+            ConnectorError::SQLError("password=secret host=db.internal".to_string()),
+            ConnectorError::ConfigError("credential secret".to_string()),
+        ];
+
+        for error in cases {
+            let status = map_connector_error(error);
+            assert!(!status.message().contains("secret"));
+            assert!(!status.message().contains("db.internal"));
+        }
     }
 }

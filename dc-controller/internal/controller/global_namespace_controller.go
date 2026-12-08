@@ -69,26 +69,33 @@ type GlobalNamespaceReconciler struct {
 	// RoleBindings reads the RoleBindings this controller manages. Set up
 	// by SetupWithManager as a cache limited to managed bindings.
 	RoleBindings client.Reader
+	APIReader    client.Reader
 }
 
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=services.platform.opendatahub.io,resources=auths,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,resourceNames=dch-global-read;dch-global-read-write;dch-global-rest-service-secret-access;dch-global-flight-service-secret-access,verbs=update;patch;delete
-// No `bind` on the referenced ClusterRoles: the controller already holds
-// every rule they grant (see the RBAC markers on DataConnectServiceReconciler),
-// which satisfies RBAC escalation prevention for these RoleBindings.
+// The referenced Secret ClusterRoles use named bind delegation on
+// DataConnectServiceReconciler, not direct cluster-wide Secret permissions.
 
 func (r *GlobalNamespaceReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	capabilityCleanupFence.RLock()
+	defer capabilityCleanupFence.RUnlock()
 	log := logf.FromContext(ctx)
 
-	var services dchv1alpha1.DataConnectServiceList
-	if err := r.List(ctx, &services); err != nil {
-		return ctrl.Result{}, fmt.Errorf("listing DataConnectService: %w", err)
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
 	}
-	active := slices.DeleteFunc(slices.Clone(services.Items), func(cr dchv1alpha1.DataConnectService) bool {
-		return !cr.DeletionTimestamp.IsZero()
-	})
+	service, found, err := firstDataConnectService(ctx, reader)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	var active []dchv1alpha1.DataConnectService
+	if found {
+		active = append(active, *service)
+	}
 	if len(active) == 0 {
 		// Nothing to serve. RoleBindings cannot carry an owner reference to
 		// the namespaced DataConnectService because they live in other

@@ -55,14 +55,15 @@ class TestDisabledConnector:
         )
         assert updated_connection.name == f"e2e-updated-disabled-{disabled_connector}-connection"
 
-        connector_error = f"no connector registered for provider '{disabled_connector}'"
         with pytest.raises(DCHQueryError) as tabular_error:
             dch_client.read(json.dumps({"path": "/api/cities.json"}), connection.id)
-        assert connector_error in str(tabular_error.value)
+        assert "connector configuration error" in str(tabular_error.value)
+        assert disabled_connector not in str(tabular_error.value)
 
         with pytest.raises(DCHServerError) as binary_error:
             b"".join(rest_client.download_binary(connection.id, "api/binary.dat"))
         assert binary_error.value.status_code == 500
         error_body = json.loads(binary_error.value.body)
         assert error_body["code"] == "flight_service_error"
-        assert error_body["message"] == f"connector configuration error: {connector_error}"
+        assert error_body["message"] == "The Flight service request failed"
+        assert disabled_connector not in error_body["message"]

@@ -73,6 +73,57 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+# FIPS boundary: every cryptographic operation must be served by the system
+# OpenSSL library context (ossl, rustls-ossl, native-tls) so that on a
+# FIPS-mode host it runs inside the validated module. The crates below
+# implement cryptography in pure Rust or bind a non-OpenSSL library: they
+# compile and pass tests while silently bypassing that boundary, so a build
+# failure is the only automatic signal.
+#
+# `wrappers` scope pre-existing transitive uses that are tracked FIPS debt
+# (sqlx SCRAM/legacy database authentication, reqsign/opendal request
+# signing and checksums, test-only certificate generation); any new
+# dependent fails the check. This is a name-based tripwire, not a proof: it
+# cannot see vendored crypto inside other crates, std hashers (DefaultHasher),
+# RNG crates (rand, rand_chacha, getrandom; OS entropy is acceptable and
+# ossl::rand covers the TLS path), or crates not yet listed here, so review
+# remains part of the boundary.
+deny = [
+    # Hashes and MACs
+    { crate = "sha1", wrappers = ["reqsign-aws-core", "reqsign-core"], reason = "pure Rust; allowed only inside reqsign AWS signing (tracked FIPS debt)" },
+    { crate = "sha2", wrappers = ["sqlx-core", "sqlx-postgres", "sqlx-macros-core", "reqsign-core"], reason = "pure Rust; allowed only inside sqlx SCRAM and reqsign signing (tracked FIPS debt)" },
+    { crate = "sha3", reason = "pure Rust; use ossl::digest" },
+    { crate = "md-5", wrappers = ["sqlx-postgres", "opendal-core", "opendal-service-s3"], reason = "pure Rust; allowed only inside sqlx legacy auth and opendal checksums (tracked FIPS debt)" },
+    { crate = "md5", reason = "pure Rust; use ossl::digest" },
+    { crate = "blake2", reason = "pure Rust; use ossl::digest" },
+    { crate = "blake3", reason = "pure Rust; use ossl::digest" },
+    { crate = "ripemd", reason = "pure Rust; use ossl::digest" },
+    { crate = "hmac", wrappers = ["hkdf", "sqlx-postgres", "reqsign-core"], reason = "pure Rust; allowed only inside sqlx SCRAM (directly and via hkdf) and reqsign signing (tracked FIPS debt)" },
+    { crate = "hkdf", wrappers = ["sqlx-postgres"], reason = "pure Rust; allowed only inside sqlx SCRAM (tracked FIPS debt)" },
+    # Block ciphers and AEADs
+    { crate = "aes", reason = "pure Rust; use ossl::cipher" },
+    { crate = "aes-gcm", reason = "pure Rust; use ossl::cipher" },
+    { crate = "chacha20", reason = "pure Rust; use ossl::cipher" },
+    { crate = "chacha20poly1305", reason = "pure Rust; use ossl::cipher" },
+    # Public-key signatures and key exchange
+    { crate = "rsa", reason = "pure Rust; use ossl::pkey" },
+    { crate = "dsa", reason = "pure Rust; use ossl::pkey" },
+    { crate = "ecdsa", reason = "pure Rust; use ossl::pkey" },
+    { crate = "p256", reason = "pure Rust; use ossl::pkey" },
+    { crate = "p384", reason = "pure Rust; use ossl::pkey" },
+    { crate = "p521", reason = "pure Rust; use ossl::pkey" },
+    { crate = "k256", reason = "pure Rust; use ossl::pkey" },
+    { crate = "ed25519-dalek", reason = "pure Rust; use ossl::pkey" },
+    { crate = "curve25519-dalek", reason = "pure Rust; use ossl::pkey" },
+    { crate = "x25519-dalek", reason = "pure Rust; use ossl::derive" },
+    # Non-OpenSSL crypto backends
+    { crate = "ring", wrappers = ["rcgen", "rustls", "rustls-webpki"], reason = "BoringSSL-derived, not the system OpenSSL; allowed only for rcgen test certificates and the rustls provider feature that test-support enables (test-only, never in service binaries)" },
+    { crate = "aws-lc-rs", reason = "AWS-LC, not the system OpenSSL" },
+    { crate = "aws-lc-sys", reason = "AWS-LC, not the system OpenSSL" },
+    { crate = "sodiumoxide", reason = "libsodium, not the system OpenSSL" },
+    { crate = "libsodium-sys", reason = "libsodium, not the system OpenSSL" },
+    { crate = "orion", reason = "pure Rust" },
+]
 
 [sources]
 unknown-registry = "deny"
@@ -84,4 +135,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/loicmarchal/kryoptic",
     "https://github.com/praxis-proxy/sqlx",
+    # Fork of neo4j-labs/neo4rs making the rustls ring feature optional.
+    "https://github.com/opendatahub-io/neo4rs",
 ]

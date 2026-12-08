@@ -11,6 +11,10 @@ by run-e2e.sh into .env and loaded at the top of this file.
     DCH_INSECURE           Skip TLS verify           (default: false)
     DCH_CA_CERT            CA cert path              (optional)
     DCH_PG_SECRET          K8s secret name for PG    (set by run-e2e.sh, enables query tests)
+    DCH_TENANT_PG_URL          Raw PostgreSQL URI used by inline-credential tests
+    DCH_TENANT_PG_CA_CERT      PostgreSQL CA certificate path
+    DCH_TENANT_PG_CLIENT_CERT  PostgreSQL client certificate path
+    DCH_TENANT_PG_CLIENT_KEY   PostgreSQL client key path
     DCH_GLOBAL_NAMESPACE   Namespace the global namespace tests label as global
                            (set by run-e2e.sh when the platform Auth CR exists)
 """
@@ -203,17 +207,17 @@ def metrics_from_pod(service_namespace: str) -> Callable[[str], str] | None:
                 "--namespace",
                 service_namespace,
                 f"--selector=app.kubernetes.io/name={service}",
-                "--output=jsonpath={.items[0].metadata.name}",
+                '--output=jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
             ],
             check=True,
             capture_output=True,
             text=True,
             timeout=10,
         )
-        service_name = service_result.stdout.strip()
-        if not service_name:
+        service_names = [name for name in service_result.stdout.splitlines() if name]
+        if len(service_names) != 1:
             pytest.fail(f"no {service} service found in {service_namespace!r} for metrics scraping")
-        return service_name
+        return service_names[0]
 
     def _scrape(service: str) -> str:
         service_name = _service_name(service)
@@ -461,6 +465,50 @@ def s3_binary_path() -> str | None:
 @pytest.fixture(scope="session")
 def milvus_secret() -> str | None:
     return os.environ.get("DCH_MILVUS_SECRET") or None
+
+
+@pytest.fixture(scope="session")
+def milvus_fips_e2e(service_namespace: str) -> bool:
+    """Verify Flight has strict FIPS enforcement before the Milvus FIPS test."""
+
+    if os.environ.get("DCH_FIPS_MILVUS_E2E", "").lower() not in ("1", "true", "yes"):
+        return False
+    if not service_namespace:
+        pytest.fail("DCH_SERVICE_NAMESPACE is required for the Milvus FIPS E2E test")
+
+    result = subprocess.run(
+        [
+            "kubectl",
+            "get",
+            "deployments",
+            "--namespace",
+            service_namespace,
+            "--selector=app.kubernetes.io/name=flight-service",
+            "--output=json",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    deployments = json.loads(result.stdout).get("items", [])
+    if len(deployments) != 1:
+        pytest.fail(f"expected exactly one Flight deployment in {service_namespace!r}, found {len(deployments)}")
+
+    containers = deployments[0].get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+    flight_containers = [container for container in containers if container.get("name") == "flight-server"]
+    if len(flight_containers) != 1:
+        pytest.fail("expected exactly one flight-server container in the Flight deployment")
+
+    environment = {
+        entry.get("name"): entry.get("value")
+        for entry in flight_containers[0].get("env", [])
+        if isinstance(entry, dict)
+    }
+    if environment.get("DCH_REQUIRE_FIPS") not in ("1", "true", "yes", "on"):
+        pytest.fail("Flight must be configured with DCH_REQUIRE_FIPS=1 for the Milvus FIPS E2E test")
+
+    return True
 
 
 @pytest.fixture(scope="session")

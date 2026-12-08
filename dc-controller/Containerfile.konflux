@@ -22,6 +22,9 @@ RUN if [ -f /cachi2/cachi2.env ]; then . /cachi2/cachi2.env; fi && \
 FROM ${RUNTIME_BASE_IMAGE}
 WORKDIR /
 
+# Leave headroom for memory outside the Go runtime under the 1Gi deployment limit.
+ENV GOMEMLIMIT=768MiB
+
 COPY --from=builder --chown=root:root --chmod=0555 /workspace/manager .
 COPY config/ /manifests/
 

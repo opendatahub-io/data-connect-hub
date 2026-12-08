@@ -98,7 +98,10 @@ type TenantNamespaceReconciler struct {
 	// can lag behind a DataConnectService deletion; APIReader provides the
 	// authoritative reads that keep a binding from outliving the service
 	// it grants for.
-	APIReader client.Reader
+	APIReader                client.Reader
+	ControllerNamespace      string
+	ControllerServiceAccount string
+	Migration                *SecretWatcherReconciler
 }
 
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
@@ -109,6 +112,8 @@ type TenantNamespaceReconciler struct {
 // Reconcile ensures the tenant-local RoleBinding matches the namespace's
 // tenant label and the live DataConnectService instance.
 func (r *TenantNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	capabilityCleanupFence.RLock()
+	defer capabilityCleanupFence.RUnlock()
 	var ns corev1.Namespace
 	if err := r.Get(ctx, client.ObjectKey{Name: req.Name}, &ns); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -117,7 +122,11 @@ func (r *TenantNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	cr, found, err := firstDataConnectService(ctx, r.Client)
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	cr, found, err := firstDataConnectService(ctx, reader)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -127,13 +136,56 @@ func (r *TenantNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// from a stale cache can create one after the finalizer's
 		// uninstall sweep has finished, and the DataConnectService delete
 		// event requeues every tenant namespace to run this cleanup.
-		return ctrl.Result{}, r.removeRoleBinding(ctx, ns.Name)
+		if err := r.removeRoleBinding(ctx, ns.Name); err != nil {
+			return ctrl.Result{}, err
+		}
+		if disabled, err := capabilityDisabled(ctx, reader); err != nil || disabled {
+			return ctrl.Result{}, err
+		}
+		// An application finalizer/capability cleanup still needs its migration
+		// grants to clear annotations. That cleanup owns their final removal.
+		selection, err := selectDataConnectService(ctx, reader)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if selection.Service != nil {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, r.migrationAccess().remove(ctx, ns.Name, migrationRoleName)
 	}
 
 	if !isTenantNamespace(&ns) {
-		return ctrl.Result{}, r.removeRoleBinding(ctx, ns.Name)
+		if err := r.removeRoleBinding(ctx, ns.Name); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.migrationAccess().remove(ctx, ns.Name, migrationRoleName)
 	}
-	return ctrl.Result{}, r.ensureRoleBinding(ctx, cr, &ns)
+	if err := r.ensureRoleBinding(ctx, cr, &ns); err != nil {
+		return ctrl.Result{}, err
+	}
+	if r.Migration == nil {
+		return ctrl.Result{}, nil
+	}
+	if err := r.migrationAccess().ensure(ctx, ns.Name, migrationRoleName, migrationSecretVerbs()); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Recheck authoritative intent before any Secret read. The shared fence
+	// keeps capability cleanup from removing grants during the scan.
+	if _, active, err := firstDataConnectService(ctx, reader); err != nil || !active {
+		return ctrl.Result{}, err
+	}
+	if err := r.Migration.Scan(ctx, ns.Name); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: migrationScanInterval}, nil
+}
+
+func (r *TenantNamespaceReconciler) migrationAccess() controllerSecretAccess {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	return controllerSecretAccess{Client: r.Client, Reader: reader, Namespace: r.ControllerNamespace, ServiceAccount: r.ControllerServiceAccount}
 }
 
 // ensureRoleBinding creates or repairs the secret-access RoleBinding in the
@@ -289,7 +341,11 @@ func (r *DataConnectServiceReconciler) deleteTenantRoleBindings(ctx context.Cont
 	log := logf.FromContext(ctx)
 
 	var bindings rbacv1.RoleBindingList
-	if err := r.APIReader.List(ctx, &bindings, client.MatchingLabels{labelManagedBy: managedByDCHService}); err != nil {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.List(ctx, &bindings, client.MatchingLabels{labelManagedBy: managedByDCHService}); err != nil {
 		return fmt.Errorf("listing DCH RoleBindings for cleanup: %w", err)
 	}
 
@@ -307,21 +363,19 @@ func (r *DataConnectServiceReconciler) deleteTenantRoleBindings(ctx context.Cont
 	return cleanupErr
 }
 
-// firstDataConnectService returns the first DataConnectService that is not
+// firstDataConnectService returns the selected DataConnectService unless it is
 // being deleted. DCH runs one service instance per cluster; the tenant
 // reconciler only grants permissions while a live instance exists.
 func firstDataConnectService(ctx context.Context, reader client.Reader) (*dchv1alpha1.DataConnectService, bool, error) {
-	var list dchv1alpha1.DataConnectServiceList
-	if err := reader.List(ctx, &list); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, false, nil
-		}
+	if disabled, err := capabilityDisabled(ctx, reader); disabled || err != nil {
 		return nil, false, err
 	}
-	for i := range list.Items {
-		if list.Items[i].DeletionTimestamp.IsZero() {
-			return &list.Items[i], true, nil
-		}
+	selection, err := selectDataConnectService(ctx, reader)
+	if err != nil {
+		return nil, false, err
+	}
+	if selection.Service != nil && selection.Service.DeletionTimestamp.IsZero() {
+		return selection.Service, true, nil
 	}
 	return nil, false, nil
 }
@@ -372,6 +426,7 @@ func (r *TenantNamespaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Mapper: mgr.GetRESTMapper(),
 		ByObject: map[client.Object]cache.ByObject{
 			&rbacv1.RoleBinding{}: {Label: labels.SelectorFromSet(labels.Set{labelManagedBy: managedByDCHService})},
+			&rbacv1.Role{}:        {Label: labels.SelectorFromSet(labels.Set{labelManagedBy: managedByDCHService})},
 		},
 	})
 	if err != nil {
@@ -390,6 +445,14 @@ func (r *TenantNamespaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WatchesRawSource(source.Kind(rbCache, &rbacv1.RoleBinding{},
 			handler.TypedEnqueueRequestsFromMapFunc(roleBindingToNamespaceRequest),
 			managedRoleBindingPredicate(),
+		)).
+		WatchesRawSource(source.Kind(rbCache, &rbacv1.Role{},
+			handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, obj *rbacv1.Role) []reconcile.Request {
+				if obj.Name != migrationRoleName {
+					return nil
+				}
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: obj.Namespace}}}
+			}),
 		)).
 		Named("tenantnamespace").
 		Complete(r)
@@ -412,7 +475,7 @@ func roleBindingToNamespaceRequest(_ context.Context, obj *rbacv1.RoleBinding) [
 // bindings that merely share the managed-by label from requeuing tenants.
 func managedRoleBindingPredicate() predicate.TypedPredicate[*rbacv1.RoleBinding] {
 	isManaged := func(obj *rbacv1.RoleBinding) bool {
-		return obj.Name == tenantSecretAccessRoleBindingName() &&
+		return (obj.Name == tenantSecretAccessRoleBindingName() || obj.Name == migrationRoleName) &&
 			obj.Labels[labelManagedBy] == managedByDCHService
 	}
 	return predicate.TypedFuncs[*rbacv1.RoleBinding]{

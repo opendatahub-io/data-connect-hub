@@ -11,12 +11,36 @@ CONTAINER_ENGINE ?= $(shell command -v podman 2>/dev/null || command -v docker 2
 REDOCLY_CLI      ?= docker.io/redocly/cli:2.69.0
 V                ?=
 
+# The ossl crate (the dch-fips fork behind rustls-ossl) needs OpenSSL >= 3.2
+# at build time and finds it through pkg-config. Ubuntu 24.04 ships 3.0, so
+# when the system OpenSSL is too old, fall back to prefixes that carry a
+# newer one (conda, Homebrew). Setting PKG_CONFIG_PATH yourself bypasses
+# this entirely: the first probe below then succeeds and nothing is prepended.
+OPENSSL_PREFIXES := $(CONDA_PREFIX) $(HOME)/miniforge3 $(HOME)/miniconda3 \
+                    $(HOME)/anaconda3 /home/linuxbrew/.linuxbrew /opt/homebrew
+
+ifeq ($(shell pkg-config --atleast-version=3.2 openssl 2>/dev/null && echo yes),)
+  _OPENSSL_PREFIX := $(shell for p in $(OPENSSL_PREFIXES); do \
+      if [ -n "$$p" ] && [ -f "$$p/lib/pkgconfig/openssl.pc" ] && \
+         PKG_CONFIG_PATH="$$p/lib/pkgconfig" pkg-config --atleast-version=3.2 openssl; then \
+        printf '%s' "$$p"; break; \
+      fi; \
+    done)
+  ifneq ($(_OPENSSL_PREFIX),)
+    export PKG_CONFIG_PATH := $(_OPENSSL_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
+    export LD_LIBRARY_PATH := $(_OPENSSL_PREFIX)/lib$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
+  else
+    $(warning system OpenSSL < 3.2 and no newer one found in $(OPENSSL_PREFIXES); the ossl build will fail. Install OpenSSL >= 3.2 (e.g. conda install openssl) or export PKG_CONFIG_PATH to a prefix that has it.)
+  endif
+endif
+
 ifneq ($(V),)
   _NOCAPTURE := -- --nocapture
 endif
 
 .PHONY: all build release check clean \
 	test test-unit test-integration \
+	check-elasticsearch-fips \
 	lint fmt doc audit check-dco check-leaks check-sast \
 	require-container-engine \
 	container-flight container-rest container-all \
@@ -124,6 +148,23 @@ test-unit:
 
 test-integration:
 	cargo test -p flight-service $(_NOCAPTURE)
+
+check-elasticsearch-fips:
+	cargo check -p flight-service --no-default-features --features elasticsearch
+	cargo test -p elasticsearch-connector $(_NOCAPTURE)
+	if cargo tree -p elasticsearch-connector -e no-dev | grep -Eq '^(ring|aws-lc-rs) v'; then \
+		echo "elasticsearch-connector production dependency graph contains ring or aws-lc-rs" >&2; exit 1; \
+	fi
+
+# Live S3 tests. Brings up a local SeaweedFS that enforces SigV4, since the
+# unit stubs do not verify signatures and so cannot catch a bad one.
+test-s3-live:
+	hack/run-s3-test-backend.sh up
+	hack/run-s3-test-backend.sh run \
+		cargo test -p s3-connector --test live_s3_test -- --ignored $(_NOCAPTURE)
+
+test-s3-live-down:
+	hack/run-s3-test-backend.sh down
 
 # -------------------------------------------------------------------
 # Quality
@@ -387,6 +428,8 @@ help:
 	@echo "  test-integration     integration tests (flight-service)"
 	@echo ""
 	@echo "Quality:"
+	@echo "  test-s3-live         s3-connector tests against a local S3 backend"
+	@echo "  test-s3-live-down    remove the local S3 test backend"
 	@echo "  lint                 clippy + rustfmt check"
 	@echo "  fmt                  format all crates"
 	@echo "  doc                  rustdoc with warnings"

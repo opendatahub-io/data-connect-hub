@@ -8,14 +8,6 @@ publish = false
 [lints]
 workspace = true
 
-[features]
-default = []
-# Object-storage readers. Off by default: `opendal` links RustCrypto md-5
-# unconditionally (a non-optional dependency of opendal-core) plus sha1, sha2
-# and hmac through reqsign, none of which route through the validated OpenSSL
-# module. Connectors that read from memory stay clear of all of it.
-opendal = ["dep:opendal"]
-
 [dependencies]
 commons = { workspace = true }
 arrow = { workspace = true }
@@ -25,12 +17,8 @@ parquet = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 async-stream = { workspace = true }
-opendal = { workspace = true, optional = true }
 bytes = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 mime = { workspace = true }
 tracing = { workspace = true }
-
-[dev-dependencies]
-opendal = { workspace = true, features = ["services-fs"] }

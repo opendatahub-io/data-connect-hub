@@ -292,6 +292,75 @@ pub struct BinaryDownloadQuery {
     pub path: String,
 }
 
+const BINARY_DOWNLOAD_FALLBACK_NAME: &str = "download";
+
+/// validate_binary_path rejects download paths containing control characters.
+///
+/// A control character in the filename would only fail HTTP header validation
+/// when the response is assembled, after the flight download ticket has
+/// already been fetched; rejecting it up front turns that opaque 500 into a
+/// 400 and keeps control characters away from the Content-Disposition header
+/// even if the framework's header validation ever changes.
+fn validate_binary_path(path: &str) -> Result<(), ValidationError> {
+    if path.chars().any(char::is_control) {
+        return Err(ValidationError::InvalidBinaryPath(
+            "path contains control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// content_disposition_value builds the Content-Disposition header for a
+/// binary download from the requested path.
+///
+/// The filename is user-controlled, so the quoted fallback keeps only safe
+/// ASCII: control characters, quotes, backslashes, and non-ASCII bytes would
+/// break the quoted-string grammar. The RFC 5987 `filename*` parameter
+/// carries the real percent-encoded name for clients that support it, and an
+/// empty path segment falls back to "download".
+fn content_disposition_value(path: &str) -> String {
+    let segment = path.rsplit('/').next().unwrap_or_default();
+    let name = if segment.is_empty() {
+        BINARY_DOWNLOAD_FALLBACK_NAME
+    } else {
+        segment
+    };
+
+    let fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        percent_encode_rfc5987(name)
+    )
+}
+
+/// percent_encode_rfc5987 encodes a filename for the `filename*`
+/// Content-Disposition parameter: every byte outside the RFC 5987 attr-char
+/// set is encoded as uppercase hex, so the value can never contain the
+/// delimiters of the header grammar.
+fn percent_encode_rfc5987(value: &str) -> String {
+    const ATTR_CHARS: &str = "!#$&+-.^_`|~";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        let ch = *byte as char;
+        if ch.is_ascii_alphanumeric() || ATTR_CHARS.contains(ch) {
+            encoded.push(ch);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 pub async fn get_binary_data(
     service: web::Data<ApiService>,
     ctx: web::ReqData<ApiContext>,
@@ -301,10 +370,12 @@ pub async fn get_binary_data(
 ) -> Result<HttpResponse, RestErrorResponse> {
     req.extensions_mut()
         .insert(super::access_log::AuditQuery(query.path.clone()));
+    validate_binary_path(query.path.as_str())?;
     let flight = flight_service_by_connection(service.as_ref(), ctx.tenant_id.as_str(), id.as_str()).await?;
 
     let batch_stream = service
         .flight_client(flight.resource.internal_url.as_str())
+        .await
         .download_binary(&ctx.flight_context(), &id, &query.path)
         .await?;
 
@@ -326,11 +397,9 @@ pub async fn get_binary_data(
         },
     });
 
-    let filename = query.path.rsplit('/').next().unwrap_or("download");
-
     Ok(HttpResponse::Ok()
         .content_type("application/octet-stream")
-        .insert_header(("Content-Disposition", format!("attachment; filename=\"{filename}\"")))
+        .insert_header(("Content-Disposition", content_disposition_value(query.path.as_str())))
         .streaming(body_stream))
 }
 
@@ -344,6 +413,7 @@ pub async fn create_flight_service(
 
     let connectors = service
         .flight_client(&flight.internal_url)
+        .await
         .get_supported_connectors(&ctx.flight_context())
         .await?;
 
@@ -376,6 +446,10 @@ pub async fn create_flight_service(
 
     let res = api_service.meta_store.create_flight_service(&flight).await?;
 
+    // A service is live at this URL now: clear any eviction tombstone left
+    // by an earlier removal so the client is cached again.
+    api_service.admit_flight_client(flight.internal_url.as_str()).await;
+
     audit_data_connection_types(api_service).await?;
     Ok(HttpResponse::Created().json(res))
 }
@@ -385,7 +459,10 @@ pub async fn delete_flight_service(
     parts: web::Path<String>,
 ) -> Result<HttpResponse, RestErrorResponse> {
     let id = parts.into_inner();
-    service.meta_store.delete_flight_service(&id).await?;
+    let deleted = service.meta_store.delete_flight_service(&id).await?;
+    service
+        .evict_flight_client(deleted.resource.internal_url.as_str())
+        .await;
     audit_data_connection_types(service.as_ref()).await?;
 
     Ok(HttpResponse::NoContent().finish())
@@ -399,16 +476,37 @@ pub async fn patch_flight_service(
     let id = id.into_inner();
     let patch = body.into_inner();
 
-    let update_fn = Arc::new(move |service: FlightService| {
-        let mut value = serde_json::to_value(&service)
-            .map_err(|e| commons::api::errors::MetaStoreError::Serialization(e.to_string()))?;
-        json_patch::merge(&mut value, &patch);
-        let service = serde_json::from_value(value)
-            .map_err(|e| commons::api::errors::MetaStoreError::Deserialization(e.to_string()))?;
-        Ok(service)
+    // update_fn runs inside the store transaction on the locked row, so the
+    // URL it records is the one this update actually replaces, even when a
+    // concurrent update changed it since this request started.
+    let replaced_url = Arc::new(std::sync::Mutex::new(None::<String>));
+
+    let update_fn = Arc::new({
+        let replaced_url = replaced_url.clone();
+        move |service: FlightService| {
+            *replaced_url.lock().unwrap() = Some(service.internal_url.clone());
+            let mut value = serde_json::to_value(&service)
+                .map_err(|e| commons::api::errors::MetaStoreError::Serialization(e.to_string()))?;
+            json_patch::merge(&mut value, &patch);
+            let service = serde_json::from_value(value)
+                .map_err(|e| commons::api::errors::MetaStoreError::Deserialization(e.to_string()))?;
+            Ok(service)
+        }
     });
 
-    service.meta_store.update_flight_service(&id, update_fn).await?;
+    let updated = service.meta_store.update_flight_service(&id, update_fn).await?;
+
+    let new_url = updated.resource.internal_url.as_str();
+    let replaced_url = replaced_url.lock().unwrap().take();
+    if let Some(old_url) = replaced_url
+        && old_url != new_url
+    {
+        service.evict_flight_client(old_url.as_str()).await;
+    }
+    // The patched service is live at this URL: clear any tombstone so the
+    // client is cached again (covers re-homing back to a previously evicted
+    // URL).
+    service.admit_flight_client(new_url).await;
 
     audit_data_connection_types(service.as_ref()).await?;
 
@@ -444,6 +542,7 @@ pub async fn test_credentials(
 
     service
         .flight_client(flight.resource.internal_url.as_str())
+        .await
         .test_credentials(&ctx.flight_context(), &body)
         .await
         .map_err(|e| ValidationError::ConnectionCheckFailed(e.message().to_string()))?;
@@ -729,8 +828,8 @@ mod tests {
         }
         async fn update_flight_service(
             &self,
-            _: &str,
-            _: std::sync::Arc<
+            id: &str,
+            update_fn: std::sync::Arc<
                 dyn Fn(
                         commons::api::flight_discovery::FlightService,
                     )
@@ -740,16 +839,16 @@ mod tests {
             >,
         ) -> Result<commons::api::flight_discovery::FlightServiceResource, commons::api::errors::MetaStoreError>
         {
-            unimplemented!()
+            let mut resource = self.get_flight_service(id).await?;
+            resource.resource = update_fn(resource.resource)?;
+            Ok(resource)
         }
-        async fn delete_flight_service(&self, id: &str) -> Result<(), commons::api::errors::MetaStoreError> {
-            if id == "fs-1" {
-                Ok(())
-            } else {
-                Err(commons::api::errors::MetaStoreError::ResourceNotFound(format!(
-                    "flight service '{id}' not found"
-                )))
-            }
+        async fn delete_flight_service(
+            &self,
+            id: &str,
+        ) -> Result<commons::api::flight_discovery::FlightServiceResource, commons::api::errors::MetaStoreError>
+        {
+            self.get_flight_service(id).await
         }
     }
 
@@ -2141,7 +2240,8 @@ mod tests {
                 ))
                 .wrap(actix_web::middleware::from_fn(crate::rest::middleware::trace_request))
                 .route("/flights", web::post().to(create_flight_service))
-                .route("/flights/{id}", web::delete().to(delete_flight_service)),
+                .route("/flights/{id}", web::delete().to(delete_flight_service))
+                .route("/flights/{id}", web::patch().to(patch_flight_service)),
         );
     }
 
@@ -2219,5 +2319,131 @@ mod tests {
         assert_eq!(resp.status(), 404);
         let body: serde_json::Value = test::read_body_json(resp).await;
         assert_eq!(body["code"], "not_found");
+    }
+
+    #[actix_web::test]
+    async fn test_patch_flight_service_returns_no_content() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::patch()
+            .uri(&discovery_path("/flights/fs-1"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({ "internal_url": "http://flight-updated:50051" }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 204);
+    }
+
+    #[actix_web::test]
+    async fn test_patch_flight_service_not_found() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::patch()
+            .uri(&discovery_path("/flights/nonexistent"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({ "internal_url": "http://flight-updated:50051" }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 404);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["code"], "not_found");
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_plain_ascii() {
+        assert_eq!(
+            content_disposition_value("models/my-model.bin"),
+            "attachment; filename=\"my-model.bin\"; filename*=UTF-8''my-model.bin"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_non_ascii_uses_rfc5987() {
+        assert_eq!(
+            content_disposition_value("reports/résumé.bin"),
+            "attachment; filename=\"r_sum_.bin\"; filename*=UTF-8''r%C3%A9sum%C3%A9.bin"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_replaces_quotes_and_backslashes() {
+        assert_eq!(
+            content_disposition_value("x\"; filename=\"evil"),
+            "attachment; filename=\"x_; filename=_evil\"; filename*=UTF-8''x%22%3B%20filename%3D%22evil"
+        );
+        assert_eq!(
+            content_disposition_value("a\\b.bin"),
+            "attachment; filename=\"a_b.bin\"; filename*=UTF-8''a%5Cb.bin"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_encodes_percent() {
+        assert_eq!(
+            content_disposition_value("50%_off.bin"),
+            "attachment; filename=\"50%_off.bin\"; filename*=UTF-8''50%25_off.bin"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_content_disposition_empty_segment_falls_back() {
+        assert_eq!(
+            content_disposition_value("reports/"),
+            "attachment; filename=\"download\"; filename*=UTF-8''download"
+        );
+        assert_eq!(
+            content_disposition_value(""),
+            "attachment; filename=\"download\"; filename*=UTF-8''download"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_validate_binary_path_rejects_control_characters() {
+        for path in [
+            "a\rb",
+            "a\nb",
+            "a\tb",
+            "a\u{7f}b",
+            "a\u{85}b",
+            "x\r\nSet-Cookie: stolen",
+        ] {
+            assert!(validate_binary_path(path).is_err(), "path: {path:?}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_validate_binary_path_accepts_normal_paths() {
+        assert!(validate_binary_path("models/my-model.bin").is_ok());
+        assert!(validate_binary_path("reports/résumé.bin").is_ok());
+        assert!(validate_binary_path("x\"; filename=\"evil").is_ok());
+    }
+
+    #[actix_web::test]
+    async fn test_get_binary_data_rejects_control_characters_with_400() {
+        let app = test::init_service(App::new().app_data(test_service()).configure(test_app_config)).await;
+        let req = test::TestRequest::get()
+            .uri(&api_path("/connections/conn-1/binary?path=bad%0Aname.bin"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 400);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["code"], "invalid_binary_path");
+        assert_eq!(body["message"], "path contains control characters");
     }
 }

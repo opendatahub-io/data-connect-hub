@@ -111,3 +111,19 @@ may rename the inner field to `level_extracted`. In that case use:
 | logger = "dc-controller"
 | level_extracted =~ "info|inf|information|notice"
 ```
+
+## Error Responses
+
+API responses use generic messages for connector, database, Kubernetes, and
+other internal failures. Detailed backend data is not returned to callers.
+Each REST response includes an `x-request-id` header that can be provided to
+an administrator when investigating a failure.
+
+For example:
+
+```json
+{
+  "code": "flight_service_error",
+  "message": "The Flight service request failed"
+}
+```

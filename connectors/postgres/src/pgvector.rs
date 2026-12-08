@@ -8,6 +8,7 @@ use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float16Type};
 use commons::api::errors::ConnectorError;
 use sqlx::postgres::{PgRow, PgValueFormat};
 use sqlx::{Row, TypeInfo, ValueRef};
+use sqlx_fips as sqlx;
 
 use crate::connector::map_sqlx_error;
 

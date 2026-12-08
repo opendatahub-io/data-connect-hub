@@ -562,11 +562,13 @@ kubectl annotate secret e2e-legacy-uri-conn -n "$CI_TENANT_NAMESPACE" \
 
 if has_connector postgres; then
     echo "=== Deploying tenant PostgreSQL ==="
+    if [[ "$CI_SSL_ENABLED" != "true" ]]; then
+        echo "ERROR: PostgreSQL E2E requires CI_SSL_ENABLED=true for certificate authentication" >&2
+        exit 1
+    fi
     # --pgvector: e2e/tests/test_flight_pgvector.py needs the extension.
     tenant_pg_args=(-n "$CI_TENANT_NAMESPACE" -r "$CI_TENANT_PG_HOST" -u "$CI_TENANT_PG_USER" -p "$CI_TENANT_PG_PASSWORD" -d "$CI_TENANT_PG_DATABASE" -t "180s" --pgvector)
-    if [[ "$CI_SSL_ENABLED" == "true" ]]; then
-        tenant_pg_args+=(--ssl)
-    fi
+    tenant_pg_args+=(--ssl --client-cert-auth)
     bash "$CI_REPO_ROOT/hack/install-postgresql.sh" "${tenant_pg_args[@]}"
 fi
 

@@ -19,6 +19,21 @@ kubectl label namespace team-alpha dataconnecthub.opendatahub.io/tenant=true
 
 The dc-controller watches namespaces carrying this label and reconciles the REST service's secret permissions into them automatically (see 2.3).
 
+The label also opts the namespace into legacy Dashboard connection import.
+dc-controller creates a `dch-controller-migration` **Role and RoleBinding in that
+namespace**, granting its own ServiceAccount `get`, `list`, and `patch` on Secrets.
+It imports Dashboard-labelled Secrets carrying a connection-type reference into
+DCH, retaining the original Secret and marking it
+`dataconnecthub.opendatahub.io/synced=true`. Credentials are not copied or changed.
+The controller rescans opted-in namespaces approximately every minute, so legacy
+connections created later are also imported. Unlabelled namespaces are not scanned.
+
+This controller grant is separate from REST's binding and from Flight's read
+permissions below. The controller's cluster-bound manager role has no direct
+Secret permissions; it provisions only named namespace Roles using RBAC delegation.
+The selected DCH application namespace receives a separate read-only controller
+Role for database and mounted configuration Secrets, independently of tenant import.
+
 ### 2.2 Grant Flight Service permission to read connection secrets
 
 Grant Flight `get` access only to the connection Secrets it needs. For each tenant with connection Secrets, create a Role and RoleBinding; DCH does not create them by default. Use one `--resource-name` per Secret.
@@ -146,6 +161,8 @@ kubectl create rolebinding team-alpha-analysts-data-access \
 ```
 
 To grant every ServiceAccount in a namespace, such as workbenches or pipelines running in `team-alpha`, use the group `system:serviceaccounts:team-alpha`.
+
+Group names must not contain the `|` character. kube-rbac-proxy joins the caller's group names in the `x-remote-groups` header separated by `|`, and the REST service splits that header on the same separator, so a group name containing `|` is indistinguishable from several groups. If your identity provider lets users create and name groups, a user in a group named `oidc:x|secret-readers` would be reviewed as a member of `secret-readers`. Keep `|` out of group names in your identity provider.
 
 The export endpoint (`PUT /connections/{id}/exports/secrets/{secret_name}`) requires the caller to have `create` access to Secrets in the tenant namespace. Bind the predefined `dch-secret-export` ClusterRole:
 

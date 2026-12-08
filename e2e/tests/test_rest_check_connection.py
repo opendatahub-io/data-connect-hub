@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -46,16 +47,89 @@ class TestRestTestCredentials:
         pg_url = os.environ.get("DCH_TENANT_PG_URL")
         if not pg_url:
             pytest.skip("DCH_TENANT_PG_URL not set (raw PG URL needed)")
+        ca_cert_path = os.environ.get("DCH_TENANT_PG_CA_CERT")
+        if not ca_cert_path:
+            pytest.skip("DCH_TENANT_PG_CA_CERT not set (verify-full CA required)")
 
         conn = rest_client.get_connection(pg_flight_connection)
         dct_id = conn.data_connection_type_id
 
         secret: dict[str, str] = {"URI": pg_url}
-        ca_cert_path = os.environ.get("DCH_TENANT_PG_CA_CERT")
-        if ca_cert_path and os.path.exists(ca_cert_path):
-            secret["CA_CERT"] = Path(ca_cert_path).read_text()
+        if not Path(ca_cert_path).is_file():
+            pytest.skip("DCH_TENANT_PG_CA_CERT is not a readable file")
+        secret["CA_CERT"] = Path(ca_cert_path).read_text()
+        client_cert_path = os.environ.get("DCH_TENANT_PG_CLIENT_CERT")
+        client_key_path = os.environ.get("DCH_TENANT_PG_CLIENT_KEY")
+        if (
+            client_cert_path
+            and client_key_path
+            and Path(client_cert_path).is_file()
+            and Path(client_key_path).is_file()
+        ):
+            secret["CLIENT_CERT"] = Path(client_cert_path).read_text()
+            secret["CLIENT_KEY"] = Path(client_key_path).read_text()
 
         rest_client.test_credentials(dct_id, secret)
+
+    def test_certificate_only_credentials(
+        self,
+        rest_client: DataConnectClient,
+        pg_flight_connection: str,
+    ) -> None:
+        """Exercise PostgreSQL cert auth with no password in the URI."""
+        pg_url = os.environ.get("DCH_TENANT_PG_URL")
+        ca_cert_path = os.environ.get("DCH_TENANT_PG_CA_CERT")
+        client_cert_path = os.environ.get("DCH_TENANT_PG_CLIENT_CERT")
+        client_key_path = os.environ.get("DCH_TENANT_PG_CLIENT_KEY")
+        if not all([pg_url, ca_cert_path, client_cert_path, client_key_path]):
+            pytest.skip("PostgreSQL certificate-auth env vars not set")
+        if urlsplit(pg_url).password is not None:
+            pytest.skip("DCH_TENANT_PG_URL must not contain a password for certificate-only auth")
+
+        conn = rest_client.get_connection(pg_flight_connection)
+        secret = {
+            "URI": pg_url,
+            "CA_CERT": Path(ca_cert_path).read_text(),
+            "CLIENT_CERT": Path(client_cert_path).read_text(),
+            "CLIENT_KEY": Path(client_key_path).read_text(),
+        }
+        rest_client.test_credentials(conn.data_connection_type_id, secret)
+
+    def test_password_uri_is_rejected(
+        self,
+        rest_client: DataConnectClient,
+        pg_flight_connection: str,
+    ) -> None:
+        conn = rest_client.get_connection(pg_flight_connection)
+        with pytest.raises(DCHHTTPError) as exc_info:
+            rest_client.test_credentials(
+                conn.data_connection_type_id,
+                {
+                    "URI": "postgresql://user:secret@localhost:5432/db?sslmode=verify-full",
+                    "CA_CERT": "CA certificate",
+                },
+            )
+        assert exc_info.value.status_code == 502
+        assert "The connection check failed" in exc_info.value.body
+        assert "must not contain a password" not in exc_info.value.body
+
+    def test_weak_ssl_mode_is_rejected(
+        self,
+        rest_client: DataConnectClient,
+        pg_flight_connection: str,
+    ) -> None:
+        conn = rest_client.get_connection(pg_flight_connection)
+        with pytest.raises(DCHHTTPError) as exc_info:
+            rest_client.test_credentials(
+                conn.data_connection_type_id,
+                {
+                    "URI": "postgresql://user@localhost:5432/db?sslmode=require",
+                    "CA_CERT": "CA certificate",
+                },
+            )
+        assert exc_info.value.status_code == 502
+        assert "The connection check failed" in exc_info.value.body
+        assert "sslmode=verify-full" not in exc_info.value.body
 
     def test_s3_empty_region(
         self,

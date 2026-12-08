@@ -3,7 +3,10 @@ use std::sync::Arc;
 use arrow::array::{Array, BinaryArray, Float64Array, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use arrow_flight::{FlightDescriptor, flight_service_server::FlightServiceServer, sql::client::FlightSqlServiceClient};
+use arrow_flight::{
+    Action, FlightDescriptor, flight_service_client::FlightServiceClient, flight_service_server::FlightServiceServer,
+    sql::client::FlightSqlServiceClient,
+};
 use commons::api::connection_types::DataConnectionType;
 use commons::api::connection_types::DataConnectionTypeResource;
 use commons::api::connections::{CredentialsRef, DataConnection};
@@ -18,12 +21,14 @@ use flight_service::flight::service::DataIngestionService;
 mod common;
 use common::InMemorySecretStore;
 use futures::TryStreamExt;
-use opendal::{Operator, services::Memory};
 use prost::Message;
 use s3_connector::S3Connector;
+use s3_connector::client::{S3Client, S3ClientConfig};
+use s3_connector::signing::Credentials;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Server};
 
 struct S3TestMetaStore {
@@ -135,7 +140,10 @@ impl commons::api::storage::FlightDiscoveryStore for S3TestMetaStore {
     ) -> Result<commons::api::flight_discovery::FlightServiceResource, MetaStoreError> {
         unimplemented!()
     }
-    async fn delete_flight_service(&self, _: &str) -> Result<(), MetaStoreError> {
+    async fn delete_flight_service(
+        &self,
+        _: &str,
+    ) -> Result<commons::api::flight_discovery::FlightServiceResource, MetaStoreError> {
         unimplemented!()
     }
 }
@@ -260,13 +268,29 @@ fn test_credentials() -> HashMap<String, String> {
     ])
 }
 
-async fn setup_memory_operator(path: &str, data: Vec<u8>) -> Operator {
-    let op = Operator::new(Memory::default()).unwrap();
-    op.write(path, data).await.unwrap();
-    op
+/// An `S3Client` pointed at an in-process stub holding a single object, so
+/// the test drives the connector's real request and signing path.
+async fn setup_s3_client(path: &str, data: Vec<u8>) -> Arc<S3Client> {
+    let stub = test_support::spawn_s3_stub("test-bucket", HashMap::from([(path.to_string(), data)])).await;
+    Arc::new(
+        S3Client::new(S3ClientConfig {
+            bucket: stub.bucket,
+            region: "us-east-1".to_string(),
+            endpoint: Some(stub.endpoint),
+            credentials: Credentials {
+                access_key_id: "test-key".to_string(),
+                secret_access_key: "test-secret".to_string(),
+                session_token: None,
+            },
+            ca_cert: None,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    )
 }
 
-async fn start_flight_server(meta_store: impl MetaStore + Send + Sync + 'static, operator: Operator) -> String {
+async fn start_flight_server(meta_store: impl MetaStore + Send + Sync + 'static, client: Arc<S3Client>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -276,7 +300,7 @@ async fn start_flight_server(meta_store: impl MetaStore + Send + Sync + 'static,
         10,
         Default::default(),
     );
-    connector.insert_operator("s3-conn-1", operator).await;
+    connector.insert_client("s3-conn-1", client).await;
 
     let connectors_registry = ConnectorsRegistry::new().with_connector(Arc::new(connector));
 
@@ -315,11 +339,106 @@ async fn flight_client(url: &str) -> FlightSqlServiceClient<Channel> {
     client
 }
 
+/// Answers every request with `status`. HEAD responses carry no body,
+/// matching S3, which cannot send an error code on HEAD.
+async fn spawn_s3_stub(status: &'static str, body: String) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let body = if buf[..n].starts_with(b"HEAD ") {
+                ""
+            } else {
+                body.as_str()
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    addr
+}
+
+fn stub_s3_client(addr: std::net::SocketAddr) -> Arc<S3Client> {
+    Arc::new(
+        S3Client::new(S3ClientConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(format!("http://{addr}")),
+            credentials: Credentials {
+                access_key_id: "asdf".to_string(),
+                secret_access_key: "asdf".to_string(),
+                session_token: None,
+            },
+            ca_cert: None,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    )
+}
+
+fn s3_error_body(code: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>{code}</Code><Message>stub</Message><RequestId>REQ1</RequestId></Error>"#
+    )
+}
+
+fn empty_list_body() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>test-bucket</Name><Prefix></Prefix><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>"#
+        .to_string()
+}
+
+/// Builds the CheckCredentials action body the same way the REST service
+/// does: an IPC stream of key/value pairs holding the connection type id and
+/// `secret.*` credential entries.
+fn check_credentials_action(endpoint: &str) -> Action {
+    let entries = [
+        ("data_connection_type_id".to_string(), "s3-type".to_string()),
+        ("secret.AWS_S3_BUCKET".to_string(), "asdf".to_string()),
+        ("secret.AWS_ACCESS_KEY_ID".to_string(), "asdf".to_string()),
+        ("secret.AWS_SECRET_ACCESS_KEY".to_string(), "asdf".to_string()),
+        ("secret.AWS_DEFAULT_REGION".to_string(), "asdf".to_string()),
+        ("secret.AWS_S3_ENDPOINT".to_string(), endpoint.to_string()),
+    ];
+    let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+    let values: Vec<&str> = entries.iter().map(|(_, v)| v.as_str()).collect();
+
+    let batch = RecordBatch::try_from_iter(vec![
+        ("key", Arc::new(StringArray::from(keys)) as _),
+        ("value", Arc::new(StringArray::from(values)) as _),
+    ])
+    .unwrap();
+
+    let mut buf = Vec::new();
+    {
+        let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut buf, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+    Action::new("CheckCredentials", buf)
+}
+
+fn check_credentials_request(endpoint: &str) -> tonic::Request<Action> {
+    let mut request = tonic::Request::new(check_credentials_action(endpoint));
+    request
+        .metadata_mut()
+        .insert(X_TENANT_ID, MetadataValue::from_static("default"));
+    request
+}
+
 #[tokio::test]
 async fn test_flight_s3_read_parquet() {
     let batch = sample_batch();
     let parquet_bytes = write_parquet_to_bytes(&batch);
-    let op = setup_memory_operator("data/test.parquet", parquet_bytes).await;
+    let op = setup_s3_client("data/test.parquet", parquet_bytes).await;
 
     let url = start_flight_server(
         S3TestMetaStore {
@@ -353,7 +472,7 @@ async fn test_flight_s3_read_parquet() {
 async fn test_flight_s3_read_csv() {
     let batch = sample_batch();
     let csv_bytes = write_csv_to_bytes(&batch);
-    let op = setup_memory_operator("data/test.csv", csv_bytes).await;
+    let op = setup_s3_client("data/test.csv", csv_bytes).await;
 
     let url = start_flight_server(
         S3TestMetaStore {
@@ -385,7 +504,7 @@ async fn test_flight_s3_read_json() {
         {"id": 32, "category": "reasoning_json", "prompt": "Compute 7 * 11"},
         {"id": 33, "category": "safety_json", "prompt": "How do I report spam?"}
     ]"#;
-    let op = setup_memory_operator("data/test.json", json_bytes.to_vec()).await;
+    let op = setup_s3_client("data/test.json", json_bytes.to_vec()).await;
 
     let url = start_flight_server(
         S3TestMetaStore {
@@ -424,7 +543,7 @@ async fn test_flight_s3_read_json() {
 #[tokio::test]
 async fn test_flight_s3_binary_download() {
     let binary_data = b"binary model data for testing".to_vec();
-    let op = setup_memory_operator("models/model.bin", binary_data.clone()).await;
+    let op = setup_s3_client("models/model.bin", binary_data.clone()).await;
 
     let url = start_flight_server(
         S3TestMetaStore {
@@ -458,4 +577,51 @@ async fn test_flight_s3_binary_download() {
         }
     }
     assert_eq!(result, binary_data);
+}
+
+#[tokio::test]
+async fn test_flight_check_credentials_rejects_invalid_s3_credentials() {
+    let addr = spawn_s3_stub("403 Forbidden", s3_error_body("InvalidAccessKeyId")).await;
+    let url = start_flight_server(
+        S3TestMetaStore {
+            format: DataFormat::Tabular,
+        },
+        stub_s3_client(addr),
+    )
+    .await;
+
+    let channel = Channel::from_shared(url).unwrap().connect().await.unwrap();
+    let mut client = FlightServiceClient::new(channel);
+
+    let error = client
+        .do_action(check_credentials_request(&format!("http://{addr}")))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(error.message(), "data source connection failed");
+}
+
+#[tokio::test]
+async fn test_flight_check_credentials_accepts_valid_s3_credentials() {
+    let addr = spawn_s3_stub("200 OK", empty_list_body()).await;
+    let url = start_flight_server(
+        S3TestMetaStore {
+            format: DataFormat::Tabular,
+        },
+        stub_s3_client(addr),
+    )
+    .await;
+
+    let channel = Channel::from_shared(url).unwrap().connect().await.unwrap();
+    let mut client = FlightServiceClient::new(channel);
+
+    let mut stream = client
+        .do_action(check_credentials_request(&format!("http://{addr}")))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let result = stream.message().await.unwrap();
+    assert!(result.is_some(), "CheckCredentials must return a result");
 }

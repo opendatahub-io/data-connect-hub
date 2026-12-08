@@ -59,8 +59,10 @@ pub trait FlightDiscoveryStore {
         update_fn: Arc<dyn Fn(FlightService) -> Result<FlightService, MetaStoreError> + Send + Sync>,
     ) -> Result<FlightServiceResource, MetaStoreError>;
 
-    /// Deletes a flight service by id.
-    async fn delete_flight_service(&self, id: &str) -> Result<(), MetaStoreError>;
+    /// Deletes a flight service by id, returning the deleted resource so
+    /// callers can act on its final state without a separate read that
+    /// races concurrent updates.
+    async fn delete_flight_service(&self, id: &str) -> Result<FlightServiceResource, MetaStoreError>;
 }
 
 /// Persistent store for data connection and data connection type metadata.
