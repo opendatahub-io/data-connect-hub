@@ -2706,9 +2706,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.30.1"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
+checksum = "b0e7f1cd558a82cc3af091ed13f0f03846f89851c60a10713ce5cfd484195494"
 dependencies = [
  "cc",
  "pkg-config",
@@ -3835,11 +3835,11 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "reqwest"
-version = "0.12.28"
+version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
+checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "futures-core",
  "futures-util",
@@ -3857,7 +3857,6 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-native-tls",
@@ -4474,7 +4473,7 @@ dependencies = [
 [[package]]
 name = "sqlx"
 version = "0.9.0"
-source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
+source = "git+https://github.com/praxis-proxy/sqlx?rev=637e7025b1276ad3c08cc36e666b97fcfea4914c#637e7025b1276ad3c08cc36e666b97fcfea4914c"
 dependencies = [
  "sqlx-core",
  "sqlx-macros",
@@ -4486,7 +4485,7 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.9.0"
-source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
+source = "git+https://github.com/praxis-proxy/sqlx?rev=637e7025b1276ad3c08cc36e666b97fcfea4914c#637e7025b1276ad3c08cc36e666b97fcfea4914c"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
@@ -4521,7 +4520,7 @@ dependencies = [
 [[package]]
 name = "sqlx-macros"
 version = "0.9.0"
-source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
+source = "git+https://github.com/praxis-proxy/sqlx?rev=637e7025b1276ad3c08cc36e666b97fcfea4914c#637e7025b1276ad3c08cc36e666b97fcfea4914c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4533,7 +4532,7 @@ dependencies = [
 [[package]]
 name = "sqlx-macros-core"
 version = "0.9.0"
-source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
+source = "git+https://github.com/praxis-proxy/sqlx?rev=637e7025b1276ad3c08cc36e666b97fcfea4914c#637e7025b1276ad3c08cc36e666b97fcfea4914c"
 dependencies = [
  "cfg-if",
  "dotenvy",
@@ -4557,7 +4556,7 @@ dependencies = [
 [[package]]
 name = "sqlx-mysql"
 version = "0.9.0"
-source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
+source = "git+https://github.com/praxis-proxy/sqlx?rev=637e7025b1276ad3c08cc36e666b97fcfea4914c#637e7025b1276ad3c08cc36e666b97fcfea4914c"
 dependencies = [
  "bigdecimal",
  "bitflags 2.13.2",
@@ -4584,7 +4583,7 @@ dependencies = [
 [[package]]
 name = "sqlx-postgres"
 version = "0.9.0"
-source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
+source = "git+https://github.com/praxis-proxy/sqlx?rev=637e7025b1276ad3c08cc36e666b97fcfea4914c#637e7025b1276ad3c08cc36e666b97fcfea4914c"
 dependencies = [
  "atoi 2.0.0",
  "bigdecimal",
@@ -4614,7 +4613,7 @@ dependencies = [
 [[package]]
 name = "sqlx-sqlite"
 version = "0.9.0"
-source = "git+https://github.com/praxis-proxy/sqlx?rev=18f9f82a33a935a8aaa3502aa6d01890c294ec99#18f9f82a33a935a8aaa3502aa6d01890c294ec99"
+source = "git+https://github.com/praxis-proxy/sqlx?rev=637e7025b1276ad3c08cc36e666b97fcfea4914c#637e7025b1276ad3c08cc36e666b97fcfea4914c"
 dependencies = [
  "atoi 2.0.0",
  "chrono",
@@ -5426,9 +5425,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-streams"
-version = "0.4.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
 dependencies = [
  "futures-util",
  "js-sys",
