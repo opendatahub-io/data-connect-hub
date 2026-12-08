@@ -144,6 +144,20 @@ type ConnectorConfig struct {
 	// the connector's built-in default (10 GiB) when not set.
 	// +optional
 	MaxBinaryResponseBytes *int64 `json:"maxBinaryResponseBytes,omitempty"`
+
+	// allowedOrigins lists exact HTTP(S) origins that the URI connector may
+	// contact. An empty list denies all URI connector requests by default.
+	// This field is only used when name is "uri" under flightService.
+	// +kubebuilder:validation:MaxItems=100
+	// +kubebuilder:validation:items:MaxLength=2048
+	// +optional
+	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
+
+	// allowAllOrigins permits the URI connector to contact any HTTP(S) origin.
+	// This is an administrator-only escape hatch and is mutually exclusive with
+	// allowedOrigins. This field is only used when name is "uri" under flightService.
+	// +optional
+	AllowAllOrigins *bool `json:"allowAllOrigins,omitempty"`
 }
 
 // Trace configures distributed tracing for the data connect hub services.

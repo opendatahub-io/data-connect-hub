@@ -21,12 +21,23 @@ configMapGenerator:
 
 replacements:
 - source:
+    kind: ServiceAccount
+    name: manager
+    fieldPath: metadata.name
+  targets:
+  - select:
+      # This selects a Deployment; its securityContext is in manager/manager.yaml.
+      kind: Deployment # nosemgrep: k8s-missing-security-context-runAsNonRoot
+      name: manager
+    fieldPaths:
+    - spec.template.spec.containers.[name=manager].env.[name=CONTROLLER_SERVICE_ACCOUNT].value
+- source:
     kind: ConfigMap
     name: dch-params
     fieldPath: data.RELATED_IMAGE_ODH_DATA_CONNECT_HUB_CONTROLLER_IMAGE
   targets:
   - select:
-      kind: Deployment
+      kind: Deployment # nosemgrep: k8s-missing-security-context-runAsNonRoot
       name: manager
     fieldPaths:
     - spec.template.spec.containers.[name=manager].image
@@ -36,7 +47,7 @@ replacements:
     fieldPath: data.RELATED_IMAGE_ODH_DATA_CONNECT_HUB_REST_IMAGE
   targets:
   - select:
-      kind: Deployment
+      kind: Deployment # nosemgrep: k8s-missing-security-context-runAsNonRoot
       name: manager
     fieldPaths:
     - spec.template.spec.containers.[name=manager].env.[name=RELATED_IMAGE_ODH_DATA_CONNECT_HUB_REST_IMAGE].value
@@ -46,7 +57,7 @@ replacements:
     fieldPath: data.RELATED_IMAGE_ODH_DATA_CONNECT_HUB_FLIGHT_IMAGE
   targets:
   - select:
-      kind: Deployment
+      kind: Deployment # nosemgrep: k8s-missing-security-context-runAsNonRoot
       name: manager
     fieldPaths:
     - spec.template.spec.containers.[name=manager].env.[name=RELATED_IMAGE_ODH_DATA_CONNECT_HUB_FLIGHT_IMAGE].value
@@ -56,7 +67,7 @@ replacements:
     fieldPath: data.RELATED_IMAGE_ODH_KUBE_RBAC_PROXY_IMAGE
   targets:
   - select:
-      kind: Deployment
+      kind: Deployment # nosemgrep: k8s-missing-security-context-runAsNonRoot
       name: manager
     fieldPaths:
     - spec.template.spec.containers.[name=manager].env.[name=RELATED_IMAGE_ODH_KUBE_RBAC_PROXY_IMAGE].value
@@ -86,7 +97,8 @@ patches:
 # More info: https://book.kubebuilder.io/reference/metrics
 - path: manager_metrics_patch.yaml
   target:
-    kind: Deployment
+    # Patch target only; runAsNonRoot is set on the actual manager pod.
+    kind: Deployment # nosemgrep: k8s-missing-security-context-runAsNonRoot
 
 # OpenShift deployments add service-ca certificate mounting in config/overlays/openshift.
 

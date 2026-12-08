@@ -60,8 +60,17 @@ jobs:
             --sarif --output semgrep.sarif \
             .
 
+      - name: Honor inline suppressions in GitHub reporting
+        if: always()
+        # Semgrep includes nosemgrep results in SARIF as inSource suppressions,
+        # which GitHub code scanning does not honor. Keep the scan's exit status
+        # and every unsuppressed result; adapt only the uploaded report.
+        run: |
+          python -m unittest discover -s .github/scripts -p 'test_*.py'
+          python .github/scripts/semgrep_sarif.py semgrep.sarif semgrep-github.sarif
+
       - name: Upload SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@5595ccaf912efad79be6eef63a5619ff05969be3 # v4.37.6
         with:
-          sarif_file: semgrep.sarif
+          sarif_file: semgrep-github.sarif

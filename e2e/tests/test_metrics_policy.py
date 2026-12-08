@@ -23,16 +23,17 @@ def unauthorized_metrics_targets(service_namespace: str) -> tuple[str, list[str]
             "--namespace",
             service_namespace,
             "--selector=app.kubernetes.io/name=rest-service",
-            "--output=jsonpath={.items[0].metadata.name}",
+            '--output=jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
         ],
         check=True,
         capture_output=True,
         text=True,
         timeout=10,
     )
-    pod = pod_result.stdout.strip()
-    if not pod:
+    pods = [name for name in pod_result.stdout.splitlines() if name]
+    if len(pods) != 1:
         pytest.fail(f"no REST pod found in {service_namespace!r}")
+    pod = pods[0]
 
     rest_result = subprocess.run(
         [
@@ -42,16 +43,17 @@ def unauthorized_metrics_targets(service_namespace: str) -> tuple[str, list[str]
             "--namespace",
             service_namespace,
             "--selector=app.kubernetes.io/name=rest-service",
-            "--output=jsonpath={.items[0].metadata.name}",
+            '--output=jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
         ],
         check=True,
         capture_output=True,
         text=True,
         timeout=10,
     )
-    rest_service = rest_result.stdout.strip()
-    if not rest_service:
+    rest_services = [name for name in rest_result.stdout.splitlines() if name]
+    if len(rest_services) != 1:
         pytest.fail(f"no REST service found in {service_namespace!r}")
+    rest_service = rest_services[0]
 
     flight_service = os.environ.get("DCH_FLIGHT_SERVICE_NAME")
     if not flight_service:

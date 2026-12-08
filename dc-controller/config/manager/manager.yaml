@@ -74,13 +74,15 @@ spec:
           name: health
           protocol: TCP
         env:
-        # Leave headroom for memory outside the Go runtime under the 256Mi limit.
+        # Leave headroom for memory outside the Go runtime under the 1Gi limit.
         - name: GOMEMLIMIT
-          value: 192MiB
+          value: 768MiB
         - name: CONTROLLER_NAMESPACE
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
+        - name: CONTROLLER_SERVICE_ACCOUNT
+          value: manager
         - name: RELATED_IMAGE_ODH_DATA_CONNECT_HUB_REST_IMAGE
           value: RELATED_IMAGE_ODH_DATA_CONNECT_HUB_REST_IMAGE
         - name: RELATED_IMAGE_ODH_DATA_CONNECT_HUB_FLIGHT_IMAGE
@@ -110,10 +112,10 @@ spec:
         resources:
           limits:
             cpu: 500m
-            memory: 256Mi
+            memory: 1Gi
           requests:
             cpu: 10m
-            memory: 128Mi
+            memory: 256Mi
         volumeMounts: []
       volumes: []
       serviceAccountName: manager
