@@ -20,15 +20,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
 const (
@@ -36,8 +35,8 @@ const (
 	annotationConnectionTypeRef = "opendatahub.io/connection-type-ref"
 )
 
-// SecretWatcherReconciler watches ODH connection Secrets
-// (labelled opendatahub.io/dashboard: "true") and migrates those
+// SecretWatcherReconciler imports ODH connection Secrets discovered by a
+// tenant-namespace scan (there is deliberately no Secret informer). It imports those
 // annotated opendatahub.io/connection-type-ref to DCH connections
 // via the REST API. The credential data is never stored — only a
 // credentials_ref pointing to the original Secret. It is a one-shot
@@ -47,24 +46,77 @@ type SecretWatcherReconciler struct {
 	client.Client
 	Scheme     *runtime.Scheme
 	RestClient ConnectionMigrationClient
+	APIReader  client.Reader
 }
 
-// Label filtering happens client-side in the watch predicate, so the
-// cache requires cluster-wide list/watch on Secrets. get fetches the
-// Secret in each reconcile and patch records the synced annotation.
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;patch
+const migrationScanInterval = time.Minute
+
+func (r *SecretWatcherReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// Scan lists one tenant namespace at a time. Periodic scans discover later
+// legacy connections without list/watch access across the cluster.
+func (r *SecretWatcherReconciler) Scan(ctx context.Context, namespace string) error {
+	if namespace == "" {
+		return fmt.Errorf("migration requires an explicit tenant namespace")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	var ns corev1.Namespace
+	if err := r.reader().Get(ctx, client.ObjectKey{Name: namespace}, &ns); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !isTenantNamespace(&ns) || !ns.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	var scanErr error
+	for cursor := ""; ; {
+		var secrets corev1.SecretList
+		if err := r.reader().List(ctx, &secrets, client.InNamespace(namespace), client.MatchingLabels{labelODHDashboard: valueTrue}, client.Limit(100), client.Continue(cursor)); err != nil {
+			return err
+		}
+		for i := range secrets.Items {
+			secret := &secrets.Items[i]
+			if secret.Annotations[annotationDCHSynced] == valueSyncedTrue || secret.Annotations[annotationConnectionTypeRef] == "" {
+				continue
+			}
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(secret)})
+			if err != nil {
+				scanErr = errors.Join(scanErr, err)
+			} else if result.RequeueAfter > 0 {
+				scanErr = errors.Join(scanErr, ErrServiceUnavailable)
+			}
+		}
+		cursor = secrets.Continue
+		if cursor == "" {
+			return scanErr
+		}
+	}
+}
 
 func (r *SecretWatcherReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	capabilityCleanupFence.RLock()
-	defer capabilityCleanupFence.RUnlock()
 	log := logf.FromContext(ctx)
+	var ns corev1.Namespace
+	if err := r.reader().Get(ctx, client.ObjectKey{Name: req.Namespace}, &ns); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !isTenantNamespace(&ns) || !ns.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
 
 	var secret corev1.Secret
-	if err := r.Get(ctx, req.NamespacedName, &secret); err != nil {
+	if err := r.reader().Get(ctx, req.NamespacedName, &secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
+	}
+	if secret.Labels[labelODHDashboard] != valueTrue || !secret.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
 	}
 	deleting, err := dataConnectServiceDeleting(ctx, r.Client)
 	if err != nil {
@@ -97,7 +149,7 @@ func (r *SecretWatcherReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{RequeueAfter: requeueOnMigrationServiceUnavailable}, nil
 		}
 		log.Error(err, "failed to resolve connection type", "typeRef", typeRef)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, err
 	}
 
 	displayName := secret.Annotations[annotationDisplayName]
@@ -128,7 +180,7 @@ func (r *SecretWatcherReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{RequeueAfter: requeueOnMigrationServiceUnavailable}, nil
 		}
 		log.Error(err, "failed to create connection", "name", conn.Name)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, err
 	}
 
 	log.Info("connection migrated", "name", conn.Name)
@@ -159,7 +211,7 @@ func (r *SecretWatcherReconciler) resolveConnectionTypeID(ctx context.Context, n
 }
 
 func (r *SecretWatcherReconciler) markSynced(ctx context.Context, secret *corev1.Secret) (ctrl.Result, error) {
-	patch := client.MergeFrom(secret.DeepCopy())
+	patch := client.MergeFromWithOptions(secret.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if secret.Annotations == nil {
 		secret.Annotations = make(map[string]string)
 	}
@@ -169,16 +221,4 @@ func (r *SecretWatcherReconciler) markSynced(ctx context.Context, secret *corev1
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
-}
-
-// SetupWithManager sets up the controller with the Manager.
-func (r *SecretWatcherReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&corev1.Secret{}, builder.WithPredicates(
-			predicate.NewPredicateFuncs(func(obj client.Object) bool {
-				return obj.GetLabels()[labelODHDashboard] == valueSyncedTrue
-			}),
-		)).
-		Named("secretwatcher").
-		Complete(r)
 }

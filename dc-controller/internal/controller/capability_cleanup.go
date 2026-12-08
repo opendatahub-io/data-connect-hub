@@ -117,13 +117,15 @@ func (r *DataConnectServiceReconciler) reconcileCapability(ctx context.Context) 
 	if err := reader.List(ctx, &services); err != nil {
 		return true, ctrl.Result{}, err
 	}
+	// Migration grants must outlive annotation cleanup. Tenant reconciles are
+	// fenced and preserve those grants while the capability is being removed.
+	if err := r.clearSyncedAnnotations(ctx); err != nil {
+		return true, ctrl.Result{}, err
+	}
 	if waiting, err := r.cleanupCapabilityBindings(ctx, reader); err != nil {
 		return true, ctrl.Result{}, err
 	} else if waiting {
 		return true, ctrl.Result{RequeueAfter: requeueWaitingForReady}, nil
-	}
-	if err := r.clearSyncedAnnotations(ctx); err != nil {
-		return true, ctrl.Result{}, err
 	}
 	pending := false
 	for i := range services.Items {
@@ -182,6 +184,11 @@ func (r *DataConnectServiceReconciler) reconcileCapability(ctx context.Context) 
 // Cross-namespace grants cannot be DCS-owned. Wait for known managed bindings
 // to disappear before releasing application or coordination finalizers.
 func (r *DataConnectServiceReconciler) cleanupCapabilityBindings(ctx context.Context, reader client.Reader) (bool, error) {
+	for _, name := range []string{migrationRoleName, infrastructureRoleName} {
+		if err := r.deleteControllerSecretAccess(ctx, name); err != nil {
+			return true, err
+		}
+	}
 	if err := r.deleteTenantRoleBindings(ctx); err != nil {
 		return true, err
 	}
@@ -196,7 +203,17 @@ func (r *DataConnectServiceReconciler) cleanupCapabilityBindings(ctx context.Con
 	for i := range bindings.Items {
 		rb := &bindings.Items[i]
 		if (rb.Name == tenantSecretAccessRoleBindingName() && rb.Labels[labelManagedBy] == managedByDCHService) ||
+			((rb.Name == migrationRoleName || rb.Name == infrastructureRoleName) && rb.Labels[labelManagedBy] == managedByDCHService) ||
 			(rb.Labels[labelGlobalNamespace] == valueTrue && slices.Contains(managedGlobalRoleBindings, rb.Name)) {
+			return true, nil
+		}
+	}
+	var roles rbacv1.RoleList
+	if err := reader.List(ctx, &roles, client.MatchingLabels{labelManagedBy: managedByDCHService}); err != nil {
+		return true, err
+	}
+	for _, role := range roles.Items {
+		if role.Name == migrationRoleName || role.Name == infrastructureRoleName {
 			return true, nil
 		}
 	}

@@ -15,12 +15,13 @@ fi
 # The URI test server seeds api/binary.dat at 21 bytes and api/tiny.dat at
 # 5 bytes, so a 10 byte limit rejects the first and serves the second.
 limit_bytes=10
+uri_origin="https://${URI_SERVER_NAME:-dch-e2e-uri-server}.${CI_TENANT_NAMESPACE}.svc:8443"
 
 echo "=== Setting a ${limit_bytes} byte binary download limit on ${connector} ==="
 kubectl patch "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
     -n "$CI_SVC_NAMESPACE" \
     --type=merge \
-    -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${connector}\",\"enabled\":true,\"maxBinaryResponseBytes\":${limit_bytes}}]}}}"
+    -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${connector}\",\"enabled\":true,\"maxBinaryResponseBytes\":${limit_bytes},\"allowedOrigins\":[\"${uri_origin}\"],\"allowAllOrigins\":false}]}}}"
 
 generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
     -n "$CI_SVC_NAMESPACE" \
@@ -86,7 +87,7 @@ restore_limit() {
     kubectl patch "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
         -n "$CI_SVC_NAMESPACE" \
         --type=merge \
-        -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${connector}\",\"enabled\":true,\"maxBinaryResponseBytes\":null}]}}}" \
+        -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${connector}\",\"enabled\":true,\"maxBinaryResponseBytes\":null,\"allowedOrigins\":[\"${uri_origin}\"],\"allowAllOrigins\":false}]}}}" \
         || return 0
     generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
         -n "$CI_SVC_NAMESPACE" \

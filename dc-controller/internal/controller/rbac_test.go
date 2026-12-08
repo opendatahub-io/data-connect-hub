@@ -8,15 +8,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
 )
 
 const (
-	verbCreate = "create"
-	verbDelete = "delete"
-	verbGet    = "get"
-	verbPatch  = "patch"
+	verbCreate   = "create"
+	verbDelete   = "delete"
+	verbGet      = "get"
+	verbPatch    = "patch"
+	verbList     = "list"
+	verbEscalate = "escalate"
 )
 
 func TestControllerCanManageInitialConnectionTypes(t *testing.T) {
@@ -67,7 +70,7 @@ func TestControllerDCSRBACOnlyGrantsRequiredMutations(t *testing.T) {
 		}
 	}
 
-	for _, verb := range []string{verbGet, "list", "watch", "update"} {
+	for _, verb := range []string{verbGet, verbList, "watch", "update"} {
 		if !permissions["dataconnectservices"][verb] {
 			t.Errorf("controller RBAC must allow %s on dataconnectservices", verb)
 		}
@@ -91,19 +94,11 @@ func TestControllerDCSRBACOnlyGrantsRequiredMutations(t *testing.T) {
 	}
 }
 
-// TestControllerSecretsRuleIsLeastPrivilege pins the secrets verbs of the
-// generated ClusterRole. get/list/watch/patch cover the migration watchers,
-// database-secret validation, and synced-annotation cleanup. create/patch/
-// delete must also be held so the controller can bind the
-// rest-service-secret-access ClusterRole to the REST service account without
-// the bind verb (RBAC escalation prevention). update is needed by none of
-// these paths; any change to this set must update this test deliberately.
+// Direct Secret permissions belong only in runtime namespace Roles. The
+// cluster-bound manager role must delegate named roles instead.
 func TestControllerSecretsRuleIsLeastPrivilege(t *testing.T) {
 	rules := loadManagerClusterRole(t, filepath.Join("..", "..", "config", "rbac", "role.yaml")).Rules
-	want := map[string]bool{
-		verbCreate: true, verbDelete: true, verbGet: true,
-		"list": true, verbPatch: true, "watch": true,
-	}
+	want := map[string]bool{}
 	if got := secretsVerbs(rules); !reflect.DeepEqual(got, want) {
 		t.Errorf("controller secrets verbs = %v, want exactly %v", got, want)
 	}
@@ -119,7 +114,10 @@ func TestChartSecretsRuleMatchesGeneratedRole(t *testing.T) {
 	}
 }
 
-func loadManagerClusterRole(t *testing.T, path string) *rbacv1.ClusterRole {
+func loadManagerClusterRole(t interface {
+	Helper()
+	Fatal(...any)
+}, path string) *rbacv1.ClusterRole {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -158,15 +156,12 @@ func loadChartManagerClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
 func secretsVerbs(rules []rbacv1.PolicyRule) map[string]bool {
 	verbs := map[string]bool{}
 	for _, rule := range rules {
-		if len(rule.ResourceNames) != 0 {
-			continue
-		}
 		for _, group := range rule.APIGroups {
-			if group != "" {
+			if group != "" && group != "*" {
 				continue
 			}
 			for _, resource := range rule.Resources {
-				if resource == "secrets" {
+				if resource == testSecretResource || resource == "*" {
 					for _, verb := range rule.Verbs {
 						verbs[verb] = true
 					}
@@ -175,4 +170,66 @@ func secretsVerbs(rules []rbacv1.PolicyRule) map[string]bool {
 		}
 	}
 	return verbs
+}
+
+func TestSecretPolicyChecksIncludeNamedAndWildcardGrants(t *testing.T) {
+	for _, rule := range []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{testSecretResource}, ResourceNames: []string{testCredentialsSecretName}, Verbs: []string{verbGet}},
+		{APIGroups: []string{"*"}, Resources: []string{testSecretResource}, Verbs: []string{verbGet}},
+		{APIGroups: []string{""}, Resources: []string{"*"}, Verbs: []string{verbGet}},
+	} {
+		require.True(t, secretsVerbs([]rbacv1.PolicyRule{rule})[verbGet], "direct Secret access must not be hidden by names or wildcards: %+v", rule)
+	}
+}
+
+func TestControllerDelegationIsNamedAndMatchesChart(t *testing.T) {
+	generated := loadManagerClusterRole(t, filepath.Join("..", "..", "config", "rbac", "role.yaml")).Rules
+	chart := loadChartManagerClusterRoleRules(t)
+	// Flatten RBAC rules so rule grouping and list ordering do not hide drift.
+	type permission struct{ resource, verb, name string }
+	permissions := func(rules []rbacv1.PolicyRule) map[permission]bool {
+		result := map[permission]bool{}
+		for _, rule := range rules {
+			for _, group := range rule.APIGroups {
+				if group != rbacv1.GroupName && group != "*" {
+					continue
+				}
+				names := rule.ResourceNames
+				if len(names) == 0 {
+					names = []string{""}
+				}
+				for _, resource := range rule.Resources {
+					for _, verb := range rule.Verbs {
+						for _, name := range names {
+							result[permission{resource, verb, name}] = true
+						}
+					}
+				}
+			}
+		}
+		return result
+	}
+	require.Equal(t, permissions(generated), permissions(chart), "Helm must retain exactly the generated RBAC-management permissions")
+	for source, rules := range map[string][]rbacv1.PolicyRule{"generated": generated, "chart": chart} {
+		t.Run(source, func(t *testing.T) {
+			for p := range permissions(rules) {
+				if p.verb != "bind" && p.verb != verbEscalate && p.verb != "*" {
+					continue
+				}
+				require.NotEqual(t, "*", p.verb, "wildcard RBAC delegation is forbidden")
+				switch p.resource {
+				case "roles":
+					require.Contains(t, []string{migrationRoleName, infrastructureRoleName}, p.name)
+				case "clusterroles":
+					allowed := []string{tenantSecretAccessClusterRoleName(), "dch-flight-service-secret-access"}
+					if p.verb == verbEscalate {
+						allowed = append(allowed, "dch-secret-export")
+					}
+					require.Contains(t, allowed, p.name)
+				default:
+					t.Errorf("unexpected delegation: %+v", p)
+				}
+			}
+		})
+	}
 }
