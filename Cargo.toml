@@ -85,8 +85,8 @@ clap = { version = "4.6", features = ["derive"] }
 # The metadata store and PostgreSQL connector use a fork with PostgreSQL
 # password authentication omitted. The SQLite connector uses a separate alias
 # so a SQLite-only build does not enable the PostgreSQL driver.
-sqlx-fips = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "18f9f82a33a935a8aaa3502aa6d01890c294ec99", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
-sqlx-fips-sqlite = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "18f9f82a33a935a8aaa3502aa6d01890c294ec99", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "tls-none"] }
+sqlx-fips = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "637e7025b1276ad3c08cc36e666b97fcfea4914c", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
+sqlx-fips-sqlite = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "637e7025b1276ad3c08cc36e666b97fcfea4914c", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "tls-none"] }
 libsqlite3-sys = "=0.39.0"
 bigdecimal = "0.4"
 async-trait = "0.1"
