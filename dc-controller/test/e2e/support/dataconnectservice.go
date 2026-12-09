@@ -213,11 +213,12 @@ func (e *E2EFixture) ResetFlightConnectorConfig() {
 	e.restoreFlightDeploymentStrategy()
 }
 
-// AssertAuditDisabled verifies that the audit environment variables are
-// absent from both service containers.
-func (e *E2EFixture) AssertAuditDisabled() {
-	By("verifying AUDIT_ENABLED is absent from the service containers")
-	e.assertAuditEnvOnContainers(false, false)
+// AssertAuditEnabled verifies that AUDIT_ENABLED is set to true and
+// AUDIT_LOG_QUERIES is absent on both service containers (the default
+// state when the CR has no audit section).
+func (e *E2EFixture) AssertAuditEnabled() {
+	By("verifying AUDIT_ENABLED=true on the service containers")
+	e.assertAuditEnvOnContainers(true, false)
 }
 
 // EnableAudit patches spec.audit.enabled=true and verifies reconciliation.
@@ -270,12 +271,13 @@ func (e *E2EFixture) DisableAudit() {
 	e.assertAuditEnvOnContainers(false, false)
 }
 
-// ResetAudit restores audit logging to disabled and the Flight deployment strategy.
+// ResetAudit restores default audit logging (enabled, no query logging)
+// and the Flight deployment strategy.
 func (e *E2EFixture) ResetAudit() {
 	current := &dchv1alpha1.DataConnectService{}
 	Expect(e.k8sClient.Get(e.ctx, e.dcsKey, current)).To(Succeed())
 	if current.Spec.Audit != nil {
-		By("restoring audit logging to disabled")
+		By("restoring default audit logging")
 		e.useRecreateFlightDeploymentStrategy()
 		patched := e.patchDCS(func(dcs *dchv1alpha1.DataConnectService) {
 			dcs.Spec.Audit = nil

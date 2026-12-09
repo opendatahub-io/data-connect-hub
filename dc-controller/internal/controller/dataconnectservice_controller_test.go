@@ -1311,12 +1311,16 @@ var _ = Describe("reconcileTraceEnv", func() {
 })
 
 var _ = Describe("auditEnv", func() {
-	It("returns nil when audit is unset", func() {
-		Expect(auditEnv(nil)).To(BeNil())
+	It("returns AUDIT_ENABLED=true when audit is unset", func() {
+		Expect(auditEnv(nil)).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueTrue},
+		}))
 	})
 
-	It("returns nil when enabled is unset", func() {
-		Expect(auditEnv(&dchv1alpha1.Audit{})).To(BeNil())
+	It("returns AUDIT_ENABLED=true when enabled is unset", func() {
+		Expect(auditEnv(&dchv1alpha1.Audit{})).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueTrue},
+		}))
 	})
 
 	It("returns nil when disabled", func() {
@@ -1384,11 +1388,15 @@ var _ = Describe("reconcileAuditEnv", func() {
 		}))
 	})
 
-	It("leaves AUDIT_ENABLED unset when audit is nil", func() {
-		deploy := newDeployment(corev1.Container{Name: nameRestServiceContainer})
+	It("sets AUDIT_ENABLED=true on both service containers by default when audit is nil", func() {
+		deploy := newDeployment(
+			corev1.Container{Name: nameRestServiceContainer},
+			corev1.Container{Name: nameFlightServiceContainer},
+		)
 
-		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, nil, nameRestServiceContainer)).To(BeFalse())
-		Expect(envOf(deploy, nameRestServiceContainer)).To(BeEmpty())
+		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, nil, nameRestServiceContainer, nameFlightServiceContainer)).To(BeTrue())
+		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}))
+		Expect(envOf(deploy, nameFlightServiceContainer)).To(Equal([]corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}))
 	})
 
 	It("leaves AUDIT_ENABLED unset when disabled", func() {

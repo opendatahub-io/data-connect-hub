@@ -104,20 +104,20 @@ var _ = Describe("dc-controller", Ordered, func() {
 				DeferCleanup(fixture.ResetAudit)
 			})
 
-			It("is disabled by default when the CR has no audit section", func() {
-				fixture.AssertAuditDisabled()
+			It("is enabled by default when the CR has no audit section", func() {
+				fixture.AssertAuditEnabled()
 			})
 
-			It("sets AUDIT_ENABLED=true on both services when enabled", func() {
+			It("removes the audit env vars when explicitly disabled", func() {
+				fixture.DisableAudit()
+			})
+
+			It("sets AUDIT_ENABLED=true on both services when re-enabled", func() {
 				fixture.EnableAudit()
 			})
 
 			It("sets AUDIT_LOG_QUERIES=true on both services when query logging is enabled", func() {
 				fixture.EnableAuditQueryLogging()
-			})
-
-			It("removes the audit env vars when disabled again", func() {
-				fixture.DisableAudit()
 			})
 		})
 	})

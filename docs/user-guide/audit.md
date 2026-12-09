@@ -16,14 +16,14 @@ connection," and compliance.
 
 ## Is it on by default?
 
-**No.** Audit logging is **off by default**. An administrator has to turn it
-on for a given DCH instance.
+**Yes.** Audit logging is **on by default**. An administrator can turn it
+off for a given DCH instance.
 
-## How to turn it on
+## How to turn it off
 
 Audit logging is configured on the `DataConnectService` custom resource (the
 same resource that configures the rest of your DCH deployment). Add an
-`audit` section with `enabled: true`:
+`audit` section with `enabled: false`:
 
 ```yaml
 apiVersion: dataconnecthub.opendatahub.io/v1alpha1
@@ -32,7 +32,7 @@ metadata:
   name: default-dataconnectservice
 spec:
   audit:
-    enabled: true
+    enabled: false
 ```
 
 Apply it the same way you'd apply any other change to the CR, for example:
@@ -41,8 +41,8 @@ Apply it the same way you'd apply any other change to the CR, for example:
 oc apply -f dataconnectservice.yaml
 ```
 
-To turn audit logging back off, set `enabled: false` (or remove the `audit`
-section entirely — off is the default).
+To turn audit logging back on, set `enabled: true` (or remove the `audit`
+section entirely — on is the default).
 
 Changing this setting causes the REST and Flight service pods to restart, the
 same way changing any other setting on the CR does.
