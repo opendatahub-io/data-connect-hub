@@ -1069,6 +1069,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -1471,7 +1472,6 @@ dependencies = [
  "test-support",
  "tokio",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -2926,7 +2926,6 @@ dependencies = [
  "test-support",
  "tokio",
  "tracing",
- "url",
 ]
 
 [[package]]
