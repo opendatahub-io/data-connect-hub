@@ -922,21 +922,23 @@ func (r *DataConnectServiceReconciler) applyResources(
 		err := r.Get(ctx, client.ObjectKeyFromObject(obj), existing)
 
 		if apierrors.IsNotFound(err) {
-			var createErr error
-			if obj.GetKind() == kindClusterRole {
-				// Named apply, unlike collection POST, lets the API server check
-				// exact-name escalate for the operand's Secret-access roles.
-				createErr = r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller")) //nolint:staticcheck // Named SSA is required for name-restricted escalation on creation.
-			} else {
-				// SetControllerReference is checked above for every object before this branch.
-				// nosemgrep: go-kubernetes-client-no-owner-reference
-				createErr = r.Create(ctx, obj)
-			}
-			if err := createErr; err != nil {
-				if apierrors.IsAlreadyExists(err) {
+			// Named apply on creation, not a plain POST: everything the
+			// controller manages must be owned by the same field manager
+			// that later applies. A POST attributes the fields to the
+			// implicit client manager ("manager"), whose claim keeps any
+			// field the controller later stops applying on the object,
+			// because SSA cannot remove a field owned by another manager.
+			// For ClusterRoles named apply additionally lets the API
+			// server check exact-name escalate for Secret-access roles.
+			// SetControllerReference is checked above for every object before this branch.
+			// nosemgrep: go-kubernetes-client-no-owner-reference
+			//nolint:staticcheck // Named SSA is required for creation-time field ownership.
+			createErr := r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller"), client.ForceOwnership)
+			if createErr != nil {
+				if apierrors.IsAlreadyExists(createErr) {
 					continue
 				}
-				return fmt.Errorf("creating %s %s: %w", obj.GetKind(), obj.GetName(), err)
+				return fmt.Errorf("creating %s %s: %w", obj.GetKind(), obj.GetName(), createErr)
 			}
 			log.V(1).Info("created resource", "kind", obj.GetKind(), "name", obj.GetName())
 			continue
