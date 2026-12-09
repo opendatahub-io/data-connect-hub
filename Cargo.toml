@@ -87,7 +87,7 @@ clap = { version = "4.6", features = ["derive"] }
 # so a SQLite-only build does not enable the PostgreSQL driver.
 sqlx-fips = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "637e7025b1276ad3c08cc36e666b97fcfea4914c", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
 sqlx-fips-sqlite = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "637e7025b1276ad3c08cc36e666b97fcfea4914c", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "tls-none"] }
-libsqlite3-sys = "=0.39.0"
+libsqlite3-sys = "=0.40.0"
 bigdecimal = "0.4"
 async-trait = "0.1"
 async-stream = "0.3"
