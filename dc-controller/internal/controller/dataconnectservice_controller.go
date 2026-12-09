@@ -812,7 +812,7 @@ func (r *DataConnectServiceReconciler) ensureInitDataConnectionTypes(ctx context
 			continue
 		}
 
-		data, err := os.ReadFile(filepath.Join(typesDir, entry.Name()))
+		data, err := os.ReadFile(filepath.Join(typesDir, entry.Name())) //nolint:gosec // reads controller-bundled connection-type manifests
 		if err != nil {
 			log.Error(err, "failed to read connection type file", "file", entry.Name())
 			continue
