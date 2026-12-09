@@ -122,11 +122,10 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Fork of latchset/kryoptic supplying ossl and rustls-ossl with the FIPS fixes
-# listed in the [patch.crates-io] section of the workspace Cargo.toml. Remove
-# along with that section once the fixes are released upstream.
+# Pinned upstream commit supplying ossl and rustls-ossl with the FIPS fixes
+# listed in the [patch.crates-io] section of the workspace Cargo.toml.
 allow-git = [
-    "https://github.com/loicmarchal/kryoptic",
+    "https://github.com/latchset/kryoptic",
     "https://github.com/praxis-proxy/sqlx",
     # Fork of neo4j-labs/neo4rs making the rustls ring feature optional.
     "https://github.com/opendatahub-io/neo4rs",

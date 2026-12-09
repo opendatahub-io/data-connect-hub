@@ -121,9 +121,9 @@ mime = "0.3"
 url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"] }
 # rustls CryptoProvider backed by OpenSSL 3's provider layer, reaching the
-# RHEL FIPS provider. Pinned exactly: published at 0.0.1, so semver gives no
+# RHEL FIPS provider. Pinned exactly: published at 0.0.2, so semver gives no
 # compatibility guarantee.
-rustls-ossl = "=0.0.1"
+rustls-ossl = "=0.0.2"
 # Transitive dependency of rustls-ossl, declared directly only to turn on
 # its "log" feature: every failed OpenSSL call then emits the OpenSSL error
 # stack through `log::error!`. Without it rustls flattens the cause into
@@ -148,22 +148,19 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = [
 ] }
 tracing-opentelemetry = "0.33"
 
-# Both crates are consumed from a fork carrying fixes that rustls-ossl 0.0.1
-# and ossl 1.5.4 need on RHEL 9 in FIPS mode, where libcrypto 3.5 is paired
+# Both crates are consumed from upstream at a pinned commit carrying fixes
+# rustls-ossl 0.0.2 and ossl 1.5.5 need on RHEL 9 in FIPS mode, where libcrypto 3.5 is paired
 # with the frozen 3.0.7 FIPS module: the RNG drawing from the configured
 # library context, signature mechanism selection by provider capability
 # rather than libcrypto version, FIPS reporting for the TLS KDFs, ChaCha20
 # excluded from FIPS, an error instead of a provider that cannot complete
 # a handshake, TLS key shares expanded to the uncompressed point form, and
 # signature verification reporting the context's FIPS state.
-# Tracked on the dch-fips branch so builds stay reproducible while fixes are
-# updated together.
-#
 # Drop this section, and the allow-git entry in deny.toml, once the fixes are
-# released upstream: https://github.com/latchset/kryoptic
+# released upstream.
 [patch.crates-io]
 # 0.8.0 with the hardcoded tokio-rustls "ring" feature made optional; drop
 # this entry, and the allow-git entry in deny.toml, once a release carries it.
 neo4rs = { git = "https://github.com/opendatahub-io/neo4rs", tag = "v0.8.0-odh.1" }
-ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
-rustls-ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
+ossl = { git = "https://github.com/latchset/kryoptic", rev = "92f3562f24c7fdf0de3d37969c6c7c5ba7aa9619" }
+rustls-ossl = { git = "https://github.com/latchset/kryoptic", rev = "92f3562f24c7fdf0de3d37969c6c7c5ba7aa9619" }
