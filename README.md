@@ -164,6 +164,7 @@ enabled = false
 
 [connectors.default]
 connection_timeout_secs = 10
+# Statement execution cap (postgres, sqlite connectors); 0 = disabled
 request_timeout_secs = 30
 read_timeout_secs = 30
 # Maximum bytes per binary download (s3, uri connectors); 0 = unlimited

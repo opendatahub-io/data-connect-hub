@@ -15,7 +15,7 @@ A connector is a data-source integration that enables Data Connect Hub to connec
 | `uri` | User provides a base URI with `http://`. Example: `http://host/` | User provides a base URI with `https://` and may set a custom CA via `CA_CERT`. Example: `https://host/` | Binary or tabular | • **Input:** JSON with `path` (required). Optional: `data_path` (nested-array selector for JSON responses), `format` (override auto-detection).<br>• **Tabular formats:** Parquet, CSV, JSON, JSONL — inferred from response `Content-Type` header, then file extension, unless `format` is set.<br>• **Example:** `{"path":"/api/data"}` | Planned — TLS is the only cryptography involved. The connector signs no requests: it authenticates with a bearer token or HTTP Basic header, and buffers responses in memory rather than through the object-storage stack used by `s3` |
 
 > **Note**: Binary downloads from the `s3` and `uri` connectors are subject to a configurable per-download size limit — see [Binary download size limit](#4-binary-download-size-limit).
-> **Note**: Queries through the `postgres` connector are bounded by configurable statement timeouts and run with the connection's database privileges — see [Query timeouts](#4-query-timeouts) and [Credential least privilege](#5-credential-least-privilege).
+> **Note**: Queries through the `postgres` and `sqlite` connectors are bounded by configurable statement timeouts — see [Query timeouts](#4-query-timeouts). Queries through the `postgres` connector run with the connection's database privileges — see [Credential least privilege](#5-credential-least-privilege).
 
 # 2. URI destination policy
 
@@ -180,13 +180,16 @@ Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the con
 
 # 4. Query timeouts
 
-The `postgres` connector sets a server-side limit on every pooled connection so that a single runaway query cannot exhaust the database:
+The `postgres` and `sqlite` connectors bound every SQL statement so that a single runaway query cannot exhaust the data source:
 
 | | |
 |---|---|
-| `requestTimeout` | Applied as PostgreSQL's `statement_timeout`. Any single SQL statement that runs longer is cancelled; the client receives a `query exceeded the statement timeout` error. |
+| `requestTimeout` (postgres) | Applied as PostgreSQL's `statement_timeout`. Any single SQL statement that runs longer is cancelled; the client receives a `query exceeded the statement timeout` error. |
+| `requestTimeout` (sqlite) | Applied by the connector as a per-statement execution-time cap. A statement that runs longer is interrupted with the same `query exceeded the statement timeout` error. SQLite has no server-side timeout, so the cap is enforced by the connector itself. |
 
-`requestTimeout` defaults to 30 seconds. PostgreSQL `readTimeout` consumer-progress enforcement is not currently implemented; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
+`requestTimeout` defaults to 30 seconds; set `0` to disable the cap for either connector. On a streamed `sqlite` read the cap is wall-clock time per statement, so the time the client spends consuming rows counts toward it — a client that consumes a large result more slowly than `requestTimeout` gets the statement interrupted.
+
+`readTimeout` consumer-progress enforcement is not currently implemented for `postgres`; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
 
 ## Configure the limits
 
@@ -199,6 +202,9 @@ spec:
       - name: postgres
         enabled: true
         requestTimeout: 5m
+      - name: sqlite
+        enabled: true
+        requestTimeout: 1m
 ```
 
 Omitting `requestTimeout` leaves the connector on the 30-second default.
