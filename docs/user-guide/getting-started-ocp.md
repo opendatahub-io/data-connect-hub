@@ -9,7 +9,7 @@ Before you begin, make sure you have the following:
 * The `oc` command
 * Cluster admin permissions  
 * jq, curl, grpcurl, openssl, python3.11+ installed. Install grpcurl with go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest
-* RHOAI or ODH installed and DataScienceClusterInitialization is ready:
+* RHOAI installed and DSCInitialization is ready:
 
   ```sh
   oc get dsci -A
@@ -28,6 +28,9 @@ Before you begin, make sure you have the following:
   ```
 
   The installation steps below update `default-dsc` if it exists or create it if there is no DSC.
+
+  This guide assumes the default DCH infrastructure namespace, `redhat-dch-infra`.
+  It does not install RHOAI or set a DSC namespace override.
 * DCH uses a Postgres database to store its metadata. As a cluster admin, you can create a Postgres database with the CloudNativePG operator as follows:
   * If it is not already installed, install the Postgres operator:
 
@@ -139,19 +142,10 @@ Neither platform admin nor tenant admin should be assumed to be a cluster admin 
 
 DCH uses a Postgres database to store its metadata. For FIPS compliance, PostgreSQL password authentication is disabled, so the metadata database uses only client-certificate authentication.
 
-* Select and create the DCH infrastructure namespace before installing the database. Use the RHOAI command:
+* Create the DCH infrastructure namespace before installing the database:
 
   ```sh
   DCH_NAMESPACE=redhat-dch-infra
-  ```
-
-  For ODH, use this command instead:
-
-  ```sh
-  DCH_NAMESPACE=odh-dch-infra
-  ```
-
-  ```sh
   oc create namespace "$DCH_NAMESPACE"
   ```
 
