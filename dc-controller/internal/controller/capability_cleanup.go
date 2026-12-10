@@ -133,7 +133,7 @@ func (r *DataConnectServiceReconciler) reconcileCapability(ctx context.Context) 
 		waiting, err := r.cleanupDisabledApplication(ctx, cr, reader)
 		if err != nil {
 			cfg := r.readPlatformConfig(ctx, cr.Namespace)
-			_, statusErr := r.rejectApplication(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)}, &cfg, "CleanupFailed", err.Error())
+			_, statusErr := r.rejectApplication(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)}, &cfg, cr.Generation, "CleanupFailed", err.Error())
 			if statusErr != nil && !apierrors.IsNotFound(statusErr) {
 				return true, ctrl.Result{}, statusErr
 			}
@@ -223,7 +223,7 @@ func (r *DataConnectServiceReconciler) cleanupCapabilityBindings(ctx context.Con
 func (r *DataConnectServiceReconciler) cleanupDisabledApplication(ctx context.Context, cr *dchv1alpha1.DataConnectService, reader client.Reader) (bool, error) {
 	if cr.DeletionTimestamp.IsZero() {
 		cfg := r.readPlatformConfig(ctx, cr.Namespace)
-		if _, err := r.updateStatus(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)}, &cfg, "Removing", func(obj *dchv1alpha1.DataConnectService) {
+		if _, err := r.updateStatus(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)}, &cfg, "Removing", cr.Generation, func(obj *dchv1alpha1.DataConnectService) {
 			r.setCondition(obj, conditionTypeReady, metav1.ConditionFalse, "CapabilityRemoving", "Removing application resources while preserving this DataConnectService")
 		}); err != nil {
 			return true, err
@@ -257,7 +257,7 @@ func (r *DataConnectServiceReconciler) cleanupDisabledApplication(ctx context.Co
 		return false, nil
 	}
 	cfg := r.readPlatformConfig(ctx, cr.Namespace)
-	_, err = r.updateStatus(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)}, &cfg, "Disabled", func(obj *dchv1alpha1.DataConnectService) {
+	_, err = r.updateStatus(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)}, &cfg, "Disabled", cr.Generation, func(obj *dchv1alpha1.DataConnectService) {
 		r.setCondition(obj, conditionTypeReady, metav1.ConditionFalse, "CapabilityDisabled", "Data Connect Hub capability is disabled")
 		r.setCondition(obj, conditionTypeProvisioningSucceeded, metav1.ConditionFalse, "CapabilityDisabled", "Application resources have been removed")
 		r.setCondition(obj, conditionTypeDegraded, metav1.ConditionFalse, "CapabilityDisabled", "Application cleanup completed")

@@ -20,6 +20,10 @@ limitations under the License.
 package support
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -27,6 +31,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -200,7 +205,12 @@ func (e *E2EFixture) ReconcileFlightConnectorConfig(
 // ResetFlightConnectorConfig restores the default connector configuration and Flight deployment strategy.
 func (e *E2EFixture) ResetFlightConnectorConfig() {
 	current := &dchv1alpha1.DataConnectService{}
-	Expect(e.k8sClient.Get(e.ctx, e.dcsKey, current)).To(Succeed())
+	err := e.k8sClient.Get(e.ctx, e.dcsKey, current)
+	if apierrors.IsNotFound(err) {
+		// Tolerate cleanups running after the cluster teardown (see ResetAudit).
+		return
+	}
+	Expect(err).To(Succeed())
 	if current.Spec.FlightService != nil && len(current.Spec.FlightService.Connectors) > 0 {
 		By("restoring default Flight connector configuration")
 		e.useRecreateFlightDeploymentStrategy()
@@ -213,11 +223,12 @@ func (e *E2EFixture) ResetFlightConnectorConfig() {
 	e.restoreFlightDeploymentStrategy()
 }
 
-// AssertAuditDisabled verifies that the audit environment variables are
-// absent from both service containers.
-func (e *E2EFixture) AssertAuditDisabled() {
-	By("verifying AUDIT_ENABLED is absent from the service containers")
-	e.assertAuditEnvOnContainers(false, false)
+// AssertAuditEnabled verifies that AUDIT_ENABLED is set to true and
+// AUDIT_LOG_QUERIES is absent on both service containers (the default
+// state when the CR has no audit section).
+func (e *E2EFixture) AssertAuditEnabled() {
+	By("verifying AUDIT_ENABLED=true on the service containers")
+	e.assertAuditEnvOnContainers(true, false)
 }
 
 // EnableAudit patches spec.audit.enabled=true and verifies reconciliation.
@@ -253,9 +264,32 @@ func (e *E2EFixture) EnableAuditQueryLogging() {
 	e.assertAuditEnvOnContainers(true, true)
 }
 
+// debugDumpAuditState dumps audit-related cluster state for offline diagnosis.
+func (e *E2EFixture) debugDumpAuditState(stage string) {
+	dir := os.Getenv("DCH_E2E_DEBUG_DUMP")
+	if dir == "" {
+		return
+	}
+	Expect(os.MkdirAll(dir, 0o755)).To(Succeed())
+	dumps := [][]string{
+		{"get", "dataconnectservice", dcsName, "-n", applicationNamespace, "-o", "yaml"},
+		{"get", "deployment", restDeploymentName, "-n", applicationNamespace, "-o", "yaml"},
+		{"get", "deployment", e.flightServiceName, "-n", applicationNamespace, "-o", "yaml"},
+		{"get", "events", "-n", applicationNamespace, "--sort-by=.lastTimestamp"},
+		{"logs", "-n", "dc-controller-system", "deployment/" + managerDeployment, "--tail=400"},
+	}
+	for _, args := range dumps {
+		out, _ := exec.Command("kubectl", args...).CombinedOutput()
+		name := stage + "-" + strings.Join(args[1:len(args)-1], "-")
+		name = strings.NewReplacer("/", "_", ":", "_").Replace(name) + ".txt"
+		_ = os.WriteFile(filepath.Join(dir, name), out, 0o644)
+	}
+}
+
 // DisableAudit patches spec.audit.enabled=false and verifies reconciliation.
 // logQueries stays set to verify it is subordinate to enabled.
 func (e *E2EFixture) DisableAudit() {
+	e.debugDumpAuditState("before-disable")
 	// See ReconcileFlightConnectorConfig for why Recreate is set before the patch.
 	e.useRecreateFlightDeploymentStrategy()
 	By("disabling audit logging")
@@ -267,15 +301,23 @@ func (e *E2EFixture) DisableAudit() {
 
 	By("waiting for the audit change to reconcile and become Ready")
 	e.waitForDCSReady(patched.Generation, 2, 2)
+	e.debugDumpAuditState("after-disable")
 	e.assertAuditEnvOnContainers(false, false)
 }
 
-// ResetAudit restores audit logging to disabled and the Flight deployment strategy.
+// ResetAudit restores default audit logging (enabled, no query logging)
+// and the Flight deployment strategy.
 func (e *E2EFixture) ResetAudit() {
 	current := &dchv1alpha1.DataConnectService{}
-	Expect(e.k8sClient.Get(e.ctx, e.dcsKey, current)).To(Succeed())
+	// A failed spec in the ordered suite defers cleanups to the end of the
+	// run, after the cluster teardown; the CR may already be gone.
+	err := e.k8sClient.Get(e.ctx, e.dcsKey, current)
+	if apierrors.IsNotFound(err) {
+		return
+	}
+	Expect(err).To(Succeed())
 	if current.Spec.Audit != nil {
-		By("restoring audit logging to disabled")
+		By("restoring default audit logging")
 		e.useRecreateFlightDeploymentStrategy()
 		patched := e.patchDCS(func(dcs *dchv1alpha1.DataConnectService) {
 			dcs.Spec.Audit = nil
@@ -287,32 +329,36 @@ func (e *E2EFixture) ResetAudit() {
 }
 
 // assertAuditEnvOnContainers asserts the audit environment variables'
-// presence and value on the rest-server and flight-server containers.
+// presence and value on the rest-server and flight-server containers. The
+// deployment spec can lag the Ready/observedGeneration gates by a reconcile,
+// so settle instead of failing on the first read.
 func (e *E2EFixture) assertAuditEnvOnContainers(wantEnabled, wantLogQueries bool) {
 	deployments := map[string]string{
 		restDeploymentName:  "rest-server",
 		e.flightServiceName: "flight-server",
 	}
-	for deploymentName, containerName := range deployments {
-		deployment := &appsv1.Deployment{}
-		deploymentKey := types.NamespacedName{Name: deploymentName, Namespace: applicationNamespace}
-		Expect(e.k8sClient.Get(e.ctx, deploymentKey, deployment)).To(Succeed())
-		for _, check := range []struct {
-			name string
-			want bool
-		}{
-			{name: "AUDIT_ENABLED", want: wantEnabled},
-			{name: "AUDIT_LOG_QUERIES", want: wantLogQueries},
-		} {
-			value, found := auditEnvOf(deployment, containerName, check.name)
-			if check.want {
-				Expect(found).To(BeTrue(), "expected %s on %s in %s", check.name, containerName, deploymentName)
-				Expect(value).To(Equal("true"), "unexpected %s on %s in %s", check.name, containerName, deploymentName)
-			} else {
-				Expect(found).To(BeFalse(), "expected no %s on %s in %s", check.name, containerName, deploymentName)
+	Eventually(func(g Gomega) {
+		for deploymentName, containerName := range deployments {
+			deployment := &appsv1.Deployment{}
+			deploymentKey := types.NamespacedName{Name: deploymentName, Namespace: applicationNamespace}
+			g.Expect(e.k8sClient.Get(e.ctx, deploymentKey, deployment)).To(Succeed())
+			for _, check := range []struct {
+				name string
+				want bool
+			}{
+				{name: "AUDIT_ENABLED", want: wantEnabled},
+				{name: "AUDIT_LOG_QUERIES", want: wantLogQueries},
+			} {
+				value, found := auditEnvOf(deployment, containerName, check.name)
+				if check.want {
+					g.Expect(found).To(BeTrue(), "expected %s on %s in %s", check.name, containerName, deploymentName)
+					g.Expect(value).To(Equal("true"), "unexpected %s on %s in %s", check.name, containerName, deploymentName)
+				} else {
+					g.Expect(found).To(BeFalse(), "expected no %s on %s in %s", check.name, containerName, deploymentName)
+				}
 			}
 		}
-	}
+	}, 1*time.Minute, 1*time.Second).Should(Succeed())
 }
 
 // auditEnvOf returns the value of the named environment variable on the
@@ -365,7 +411,13 @@ func (e *E2EFixture) restoreFlightDeploymentStrategy() {
 
 	flightDeployment := &appsv1.Deployment{}
 	flightDeploymentKey := types.NamespacedName{Name: e.flightServiceName, Namespace: applicationNamespace}
-	Expect(e.k8sClient.Get(e.ctx, flightDeploymentKey, flightDeployment)).To(Succeed())
+	err := e.k8sClient.Get(e.ctx, flightDeploymentKey, flightDeployment)
+	if apierrors.IsNotFound(err) {
+		// Tolerate cleanups running after the application namespace is gone.
+		e.originalFlightDeploymentStrategy = nil
+		return
+	}
+	Expect(err).To(Succeed())
 	flightDeploymentBase := flightDeployment.DeepCopy()
 	flightDeployment.Spec.Strategy = *e.originalFlightDeploymentStrategy.DeepCopy()
 	Expect(e.k8sClient.Patch(e.ctx, flightDeployment, client.MergeFrom(flightDeploymentBase))).To(Succeed())

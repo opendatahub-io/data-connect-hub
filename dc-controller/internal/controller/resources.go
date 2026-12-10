@@ -718,13 +718,15 @@ func traceEnv(trace *dchv1alpha1.Trace) []corev1.EnvVar {
 }
 
 // auditEnv maps spec.audit onto the audit logging environment variables,
-// returning none when audit logging is disabled (the default).
+// returning none only when audit logging is explicitly disabled; a missing
+// audit section means audit logging is on (the default).
 func auditEnv(audit *dchv1alpha1.Audit) []corev1.EnvVar {
-	if audit == nil || audit.Enabled == nil || !*audit.Enabled {
+	enabled := audit == nil || audit.Enabled == nil || *audit.Enabled
+	if !enabled {
 		return nil
 	}
 	vars := []corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}
-	if audit.LogQueries != nil && *audit.LogQueries {
+	if audit != nil && audit.LogQueries != nil && *audit.LogQueries {
 		vars = append(vars, corev1.EnvVar{Name: envAuditLogQueries, Value: valueTrue})
 	}
 	return vars
@@ -732,8 +734,8 @@ func auditEnv(audit *dchv1alpha1.Audit) []corev1.EnvVar {
 
 // reconcileAuditEnv reconciles the audit logging environment variables in
 // deployments, removing stale variables when audit logging (or query
-// logging) is disabled so that clearing spec.audit actually turns it off
-// in the running containers.
+// logging) is explicitly disabled so that turning spec.audit off actually
+// turns it off in the running containers.
 func reconcileAuditEnv(resources []*unstructured.Unstructured, audit *dchv1alpha1.Audit, containerNames ...string) bool {
 	wanted := make(map[string]bool, len(containerNames))
 	for _, name := range containerNames {
@@ -920,21 +922,23 @@ func (r *DataConnectServiceReconciler) applyResources(
 		err := r.Get(ctx, client.ObjectKeyFromObject(obj), existing)
 
 		if apierrors.IsNotFound(err) {
-			var createErr error
-			if obj.GetKind() == kindClusterRole {
-				// Named apply, unlike collection POST, lets the API server check
-				// exact-name escalate for the operand's Secret-access roles.
-				createErr = r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller")) //nolint:staticcheck // Named SSA is required for name-restricted escalation on creation.
-			} else {
-				// SetControllerReference is checked above for every object before this branch.
-				// nosemgrep: go-kubernetes-client-no-owner-reference
-				createErr = r.Create(ctx, obj)
-			}
-			if err := createErr; err != nil {
-				if apierrors.IsAlreadyExists(err) {
+			// Named apply on creation, not a plain POST: everything the
+			// controller manages must be owned by the same field manager
+			// that later applies. A POST attributes the fields to the
+			// implicit client manager ("manager"), whose claim keeps any
+			// field the controller later stops applying on the object,
+			// because SSA cannot remove a field owned by another manager.
+			// For ClusterRoles named apply additionally lets the API
+			// server check exact-name escalate for Secret-access roles.
+			// SetControllerReference is checked above for every object before this branch.
+			// nosemgrep: go-kubernetes-client-no-owner-reference
+			//nolint:staticcheck // Named SSA is required for creation-time field ownership.
+			createErr := r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller"), client.ForceOwnership)
+			if createErr != nil {
+				if apierrors.IsAlreadyExists(createErr) {
 					continue
 				}
-				return fmt.Errorf("creating %s %s: %w", obj.GetKind(), obj.GetName(), err)
+				return fmt.Errorf("creating %s %s: %w", obj.GetKind(), obj.GetName(), createErr)
 			}
 			log.V(1).Info("created resource", "kind", obj.GetKind(), "name", obj.GetName())
 			continue
