@@ -1050,6 +1050,79 @@ You should see something similar to this
 Value Prompt for reasoning type is:Solve the bat and ball problem
 ```
 
+# Troubleshooting DCH
+
+## Flight fails because the Gateway does not negotiate HTTP/2
+
+REST requests can succeed while Flight SQL fails if the external Gateway Route
+does not negotiate HTTP/2. Enabling HTTP/2 on the ingress and configuring an
+explicit Route certificate/key are necessary, but are not sufficient when
+another Route explicitly uses the same certificate. HAProxy disables ALPN for
+shared certificates to prevent HTTP/2 connection coalescing across hostnames.
+Copying the ingress wildcard certificate onto the Gateway Route can therefore
+still leave HTTP/2 disabled, for example when another application also uses an
+explicit copy of that wildcard certificate.
+
+First check actual TLS negotiation, using OpenSSL 3 and the trusted CA bundle
+configured earlier:
+
+```sh
+GW_HOST=$(oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}')
+openssl s_client -connect "${GW_HOST}:443" -servername "$GW_HOST" \
+  -alpn h2 -CAfile "$DCH_CA_CERT" -verify_hostname "$GW_HOST" -verify_return_error </dev/null
+```
+
+If certificate verification succeeds but `ALPN protocol: h2` is absent, check
+whether other Routes explicitly use the same certificate. A second Secret
+containing the same wildcard certificate does not provide a distinct
+certificate.
+
+If a suitable hostname-specific certificate already exists on the cluster,
+reuse its certificate and matching private key. The certificate must be valid
+for `GW_HOST`, unexpired, trusted by the client CA bundle, and not explicitly
+shared by another Route. The following Secret name is an example, not a Secret
+created by the DCH installation; select an existing administrator-provided
+Secret before continuing:
+
+```sh
+GATEWAY_TLS_SECRET=dch-http2-gateway-tls
+GATEWAY_TLS_NAMESPACE=openshift-ingress
+
+# Inspect and verify only the public certificate before updating the Route.
+oc get secret "$GATEWAY_TLS_SECRET" -n "$GATEWAY_TLS_NAMESPACE" \
+  -o jsonpath='{.data.tls\.crt}' | base64 -d > gateway-route.crt
+openssl x509 -in gateway-route.crt -noout -subject -issuer -dates -ext subjectAltName
+openssl verify -CAfile "$DCH_CA_CERT" -verify_hostname "$GW_HOST" gateway-route.crt
+```
+
+After verification succeeds, patch only the external OpenShift **Route**
+(`route.openshift.io`), not the DCH Gateway API `HTTPRoute`:
+
+```sh
+oc get secret "$GATEWAY_TLS_SECRET" -n "$GATEWAY_TLS_NAMESPACE" -o json \
+  | jq '{spec:{tls:{certificate:(.data["tls.crt"] | @base64d),key:(.data["tls.key"] | @base64d)}}}' \
+  | oc patch route data-science-gateway -n openshift-ingress --type=merge --patch-file=/dev/stdin
+```
+
+This reuses an existing certificate/key without printing the private key or
+writing it to a local file. It does not issue a certificate or require access to
+the ingress CA signing key. Keep the Gateway managed and leave its listeners,
+namespace allowlist, the DCH HTTPRoute and ReferenceGrants, and other
+applications' Routes unchanged. If no suitable certificate exists, ask the
+cluster administrator to provide one; do not disable TLS verification or change
+another application's TLS configuration to work around this restriction.
+
+Allow the router to reload, then repeat the `openssl s_client` check above.
+Require successful CA/hostname verification and `ALPN protocol: h2`. Repeat the
+SDK Flight SQL query from this guide to verify gRPC end to end; a successful
+REST request alone is not sufficient. If ALPN is still absent, recheck whether
+the selected certificate is explicitly shared by another Route.
+
+The Route contains a copy of the certificate/key, not a reference to the Secret.
+Refresh that copy when the source certificate rotates and before it expires,
+then repeat TLS, ALPN, and Flight verification. Use the administrator-supplied
+CA bundle if the replacement certificate uses a different CA.
+
 # REST API
 
 The documentation for the REST API for Data Connect Hub can be found here:  
