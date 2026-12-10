@@ -171,11 +171,13 @@ DCH has three roles:
 
 Neither platform admin nor tenant admin should be assumed to be a cluster admin in RHOAI.
 
+The setup steps below are performed by the platform administrator or tenant administrator with Kubernetes permissions for the relevant namespace. A cluster administrator can read any Secret and therefore can mint either database's client certificate; this does not mean that DCH data users can do so. Ordinary `dch-read` and `dch-read-write` users receive only DCH API permissions and must not be able to create databases, read the CloudNativePG CA, or mint client certificates.
+
 # Install DCH
 
 ## Install DCH database
 
-DCH uses a Postgres database to store its metadata. For FIPS compliance, PostgreSQL password authentication is disabled, so the metadata database uses only client-certificate authentication.
+DCH uses a Postgres database to store its metadata. For FIPS compliance, PostgreSQL password authentication is disabled, so the metadata database uses only client-certificate authentication. Run this section as the platform administrator.
 
 * Create the DCH infrastructure namespace before installing the database:
 
@@ -185,7 +187,6 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
   ```
 
   If the namespace already exists, use it without recreating it. Keep `DCH_NAMESPACE` in the same shell for the following steps.
-
 * Create the CloudNativePG cluster. CloudNativePG generates the PostgreSQL server certificate and CA automatically:
   ```sh
   oc apply -n "$DCH_NAMESPACE" -f - <<'EOF'
@@ -213,25 +214,30 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
   ```
 * Extract the CloudNativePG CA certificate and key:
   ```sh
-  oc get secret dch-postgres-ca -n "$DCH_NAMESPACE" \
-    -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/cnpg-ca.crt
+  CERT_DIR="$(mktemp -d)"
+  chmod 700 "$CERT_DIR"
+  umask 077
+  trap 'rm -rf "$CERT_DIR"' EXIT
 
   oc get secret dch-postgres-ca -n "$DCH_NAMESPACE" \
-    -o jsonpath='{.data.ca\.key}' | base64 -d > /tmp/cnpg-ca.key
+    -o jsonpath='{.data.ca\.crt}' | base64 -d > "$CERT_DIR/ca.crt"
+
+  oc get secret dch-postgres-ca -n "$DCH_NAMESPACE" \
+    -o jsonpath='{.data.ca\.key}' | base64 -d > "$CERT_DIR/ca.key"
   ```
 
 * Create a client certificate signed by the CloudNativePG CA. The client certificate’s common name must be exactly `dch`, because PostgreSQL uses that value as the database user name:
   ```sh
   openssl req -newkey rsa:3072 -sha256 -nodes \
-    -keyout client.key \
-    -out client.csr \
+    -keyout "$CERT_DIR/client.key" \
+    -out "$CERT_DIR/client.csr" \
     -subj "/CN=dch"
 
-  openssl x509 -req -sha256 -in client.csr \
-    -CA /tmp/cnpg-ca.crt \
-    -CAkey /tmp/cnpg-ca.key \
+  openssl x509 -req -sha256 -in "$CERT_DIR/client.csr" \
+    -CA "$CERT_DIR/ca.crt" \
+    -CAkey "$CERT_DIR/ca.key" \
     -CAcreateserial \
-    -out client.crt \
+    -out "$CERT_DIR/client.crt" \
     -days 365 \
     -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth")
   ```
@@ -247,9 +253,9 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
   oc create secret generic dch-database-config \
     --from-literal=secret-config.toml="[database]
   url = \"postgresql://dch@dch-postgres-rw.${DCH_NAMESPACE}.svc.cluster.local:5432/dataconnecthub?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key\"" \
-    --from-file=postgresql-ca.crt=/tmp/cnpg-ca.crt \
-    --from-file=postgresql-client.crt=client.crt \
-    --from-file=postgresql-client.key=client.key \
+    --from-file=postgresql-ca.crt="$CERT_DIR/ca.crt" \
+    --from-file=postgresql-client.crt="$CERT_DIR/client.crt" \
+    --from-file=postgresql-client.key="$CERT_DIR/client.key" \
     -n "$DCH_NAMESPACE" \
     --dry-run=client -o yaml | oc apply -f -
   ```
@@ -262,6 +268,12 @@ DCH uses a Postgres database to store its metadata. For FIPS compliance, Postgre
   NAME                  TYPE     DATA   AGE
   dch-database-config   Opaque   4      25h
   ```
+
+> **Security warning:** With PostgreSQL `cert` authentication, a certificate
+> signed by this CloudNativePG CA is the database credential. Anyone who can read
+> the `dch-postgres-ca` Secret in the infrastructure namespace can read its private CA key,
+> mint a `/CN=dch` client certificate, and connect directly to the metadata
+> database. Do not grant read access to that Secret to DCH tenant or data users.
 
 ## Install DCH operator
 
@@ -582,6 +594,21 @@ You should see:
   NAME                     TYPE     DATA   AGE
   tenant-database-secret   Opaque   4      60s
 ```
+
+
+> **Security warning:** With PostgreSQL `cert` authentication, a certificate
+> signed by the CloudNativePG CA is the database credential. Anyone who can read
+> the tenant namespace's `dch-tenant-postgres-ca` Secret can read its private CA
+> key, mint a `/CN=tenant_a` client certificate, and connect directly to the
+> database—even if they have no DCH role. Do not grant tenant-namespace admin
+> capabilities or read access to that Secret to ordinary DCH data users. To verify
+> that a data user cannot mint credentials, run this command as that user:
+>
+> ```sh
+> oc auth can-i get secret/dch-tenant-postgres-ca -n "$TENANT_NAMESPACE"
+> ```
+>
+> The expected result is `no`.
 
 CloudNativePG can renew its managed CA, and the client certificate has its own
 expiry. The CA and client certificate copied into `tenant-database-secret` do not
