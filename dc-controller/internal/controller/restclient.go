@@ -37,8 +37,8 @@ import (
 )
 
 const (
-	maxResponseBodyBytes    = 1 << 20 // 1 MiB
-	saTokenPath             = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	maxResponseBodyBytes    = 1 << 20                                               // 1 MiB
+	saTokenPath             = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // projected token file path, not a credential
 	serviceCABundlePath     = "/var/run/secrets/openshift-service-ca/service-ca.crt"
 	connectionTypesResource = "connection-types"
 	connectionsResource     = "connections"
