@@ -236,33 +236,6 @@ spec:
 EOF
 ```
 
-### Enforce FIPS mode
-
-On a FIPS-enabled cluster, you can make DCH fail startup unless its OpenSSL contexts report FIPS mode. Add `DCH_REQUIRE_FIPS=1` to both service sections of the `DataConnectService` custom resource before applying it:
-
-```yaml
-spec:
-  restService:
-    env:
-      - name: DCH_REQUIRE_FIPS
-        value: "1"
-  flightService:
-    env:
-      - name: DCH_REQUIRE_FIPS
-        value: "1"
-```
-
-The controller applies the environment variable to the REST and Flight containers. Both services read it once at startup, so changing it requires a rollout. To restart an existing installation after updating the custom resource, run:
-
-```sh
-oc rollout restart deployment/dch-rest-service -n dch-services
-oc rollout restart deployment/dch-default-dataconnectservice-flight -n dch-services
-oc rollout status deployment/dch-rest-service -n dch-services
-oc rollout status deployment/dch-default-dataconnectservice-flight -n dch-services
-```
-
-Leave `DCH_REQUIRE_FIPS` unset on a non-FIPS cluster. Setting it does not enable FIPS mode; it only makes the services refuse to start when OpenSSL does not report FIPS.
-
  You should see the tokenReviewAudience obtained by the script, for example:  
  
 ```

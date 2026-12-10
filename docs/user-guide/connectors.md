@@ -2,7 +2,7 @@
 
 A connector is a data-source integration that enables Data Connect Hub to connect to an external system and read data in a supported format.
 
-> **Note**: Data Connect Hub ships one build for both FIPS and non-FIPS clusters. `DCH_REQUIRE_FIPS` is an explicit environment variable set by the deployment administrator on the REST and Flight containers; it is not inferred from the cluster's FIPS flag and is not a connector credential. The **FIPS-mode deployment** and **Non-FIPS-mode deployment** columns describe connector support in those deployments.
+> **Note**: Data Connect Hub ships one build for both FIPS and non-FIPS clusters. The **FIPS-mode deployment** and **Non-FIPS-mode deployment** columns describe connector support in those deployments.
 
 | Connector | Unencrypted network transport | TLS-encrypted network transport | Supported ingestion | Input format | FIPS-mode deployment | Non-FIPS-mode deployment |
 | --- | --- | --- | --- | --- | --- | --- |
