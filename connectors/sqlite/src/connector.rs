@@ -1,6 +1,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use arrow::array::{ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -17,11 +18,23 @@ use commons::api::connector::CredentialsResolver;
 use commons::api::connector::FlightConnector;
 use commons::utils::config::ConnectorConfig;
 use moka::future::Cache;
-use sqlx::sqlite::SqliteRow;
+use sqlx::sqlite::{SqliteConnection, SqliteRow};
 use sqlx::{AssertSqlSafe, Column, Executor, Row, SqlSafeStr, SqlitePool, Statement, TypeInfo};
 use sqlx_fips_sqlite as sqlx;
 
 const KEY_URI: &str = "URI";
+const SQLITE_INTERRUPT_CODE: &str = "9";
+
+pub(crate) fn map_sqlx_error(e: sqlx::Error) -> ConnectorError {
+    // SQLITE_INTERRUPT originates from the progress handler: the statement
+    // exceeded the execution-time cap.
+    if let sqlx::Error::Database(ref db_err) = e
+        && db_err.code().as_deref() == Some(SQLITE_INTERRUPT_CODE)
+    {
+        return ConnectorError::InvalidRequest("query exceeded the statement timeout".to_string());
+    }
+    ConnectorError::SQLError(e.to_string())
+}
 
 pub struct SqliteConnector {
     pools: Cache<String, SqlitePool>,
@@ -89,7 +102,10 @@ impl FlightConnector for SqliteConnector {
             .await
             .map_err(|e| Arc::try_unwrap(e).unwrap_or_else(|arc| (*arc).clone()))?;
 
-        Ok(Arc::new(SqliteReader { pool }))
+        Ok(Arc::new(SqliteReader {
+            pool,
+            statement_timeout: self.config.request_timeout(),
+        }))
     }
 }
 
@@ -114,6 +130,7 @@ unsafe extern "C" fn authorize(
 
 pub struct SqliteReader {
     pool: SqlitePool,
+    statement_timeout: Duration,
 }
 
 #[allow(unsafe_code)]
@@ -128,6 +145,70 @@ fn install_authorizer(handle: std::ptr::NonNull<libsqlite3_sys::sqlite3>) -> Res
     Ok(())
 }
 
+/// Monotonic clock base for encoding statement deadlines as progress-handler
+/// user data; see `on_progress`.
+static MONOTONIC_BASE: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn monotonic_nanos(instant: Instant) -> u64 {
+    instant
+        .checked_duration_since(*MONOTONIC_BASE)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+}
+
+/// VM opcodes between progress-handler invocations. Each invocation is a
+/// single monotonic-clock comparison, so frequent checks stay cheap while the
+/// interrupt latency stays far below any useful budget.
+const PROGRESS_HANDLER_PERIOD: c_int = 1000;
+
+/// Aborts the running statement once it exceeds the deadline encoded in the
+/// `user_data` pointer value. SQLite provides no destructor for
+/// progress-handler user data, so the deadline travels as the pointer value
+/// itself — monotonic nanoseconds since `MONOTONIC_BASE` — and is never
+/// dereferenced, which avoids both leaks and dangling pointers.
+#[allow(unsafe_code)]
+unsafe extern "C" fn on_progress(user_data: *mut c_void) -> c_int {
+    let deadline = user_data as usize as u64;
+    if monotonic_nanos(Instant::now()) >= deadline {
+        // Non-zero aborts the statement with SQLITE_INTERRUPT.
+        return 1;
+    }
+    0
+}
+
+/// Arms the per-statement execution-time cap on a connection: a statement
+/// running longer than `budget` is aborted with `SQLITE_INTERRUPT`. The cap is
+/// wall-clock from arming, so on a streamed read the time the client spends
+/// consuming rows counts toward it. Every statement site arms a fresh deadline
+/// before executing, which also supersedes any deadline left by a previous
+/// statement. A zero budget disables the cap.
+async fn arm_statement_timeout(conn: &mut SqliteConnection, budget: Duration) -> Result<(), ConnectorError> {
+    if budget.is_zero() {
+        return Ok(());
+    }
+    // A budget beyond the monotonic clock's range is effectively unlimited.
+    let Some(deadline) = Instant::now().checked_add(budget) else {
+        return Ok(());
+    };
+
+    let mut locked = conn
+        .lock_handle()
+        .await
+        .map_err(|e| ConnectorError::ConnectionError(e.to_string()))?;
+    // SAFETY: `locked` owns the SQLite connection lock for the duration of the
+    // call, `on_progress` never dereferences user_data, and the handle belongs
+    // to `conn`, which outlives the guarded call.
+    #[allow(unsafe_code)]
+    unsafe {
+        libsqlite3_sys::sqlite3_progress_handler(
+            locked.as_raw_handle().as_ptr(),
+            PROGRESS_HANDLER_PERIOD,
+            Some(on_progress),
+            monotonic_nanos(deadline) as usize as *mut c_void,
+        );
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl DataReader for SqliteReader {
     fn provider(&self) -> String {
@@ -136,11 +217,17 @@ impl DataReader for SqliteReader {
 
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER))]
     async fn schema(&self, query: &str) -> Result<Arc<Query>, ConnectorError> {
-        let statement = self
+        let mut conn = self
             .pool
+            .acquire()
+            .await
+            .map_err(|e| ConnectorError::ConnectionError(e.to_string()))?;
+        arm_statement_timeout(&mut conn, self.statement_timeout).await?;
+
+        let statement = conn
             .prepare(AssertSqlSafe(query.to_string()).into_sql_str())
             .await
-            .map_err(|e| ConnectorError::SQLError(e.to_string()))?;
+            .map_err(map_sqlx_error)?;
 
         let fields: Vec<Field> = statement
             .columns()
@@ -157,19 +244,22 @@ impl DataReader for SqliteReader {
         let schema = view.schema.clone();
         let query = view.query.clone();
         let batch_size = options.batch_size;
+        let statement_timeout = self.statement_timeout;
 
         let stream = async_stream::try_stream! {
             let mut conn = pool.acquire().await.map_err(|e| ConnectorError::ConnectionError(e.to_string()))?;
+            arm_statement_timeout(&mut conn, statement_timeout).await?;
+
             sqlx::query("PRAGMA query_only = ON")
                 .execute(&mut *conn)
                 .await
-                .map_err(|e| ConnectorError::SQLError(e.to_string()))?;
+                .map_err(map_sqlx_error)?;
 
             let mut rows = sqlx::query(AssertSqlSafe(query)).fetch(&mut *conn);
             let mut chunk = Vec::with_capacity(batch_size);
 
             while let Some(row) = rows.next().await {
-                chunk.push(row.map_err(|e| ConnectorError::SQLError(e.to_string()))?);
+                chunk.push(row.map_err(map_sqlx_error)?);
 
                 if chunk.len() >= batch_size {
                     yield rows_to_batch(&schema, &chunk)?;
@@ -187,8 +277,15 @@ impl DataReader for SqliteReader {
 
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER))]
     async fn check_connection(&self) -> Result<(), ConnectorError> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| ConnectorError::ConnectionError(e.to_string()))?;
+        arm_statement_timeout(&mut conn, self.statement_timeout).await?;
+
         sqlx::query("SELECT 1")
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(|e| ConnectorError::ConnectionError(format!("SQLite connection check failed: {e}")))?;
         Ok(())
@@ -207,6 +304,13 @@ impl DataReader for SqliteReader {
         table_name_filter: Option<&str>,
         include_schema: bool,
     ) -> Result<Vec<TableInfo>, ConnectorError> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| ConnectorError::ConnectionError(e.to_string()))?;
+        arm_statement_timeout(&mut conn, self.statement_timeout).await?;
+
         let rows: Vec<(String, String)> = match table_name_filter {
             Some(pattern) => sqlx::query_as(
                 "SELECT name, type FROM sqlite_master \
@@ -215,28 +319,27 @@ impl DataReader for SqliteReader {
                      ORDER BY name",
             )
             .bind(pattern)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
-            .map_err(|e| ConnectorError::SQLError(e.to_string()))?,
+            .map_err(map_sqlx_error)?,
             None => sqlx::query_as(
                 "SELECT name, type FROM sqlite_master \
                      WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
                      ORDER BY name",
             )
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
-            .map_err(|e| ConnectorError::SQLError(e.to_string()))?,
+            .map_err(map_sqlx_error)?,
         };
 
         let mut tables = Vec::with_capacity(rows.len());
         for (table_name, table_type) in rows {
             let table_schema = if include_schema {
                 let query = format!("SELECT * FROM \"{}\" LIMIT 0", table_name.replace('"', "\"\""));
-                let statement = self
-                    .pool
+                let statement = conn
                     .prepare(AssertSqlSafe(query).into_sql_str())
                     .await
-                    .map_err(|e| ConnectorError::SQLError(e.to_string()))?;
+                    .map_err(map_sqlx_error)?;
 
                 let fields: Vec<Field> = statement
                     .columns()
@@ -524,5 +627,142 @@ mod tests {
             };
             assert!(error.to_string().contains("not authorized"), "{error}");
         }
+    }
+
+    #[derive(Debug)]
+    struct FakeDbError {
+        code: &'static str,
+        message: String,
+    }
+
+    impl FakeDbError {
+        fn new(code: &'static str, message: &str) -> Self {
+            Self {
+                code,
+                message: message.to_string(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.message)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            &self.message
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn test_map_sqlx_error_statement_timeout() {
+        let error = map_sqlx_error(sqlx::Error::Database(Box::new(FakeDbError::new(
+            SQLITE_INTERRUPT_CODE,
+            "interrupted",
+        ))));
+        assert!(error.to_string().contains("query exceeded the statement timeout"));
+    }
+
+    #[test]
+    fn test_map_sqlx_error_other_is_sql_error() {
+        let error = map_sqlx_error(sqlx::Error::Database(Box::new(FakeDbError::new(
+            "23",
+            "not authorized",
+        ))));
+        assert!(matches!(error, ConnectorError::SQLError(_)));
+    }
+
+    const INFINITE_RECURSIVE_CTE: &str =
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT sum(x) FROM cnt";
+
+    #[tokio::test]
+    async fn test_query_exceeding_the_statement_timeout_is_interrupted() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let config = ConnectorConfig {
+            request_timeout_secs: 1,
+            ..ConnectorConfig::default()
+        };
+        let connector = SqliteConnector::new(config);
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        let query = single_column_query(INFINITE_RECURSIVE_CTE, DataType::Int64);
+        let mut stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("query exceeded the statement timeout"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connection_remains_usable_after_statement_timeout() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let config = ConnectorConfig {
+            request_timeout_secs: 1,
+            ..ConnectorConfig::default()
+        };
+        let connector = SqliteConnector::new(config);
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        let query = single_column_query(INFINITE_RECURSIVE_CTE, DataType::Int64);
+        let mut stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("query exceeded the statement timeout"),
+            "{error}"
+        );
+
+        // The pooled connection must remain usable, and the follow-up query
+        // must not be interrupted by the previous statement's stale deadline.
+        let query = single_column_query("SELECT hex(42)", DataType::Utf8);
+        let mut stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_zero_request_timeout_disables_the_statement_cap() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}?mode=rwc", database.path().display());
+        let config = ConnectorConfig {
+            request_timeout_secs: 0,
+            ..ConnectorConfig::default()
+        };
+        let connector = SqliteConnector::new(config);
+        let reader = sqlite_reader(&connector, &uri).await;
+
+        let query = single_column_query(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt LIMIT 500000) SELECT hex(sum(x)) FROM cnt",
+            DataType::Utf8,
+        );
+        let mut stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
     }
 }
