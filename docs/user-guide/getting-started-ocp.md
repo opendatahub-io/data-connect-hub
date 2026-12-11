@@ -536,8 +536,8 @@ new client certificate, and update the Secret. Then restart the Flight deploymen
 so existing PostgreSQL connection pools are recreated with the updated credentials:
 
 ```sh
-oc rollout restart deployment/flight-service -n dch-services
-oc rollout status deployment/flight-service -n dch-services
+oc rollout restart deployment/dch-default-dataconnectservice-flight -n dch-services
+oc rollout status deployment/dch-default-dataconnectservice-flight -n dch-services
 ```
 
 Grant DCH service to access the secret:
