@@ -41,6 +41,16 @@ endif
 .PHONY: all build release check clean \
 	test test-unit test-integration \
 	check-elasticsearch-fips \
+	test-fips-negative-rest \
+	test-fips-negative-rest-container \
+	test-fips-negative-flight \
+	test-fips-negative-flight-container \
+	test-fips-policy-rest \
+	test-fips-policy-flight \
+	test-fips-policy-rest-container \
+	test-fips-policy-flight-container \
+	test-fips-host \
+	verify-fips-cluster \
 	lint fmt doc audit check-dco check-leaks check-sast \
 	require-container-engine \
 	container-flight container-rest container-all \
@@ -155,6 +165,67 @@ check-elasticsearch-fips:
 	if cargo tree -p elasticsearch-connector -e no-dev | grep -Eq '^(ring|aws-lc-rs) v'; then \
 		echo "elasticsearch-connector production dependency graph contains ring or aws-lc-rs" >&2; exit 1; \
 	fi
+
+# Runs the release binary in a fresh process with only OpenSSL's auxiliary
+# `base` provider loaded. FIPS enforcement is disabled for this test: startup
+# must still fail, proving the service cannot fall back to non-OpenSSL crypto.
+test-fips-negative-rest:
+	cargo build -p rest-service --release
+	./hack/test-fips-negative-rest.sh
+
+test-fips-negative-rest-container: container-rest | require-container-engine
+	./hack/test-fips-negative-rest-container.sh \
+		"$(CONTAINER_ENGINE)" \
+		"$(IMAGE)-rest:$(VERSION)"
+
+test-fips-negative-flight:
+	cargo build -p flight-service --release
+	./hack/test-fips-negative-flight.sh
+
+test-fips-negative-flight-container: container-flight | require-container-engine
+	./hack/test-fips-negative-flight-container.sh \
+		"$(CONTAINER_ENGINE)" \
+		"$(IMAGE)-flight:$(VERSION)"
+
+test-fips-policy-rest:
+	cargo build -p rest-service --release
+	./hack/test-fips-policy-rest.sh
+
+test-fips-policy-flight:
+	cargo build -p flight-service --release
+	./hack/test-fips-policy-flight.sh
+
+test-fips-policy-rest-container: container-rest | require-container-engine
+	./hack/test-fips-policy-container.sh \
+		"$(CONTAINER_ENGINE)" \
+		"$(IMAGE)-rest:$(VERSION)" \
+		rest
+
+test-fips-policy-flight-container: container-flight | require-container-engine
+	./hack/test-fips-policy-container.sh \
+		"$(CONTAINER_ENGINE)" \
+		"$(IMAGE)-flight:$(VERSION)" \
+		flight
+
+test-fips-host:
+	cargo build -p rest-service -p flight-service --release
+	./hack/test-fips-negative-rest.sh
+	./hack/test-fips-negative-flight.sh
+	./hack/test-fips-policy-rest.sh
+	./hack/test-fips-policy-flight.sh
+
+verify-fips-cluster:
+	env \
+		FLIGHT_POD_SELECTOR="$${FLIGHT_POD_SELECTOR:-app.kubernetes.io/name=flight-service}" \
+		FLIGHT_GRPC_PORT="$${FLIGHT_GRPC_PORT:-8443}" \
+		FLIGHT_TLS="$${FLIGHT_TLS:-true}" \
+		./hack/verify-fips-cluster.sh \
+			"$${OC_NAMESPACE:?OC_NAMESPACE must be set}" \
+			"$${REST_DEPLOYMENT:-rest-service}" \
+			"$${REST_CONTAINER:-rest-server}" \
+			"$${FLIGHT_DEPLOYMENT:-flight-service}" \
+			"$${FLIGHT_CONTAINER:-flight-server}" \
+			"$${FIPS_TENANT_ID:-$${OC_NAMESPACE}}"
 
 # Live S3 tests. Brings up a local SeaweedFS that enforces SigV4, since the
 # unit stubs do not verify signatures and so cannot catch a bad one.
