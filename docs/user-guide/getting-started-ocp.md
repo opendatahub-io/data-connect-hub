@@ -595,7 +595,6 @@ You should see:
   tenant-database-secret   Opaque   4      60s
 ```
 
-
 > **Security warning:** With PostgreSQL `cert` authentication, a certificate
 > signed by the CloudNativePG CA is the database credential. Anyone who can read
 > the tenant namespace's `dch-tenant-postgres-ca` Secret can read its private CA
