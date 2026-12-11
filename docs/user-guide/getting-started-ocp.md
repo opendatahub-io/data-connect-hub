@@ -8,7 +8,16 @@ Before you begin, make sure you have the following:
 * An OpenShift cluster (version 4.20 or later)  
 * The `oc` command
 * Cluster admin permissions  
-* jq, curl, grpcurl, openssl, python3.11+ installed. Install grpcurl with go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest
+* jq, curl, grpcurl, python3.11+ installed. Install grpcurl with go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest
+* OpenSSL 3 available as `openssl` in your terminal. The TLS hostname verification command below uses `-verify_hostname`, which macOS's bundled LibreSSL does not support. On macOS with Homebrew, install OpenSSL 3 if needed and select it before continuing:
+
+  ```sh
+  brew install openssl@3
+  export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+  openssl version
+  ```
+
+  Confirm the output reports `OpenSSL 3`, not `LibreSSL`, and use the same terminal for the rest of this guide. On other operating systems, install OpenSSL 3 using your package manager if it is not already on `PATH`. The commands below do not need to change.
 * RHOAI installed and DSCInitialization is ready:
 
   ```sh
