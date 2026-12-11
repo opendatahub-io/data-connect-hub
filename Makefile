@@ -215,7 +215,17 @@ test-fips-host:
 	./hack/test-fips-policy-flight.sh
 
 verify-fips-cluster:
-	./hack/verify-fips-cluster.sh "$${OC_NAMESPACE:?OC_NAMESPACE must be set}"
+	env \
+		FLIGHT_POD_SELECTOR="$${FLIGHT_POD_SELECTOR:-app.kubernetes.io/name=flight-service}" \
+		FLIGHT_GRPC_PORT="$${FLIGHT_GRPC_PORT:-8443}" \
+		FLIGHT_TLS="$${FLIGHT_TLS:-true}" \
+		./hack/verify-fips-cluster.sh \
+			"$${OC_NAMESPACE:?OC_NAMESPACE must be set}" \
+			"$${REST_DEPLOYMENT:-rest-service}" \
+			"$${REST_CONTAINER:-rest-server}" \
+			"$${FLIGHT_DEPLOYMENT:-flight-service}" \
+			"$${FLIGHT_CONTAINER:-flight-server}" \
+			"$${FIPS_TENANT_ID:-$${OC_NAMESPACE}}"
 
 # Live S3 tests. Brings up a local SeaweedFS that enforces SigV4, since the
 # unit stubs do not verify signatures and so cannot catch a bad one.

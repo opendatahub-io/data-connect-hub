@@ -4,19 +4,44 @@ on:
   workflow_dispatch:
     inputs:
       namespace:
-        description: OpenShift namespace containing rest-service
+        description: OpenShift namespace containing the DCH services
         required: true
         type: string
-      deployment:
+      rest_deployment:
         description: rest-service Deployment name
         required: true
         type: string
         default: rest-service
-      container:
+      rest_container:
         description: rest-service container name
         required: true
         type: string
         default: rest-server
+      flight_deployment:
+        description: flight-service Deployment name
+        required: true
+        type: string
+        default: flight-service
+      flight_container:
+        description: flight-service container name
+        required: true
+        type: string
+        default: flight-server
+      flight_pod_selector:
+        description: Pod selector used to locate one running Flight pod
+        required: true
+        type: string
+        default: app.kubernetes.io/name=flight-service
+      flight_grpc_port:
+        description: Flight gRPC container port
+        required: true
+        type: number
+        default: 8443
+      flight_tls:
+        description: Whether the Flight gRPC listener uses TLS
+        required: true
+        type: boolean
+        default: true
       tenant_id:
         description: Tenant ID used for the connection-types health request
         required: false
@@ -27,7 +52,7 @@ permissions:
 
 jobs:
   verify:
-    name: Verify REST service on FIPS cluster
+    name: Verify REST and Flight on FIPS cluster
     runs-on:
       - self-hosted
       - fips
@@ -40,5 +65,14 @@ jobs:
       - name: Verify runtime FIPS state
         env:
           OC_NAMESPACE: ${{ inputs.namespace }}
-          FIPS_TENANT_ID: ${{ inputs.tenant_id || inputs.namespace }}
-        run: ./hack/verify-fips-cluster.sh "$OC_NAMESPACE" "${{ inputs.deployment }}" "${{ inputs.container }}"
+          FLIGHT_POD_SELECTOR: ${{ inputs.flight_pod_selector }}
+          FLIGHT_GRPC_PORT: ${{ inputs.flight_grpc_port }}
+          FLIGHT_TLS: ${{ inputs.flight_tls }}
+        run: >-
+          ./hack/verify-fips-cluster.sh
+          "$OC_NAMESPACE"
+          "${{ inputs.rest_deployment }}"
+          "${{ inputs.rest_container }}"
+          "${{ inputs.flight_deployment }}"
+          "${{ inputs.flight_container }}"
+          "${{ inputs.tenant_id || inputs.namespace }}"
