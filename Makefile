@@ -40,6 +40,7 @@ endif
 
 .PHONY: all build release check clean \
 	test test-unit test-integration \
+	check-elasticsearch-fips \
 	lint fmt doc audit check-dco check-leaks check-sast \
 	require-container-engine \
 	container-flight container-rest container-all \
@@ -147,6 +148,23 @@ test-unit:
 
 test-integration:
 	cargo test -p flight-service $(_NOCAPTURE)
+
+check-elasticsearch-fips:
+	cargo check -p flight-service --no-default-features --features elasticsearch
+	cargo test -p elasticsearch-connector $(_NOCAPTURE)
+	if cargo tree -p elasticsearch-connector -e no-dev | grep -Eq '^(ring|aws-lc-rs) v'; then \
+		echo "elasticsearch-connector production dependency graph contains ring or aws-lc-rs" >&2; exit 1; \
+	fi
+
+# Live S3 tests. Brings up a local SeaweedFS that enforces SigV4, since the
+# unit stubs do not verify signatures and so cannot catch a bad one.
+test-s3-live:
+	hack/run-s3-test-backend.sh up
+	hack/run-s3-test-backend.sh run \
+		cargo test -p s3-connector --test live_s3_test -- --ignored $(_NOCAPTURE)
+
+test-s3-live-down:
+	hack/run-s3-test-backend.sh down
 
 # -------------------------------------------------------------------
 # Quality
@@ -410,6 +428,8 @@ help:
 	@echo "  test-integration     integration tests (flight-service)"
 	@echo ""
 	@echo "Quality:"
+	@echo "  test-s3-live         s3-connector tests against a local S3 backend"
+	@echo "  test-s3-live-down    remove the local S3 test backend"
 	@echo "  lint                 clippy + rustfmt check"
 	@echo "  fmt                  format all crates"
 	@echo "  doc                  rustdoc with warnings"

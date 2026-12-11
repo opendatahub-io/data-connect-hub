@@ -26,7 +26,7 @@ tracing = "0.1"
 
 [patch.crates-io]
 # Keep this sample workspace aligned with the repository workspace. The
-# flight-service dependency reaches fips-utils, whose provider fixes are only
-# available from the dch-fips fork.
-ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
-rustls-ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
+# flight-service dependency reaches fips-utils, whose provider fixes are pinned
+# to the upstream commit used by the repository workspace.
+ossl = { git = "https://github.com/latchset/kryoptic", rev = "92f3562f24c7fdf0de3d37969c6c7c5ba7aa9619" }
+rustls-ossl = { git = "https://github.com/latchset/kryoptic", rev = "92f3562f24c7fdf0de3d37969c6c7c5ba7aa9619" }

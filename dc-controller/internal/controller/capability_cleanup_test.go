@@ -33,6 +33,7 @@ import (
 )
 
 func TestCapabilityCleanupPreservesApplicationAndCredentials(t *testing.T) {
+	const tenant = "tenant"
 	ctx := t.Context()
 	service := applicationTestService("infra", "instance")
 	service.Finalizers = []string{finalizerName, "user.example/keep"}
@@ -40,13 +41,14 @@ func TestCapabilityCleanupPreservesApplicationAndCredentials(t *testing.T) {
 	cm.Data = map[string]string{capabilityManagementState: capabilityStateRemoved}
 	cm.Annotations = map[string]string{capabilityCleanupRequest: "request-1"}
 	cm.Finalizers = []string{capabilityCleanupFinalizer, "module.example/keep"}
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "tenant-connection", Namespace: "tenant", UID: "original-secret",
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "tenant-connection", Namespace: tenant, UID: "original-secret",
 		Labels: map[string]string{labelODHDashboard: valueSyncedTrue}, Annotations: map[string]string{annotationDCHSynced: valueSyncedTrue}},
-		Data: map[string][]byte{"password": []byte("test-value")}}
+		Data: map[string][]byte{testCredentialKey: []byte("test-value")}}
 	db := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: nameDatabaseConfig, Namespace: service.Namespace, UID: "original-database"}, Data: map[string][]byte{nameSecretConfigTOML: []byte("test-db-config")}}
 	workload := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: testRestDeploymentName, Namespace: service.Namespace, UID: "workload",
 		Labels: map[string]string{labelManagedBy: managedByDCHService}, OwnerReferences: []metav1.OwnerReference{{UID: service.UID, Controller: ptr.To(true)}}}}
-	kube := applicationTestClient(t, service, cm, secret, db, workload)
+	migrationBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: migrationRoleName, Namespace: tenant, Labels: map[string]string{labelManagedBy: managedByDCHService}}}
+	kube := applicationTestClient(t, service, cm, secret, db, workload, migrationBinding)
 	r := &DataConnectServiceReconciler{Client: kube, APIReader: kube}
 	claimed, err := r.claimApplication(ctx, service)
 	require.NoError(t, err)
@@ -70,7 +72,7 @@ func TestCapabilityCleanupPreservesApplicationAndCredentials(t *testing.T) {
 	require.Equal(t, "CapabilityDisabled", meta.FindStatusCondition(service.Status.Conditions, conditionTypeReady).Reason)
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(secret), secret))
 	require.Equal(t, "original-secret", string(secret.UID))
-	require.Equal(t, []byte("test-value"), secret.Data["password"])
+	require.Equal(t, []byte("test-value"), secret.Data[testCredentialKey])
 	require.Empty(t, secret.Annotations[annotationDCHSynced])
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(db), db))
 	require.Equal(t, "original-database", string(db.UID))
@@ -114,7 +116,7 @@ func TestCapabilityCleanupWaitsForWorkloadFinalizers(t *testing.T) {
 	cm.Annotations = map[string]string{capabilityCleanupRequest: "request"}
 	cm.Finalizers = []string{capabilityCleanupFinalizer}
 	workload := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: testRestDeploymentName, Namespace: service.Namespace,
-		Labels: map[string]string{labelManagedBy: managedByDCHService}, Finalizers: []string{"test.example/hold"},
+		Labels: map[string]string{labelManagedBy: managedByDCHService}, Finalizers: []string{testHoldFinalizer},
 		OwnerReferences: []metav1.OwnerReference{{UID: service.UID, Controller: ptr.To(true)}}}}
 	kube := applicationTestClient(t, service, cm, workload)
 	r := &DataConnectServiceReconciler{Client: kube, APIReader: kube}

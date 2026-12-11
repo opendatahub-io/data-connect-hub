@@ -50,7 +50,7 @@ fn default_max_binary_response_bytes() -> u64 {
     DEFAULT_MAX_BINARY_RESPONSE_BYTES
 }
 
-#[derive(Debug, Deserialize, Clone, Copy)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct ConnectorConfig {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -64,6 +64,10 @@ pub struct ConnectorConfig {
     pub chunk_size: usize,
     #[serde(default = "default_max_binary_response_bytes")]
     pub max_binary_response_bytes: u64,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub allow_all_origins: bool,
 }
 
 fn default_enabled() -> bool {
@@ -79,6 +83,8 @@ impl Default for ConnectorConfig {
             read_timeout_secs: default_read_timeout_secs(),
             chunk_size: default_chunk_size(),
             max_binary_response_bytes: default_max_binary_response_bytes(),
+            allowed_origins: Vec::new(),
+            allow_all_origins: false,
         }
     }
 }
@@ -114,11 +120,13 @@ impl ConnectorConfig {
             max_binary_response_bytes: overrides
                 .max_binary_response_bytes
                 .unwrap_or(self.max_binary_response_bytes),
+            allowed_origins: overrides.allowed_origins.unwrap_or(self.allowed_origins),
+            allow_all_origins: overrides.allow_all_origins.unwrap_or(self.allow_all_origins),
         }
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, Default)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct ConnectorConfigOverride {
     pub enabled: Option<bool>,
     pub connection_timeout_secs: Option<u64>,
@@ -126,6 +134,8 @@ pub struct ConnectorConfigOverride {
     pub read_timeout_secs: Option<u64>,
     pub chunk_size: Option<usize>,
     pub max_binary_response_bytes: Option<u64>,
+    pub allowed_origins: Option<Vec<String>>,
+    pub allow_all_origins: Option<bool>,
 }
 
 #[cfg(test)]
@@ -159,6 +169,8 @@ mod tests {
         assert_eq!(config.max_binary_response_bytes, DEFAULT_MAX_BINARY_RESPONSE_BYTES);
         assert_eq!(config.max_binary_response_bytes, 10_737_418_240);
         assert_eq!(config.binary_response_limit(), Some(DEFAULT_MAX_BINARY_RESPONSE_BYTES));
+        assert!(config.allowed_origins.is_empty());
+        assert!(!config.allow_all_origins);
     }
 
     #[test]
@@ -195,5 +207,16 @@ mod tests {
             ..ConnectorConfigOverride::default()
         });
         assert_eq!(merged.binary_response_limit(), None);
+    }
+
+    #[test]
+    fn test_merge_uri_origin_policy() {
+        let merged = ConnectorConfig::default().merge(ConnectorConfigOverride {
+            allowed_origins: Some(vec!["https://example.com:443".to_string()]),
+            allow_all_origins: Some(false),
+            ..ConnectorConfigOverride::default()
+        });
+        assert_eq!(merged.allowed_origins, vec!["https://example.com:443"]);
+        assert!(!merged.allow_all_origins);
     }
 }

@@ -35,7 +35,9 @@ milvus-connector = { path = "connectors/milvus" }
 elasticsearch-connector = { path = "connectors/elasticsearch" }
 neo4j-connector = { path = "connectors/neo4j" }
 uri-connector = { path = "connectors/uri" }
-neo4rs = "0.8"
+# default-features = false drops "ring", so Bolt TLS uses the process-default
+# provider (rustls-ossl).
+neo4rs = { version = "0.8.1", default-features = false }
 format-readers = { path = "libs/format-readers" }
 kube-utils = { path = "libs/kube-utils" }
 pg-meta-store = { path = "libs/pg-meta-store" }
@@ -51,7 +53,7 @@ tokio-stream = "0.1"
 # so rustls dispatches to the system OpenSSL rather than a statically linked
 # Rust implementation. See ODH-ADR-0003.
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
-rcgen = "0.13"
+rcgen = "0.14"
 futures = "0.3"
 prost = "0.14"
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -80,11 +82,12 @@ clap = { version = "4.6", features = ["derive"] }
 # tls-native-tls, not tls-rustls: sqlx-core calls
 # ClientConfig::builder_with_provider(ring) and so ignores the process-default
 # provider. native-tls is OpenSSL on Linux.
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
 # The metadata store and PostgreSQL connector use a fork with PostgreSQL
-# password authentication omitted. The SQLite connector retains the workspace
-# SQLx dependency above.
-sqlx-fips = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "18f9f82a33a935a8aaa3502aa6d01890c294ec99", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
+# password authentication omitted. The SQLite connector uses a separate alias
+# so a SQLite-only build does not enable the PostgreSQL driver.
+sqlx-fips = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "637e7025b1276ad3c08cc36e666b97fcfea4914c", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
+sqlx-fips-sqlite = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "637e7025b1276ad3c08cc36e666b97fcfea4914c", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "tls-none"] }
+libsqlite3-sys = "=0.39.0"
 bigdecimal = "0.4"
 async-trait = "0.1"
 async-stream = "0.3"
@@ -108,31 +111,19 @@ http-body = "1"
 http-body-util = "0.1"
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
-opendal = { version = "0.59", default-features = false, features = [
-    "auto-register-services",
-    "executors-tokio",
-    "layers-concurrent-limit",
-    "layers-logging",
-    "layers-retry",
-    "layers-timeout",
-    "services-s3",
-    "http-transport-reqwest-native-tls",
-] }
-opendal-http-transport-reqwest = { version = "0.59", default-features = false, features = ["native-tls"] }
-# OpenDAL 0.58's reqwest transport uses reqwest 0.13.
-reqwest-opendal = { package = "reqwest", version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 parquet = { version = "60.2", default-features = false, features = ["arrow", "async", "snap", "zstd", "lz4"] }
 arrow-csv = "60.2"
 arrow-json = "60.2"
 arrow-cast = "60.2"
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
 mime = "0.3"
 url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"] }
 # rustls CryptoProvider backed by OpenSSL 3's provider layer, reaching the
-# RHEL FIPS provider. Pinned exactly: published at 0.0.1, so semver gives no
+# RHEL FIPS provider. Pinned exactly: published at 0.0.2, so semver gives no
 # compatibility guarantee.
-rustls-ossl = "=0.0.1"
+rustls-ossl = "=0.0.2"
 # Transitive dependency of rustls-ossl, declared directly only to turn on
 # its "log" feature: every failed OpenSSL call then emits the OpenSSL error
 # stack through `log::error!`. Without it rustls flattens the cause into
@@ -157,19 +148,16 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = [
 ] }
 tracing-opentelemetry = "0.33"
 
-# Both crates are consumed from a fork carrying fixes that rustls-ossl 0.0.1
-# and ossl 1.5.4 need on RHEL 9 in FIPS mode, where libcrypto 3.5 is paired
+# Both crates are consumed from upstream at a pinned commit carrying fixes
+# rustls-ossl 0.0.2 and ossl 1.5.5 need on RHEL 9 in FIPS mode, where libcrypto 3.5 is paired
 # with the frozen 3.0.7 FIPS module: the RNG drawing from the configured
 # library context, signature mechanism selection by provider capability
 # rather than libcrypto version, FIPS reporting for the TLS KDFs, ChaCha20
 # excluded from FIPS, an error instead of a provider that cannot complete
 # a handshake, TLS key shares expanded to the uncompressed point form, and
 # signature verification reporting the context's FIPS state.
-# Tracked on the dch-fips branch so builds stay reproducible while fixes are
-# updated together.
-#
 # Drop this section, and the allow-git entry in deny.toml, once the fixes are
-# released upstream: https://github.com/latchset/kryoptic
+# released upstream.
 [patch.crates-io]
-ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
-rustls-ossl = { git = "https://github.com/loicmarchal/kryoptic", branch = "dch-fips" }
+ossl = { git = "https://github.com/latchset/kryoptic", rev = "92f3562f24c7fdf0de3d37969c6c7c5ba7aa9619" }
+rustls-ossl = { git = "https://github.com/latchset/kryoptic", rev = "92f3562f24c7fdf0de3d37969c6c7c5ba7aa9619" }

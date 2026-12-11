@@ -5,14 +5,14 @@ controllerManager:
     pullPolicy: Always
   replicas: 1
   # Go soft memory limit; leave headroom below the container memory limit.
-  goMemLimit: 192MiB
+  goMemLimit: 768MiB
   resources:
     limits:
       cpu: 500m
-      memory: 256Mi
+      memory: 1Gi
     requests:
       cpu: 10m
-      memory: 128Mi
+      memory: 256Mi
 
 relatedImages:
   restService: quay.io/opendatahub/odh-data-connect-hub-rest:odh-stable
