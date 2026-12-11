@@ -13,8 +13,11 @@ on:
       - 'config/openssl/**'
       - 'connectors/**'
       - 'hack/test-fips-negative-rest-container.sh'
+      - 'hack/test-fips-negative-flight-container.sh'
+      - 'hack/test-fips-policy-container.sh'
       - 'libs/**'
       - 'services/rest/**'
+      - 'services/flight/**'
   workflow_dispatch:
 
 concurrency:
@@ -35,3 +38,20 @@ jobs:
 
       - name: Run negative test against UBI image
         run: make test-fips-negative-rest-container
+
+      - name: Run FIPS enforcement test against UBI image
+        run: make test-fips-policy-rest-container
+
+  flight-negative-ubi:
+    name: Flight negative test (UBI image)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run negative test against UBI image
+        run: make test-fips-negative-flight-container
+
+      - name: Run FIPS enforcement test against UBI image
+        run: make test-fips-policy-flight-container

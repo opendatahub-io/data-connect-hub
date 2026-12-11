@@ -43,6 +43,13 @@ endif
 	check-elasticsearch-fips \
 	test-fips-negative-rest \
 	test-fips-negative-rest-container \
+	test-fips-negative-flight \
+	test-fips-negative-flight-container \
+	test-fips-policy-rest \
+	test-fips-policy-flight \
+	test-fips-policy-rest-container \
+	test-fips-policy-flight-container \
+	test-fips-host \
 	verify-fips-cluster \
 	lint fmt doc audit check-dco check-leaks check-sast \
 	require-container-engine \
@@ -170,6 +177,42 @@ test-fips-negative-rest-container: container-rest | require-container-engine
 	./hack/test-fips-negative-rest-container.sh \
 		"$(CONTAINER_ENGINE)" \
 		"$(IMAGE)-rest:$(VERSION)"
+
+test-fips-negative-flight:
+	cargo build -p flight-service --release
+	./hack/test-fips-negative-flight.sh
+
+test-fips-negative-flight-container: container-flight | require-container-engine
+	./hack/test-fips-negative-flight-container.sh \
+		"$(CONTAINER_ENGINE)" \
+		"$(IMAGE)-flight:$(VERSION)"
+
+test-fips-policy-rest:
+	cargo build -p rest-service --release
+	./hack/test-fips-policy-rest.sh
+
+test-fips-policy-flight:
+	cargo build -p flight-service --release
+	./hack/test-fips-policy-flight.sh
+
+test-fips-policy-rest-container: container-rest | require-container-engine
+	./hack/test-fips-policy-container.sh \
+		"$(CONTAINER_ENGINE)" \
+		"$(IMAGE)-rest:$(VERSION)" \
+		rest
+
+test-fips-policy-flight-container: container-flight | require-container-engine
+	./hack/test-fips-policy-container.sh \
+		"$(CONTAINER_ENGINE)" \
+		"$(IMAGE)-flight:$(VERSION)" \
+		flight
+
+test-fips-host:
+	cargo build -p rest-service -p flight-service --release
+	./hack/test-fips-negative-rest.sh
+	./hack/test-fips-negative-flight.sh
+	./hack/test-fips-policy-rest.sh
+	./hack/test-fips-policy-flight.sh
 
 verify-fips-cluster:
 	./hack/verify-fips-cluster.sh "$${OC_NAMESPACE:?OC_NAMESPACE must be set}"
