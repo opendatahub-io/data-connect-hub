@@ -121,19 +121,60 @@ Before you begin, make sure you have the following:
   HTTPRoute in the applications namespace and creates ReferenceGrants for its
   backend Services in the infrastructure namespace.
 
-  For the generated ingress certificate, configure clients to trust the cluster
-  ingress CA instead of disabling certificate verification:
+* Configure client trust and set `DCH_CA_CERT`
+
+  `DCH_CA_CERT` is the path to a local PEM CA bundle that verifies the certificate
+  served by the gateway's external Route. It is not a Kubernetes Secret name,
+  the PostgreSQL CA, or a private key. The TLS check and REST/Flight examples
+  below use this variable; **choose one of the following options** and keep it
+  set in the same terminal for the rest of the guide:
+
+  * **OpenShift-generated ingress certificate:** export the cluster ingress CA
+    and point `DCH_CA_CERT` at the resulting local file:
+
+    ```sh
+    oc get configmap default-ingress-cert -n openshift-config-managed \
+      -o jsonpath='{.data.ca-bundle\.crt}' > ingress-ca.crt
+    export DCH_CA_CERT="$PWD/ingress-ca.crt"
+    ```
+
+  * **Custom certificate signed by a private or corporate CA:** obtain the PEM
+    CA bundle from your administrator, then replace the example path below with
+    the actual local file path:
+
+    ```sh
+    export DCH_CA_CERT="/path/to/administrator-provided-ca-bundle.pem"
+    ```
+
+  * **Publicly trusted certificate, such as Let's Encrypt:** use a local system
+    CA bundle containing the issuing CA. This still requires setting
+    `DCH_CA_CERT`, even if a browser already trusts the certificate. For example,
+    on macOS:
+
+    ```sh
+    export DCH_CA_CERT=/etc/ssl/cert.pem
+    ```
+
+    Common Linux bundle paths are `/etc/ssl/certs/ca-certificates.crt` on
+    Debian/Ubuntu and `/etc/pki/tls/certs/ca-bundle.crt` on Fedora/RHEL. Set
+    `DCH_CA_CERT` to the appropriate readable PEM bundle on your machine.
+    A configured custom ingress certificate can be publicly trusted; do not use
+    the OpenShift-generated CA merely because it exists in the cluster.
+
+  Confirm the selected file exists, is readable and is not empty:
 
   ```sh
-  oc get configmap default-ingress-cert -n openshift-config-managed \
-    -o jsonpath='{.data.ca-bundle\.crt}' > ingress-ca.crt
-  export DCH_CA_CERT="$PWD/ingress-ca.crt"
+  test -r "${DCH_CA_CERT:?Set DCH_CA_CERT using one of the options above}" \
+    && test -s "$DCH_CA_CERT" \
+    && printf 'Using CA bundle: %s\n' "$DCH_CA_CERT"
   ```
 
-  If the router uses a custom certificate, use the CA bundle supplied by the
-  administrator that verifies that certificate. Verify the hostname and chain
-  before sending tokens. Refresh the Route certificate when the source
-  certificate rotates; copying it does not configure automatic rotation.
+  Continue only if this prints the selected bundle path. If you open another
+  terminal, repeat the appropriate `export DCH_CA_CERT=...` command. Verify the
+  hostname and certificate chain before sending tokens; do not disable TLS
+  verification to work around a missing or incorrect CA bundle. Refresh the
+  Route certificate when its source certificate rotates; copying it does not
+  configure automatic rotation.
 
 # Roles
 
@@ -367,6 +408,12 @@ ResolvedRefs: True
 ```
 
 Check the external Route's trusted TLS connection and HTTP/2 negotiation:
+
+Use OpenSSL 3 and the `DCH_CA_CERT` CA bundle selected in the prerequisites, in
+the same terminal. An error containing `fopen(, r)` means `DCH_CA_CERT` is empty;
+an error naming a missing file means its path must be corrected. A certificate
+verification error instead requires checking that the selected bundle trusts
+the Route's certificate.
 
 ```sh
 GW_HOST=$(oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}')
