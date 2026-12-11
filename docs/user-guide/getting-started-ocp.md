@@ -123,11 +123,10 @@ Before you begin, make sure you have the following:
 
 * Configure client trust and set `DCH_CA_CERT`
 
-  `DCH_CA_CERT` is the path to a local PEM CA bundle that verifies the certificate
-  served by the gateway's external Route. It is not a Kubernetes Secret name,
-  the PostgreSQL CA, or a private key. The TLS check and REST/Flight examples
-  below use this variable; **choose one of the following options** and keep it
-  set in the same terminal for the rest of the guide:
+  Before using the external REST/Flight examples, set `DCH_CA_CERT` to a local
+  PEM CA bundle that trusts the gateway Route's certificate. This is not needed
+  just to install DCH through the DSC. **Choose one option** and use the same
+  terminal for the later client commands:
 
   * **OpenShift-generated ingress certificate:** export the cluster ingress CA
     and point `DCH_CA_CERT` at the resulting local file:
@@ -146,35 +145,21 @@ Before you begin, make sure you have the following:
     export DCH_CA_CERT="/path/to/administrator-provided-ca-bundle.pem"
     ```
 
-  * **Publicly trusted certificate, such as Let's Encrypt:** use a local system
-    CA bundle containing the issuing CA. This still requires setting
-    `DCH_CA_CERT`, even if a browser already trusts the certificate. For example,
-    on macOS:
+  * **Publicly trusted certificate, such as Let's Encrypt:** use your system CA
+    bundle. For example, on macOS:
 
     ```sh
     export DCH_CA_CERT=/etc/ssl/cert.pem
     ```
 
-    Common Linux bundle paths are `/etc/ssl/certs/ca-certificates.crt` on
+    Common Linux paths are `/etc/ssl/certs/ca-certificates.crt` on
     Debian/Ubuntu and `/etc/pki/tls/certs/ca-bundle.crt` on Fedora/RHEL. Set
     `DCH_CA_CERT` to the appropriate readable PEM bundle on your machine.
-    A configured custom ingress certificate can be publicly trusted; do not use
-    the OpenShift-generated CA merely because it exists in the cluster.
 
-  Confirm the selected file exists, is readable and is not empty:
-
-  ```sh
-  test -r "${DCH_CA_CERT:?Set DCH_CA_CERT using one of the options above}" \
-    && test -s "$DCH_CA_CERT" \
-    && printf 'Using CA bundle: %s\n' "$DCH_CA_CERT"
-  ```
-
-  Continue only if this prints the selected bundle path. If you open another
-  terminal, repeat the appropriate `export DCH_CA_CERT=...` command. Verify the
-  hostname and certificate chain before sending tokens; do not disable TLS
-  verification to work around a missing or incorrect CA bundle. Refresh the
-  Route certificate when its source certificate rotates; copying it does not
-  configure automatic rotation.
+  Do not disable TLS verification. For optional CA-file validation and HTTP/2
+  diagnostics, see [Check gateway TLS and HTTP/2](#check-gateway-tls-and-http2).
+  Refresh the Route certificate when its source certificate rotates; copying
+  it does not configure automatic rotation.
 
 # Roles
 
@@ -407,23 +392,10 @@ Accepted: True
 ResolvedRefs: True
 ```
 
-Check the external Route's trusted TLS connection and HTTP/2 negotiation:
-
-Use OpenSSL 3 and the `DCH_CA_CERT` CA bundle selected in the prerequisites, in
-the same terminal. An error containing `fopen(, r)` means `DCH_CA_CERT` is empty;
-an error naming a missing file means its path must be corrected. A certificate
-verification error instead requires checking that the selected bundle trusts
-the Route's certificate.
-
-```sh
-GW_HOST=$(oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}')
-openssl s_client -connect "${GW_HOST}:443" -servername "$GW_HOST" \
-  -alpn h2 -CAfile "$DCH_CA_CERT" -verify_hostname "$GW_HOST" -verify_return_error </dev/null
-```
-
-You should see successful certificate verification and `ALPN protocol: h2`. If the certificate is signed by a private CA, configure the client to trust that CA.
-Use OpenSSL 3 for this command; macOS's system LibreSSL may not support
-`-verify_hostname`.
+The external TLS/HTTP2 probe is an optional diagnostic, not an installation step.
+If you need to check whether the gateway negotiates `h2`, see
+[Check gateway TLS and HTTP/2](#check-gateway-tls-and-http2) in troubleshooting.
+HTTP/2 is still required for external Flight/gRPC, even when the probe is skipped.
 
 # Setup Tenant
 
@@ -1102,6 +1074,62 @@ Value Prompt for reasoning type is:Solve the bat and ball problem
 
 # Troubleshooting DCH
 
+## Check gateway TLS and HTTP/2
+
+This is an **optional diagnostic**, useful when checking external Flight/gRPC
+connectivity. You do not need to run it just to demonstrate DCH installation
+through the DSC. It verifies TLS trust, hostname matching and HTTP/2 negotiation;
+it is not an end-to-end Flight SQL test.
+
+Use OpenSSL 3 and the `DCH_CA_CERT` bundle selected in the prerequisites, in the
+same terminal. `DCH_CA_CERT` is a local PEM CA bundle, not a Kubernetes Secret
+name, the PostgreSQL CA, or a private key. Set it explicitly even if your browser
+already trusts the gateway certificate. A configured custom ingress certificate
+can be publicly trusted; do not select the OpenShift-generated CA merely because
+that CA exists in the cluster.
+
+Confirm the selected bundle exists, is readable and is not empty:
+
+```sh
+openssl version
+test -r "${DCH_CA_CERT:?Set DCH_CA_CERT using one of the prerequisite options}" \
+  && test -s "$DCH_CA_CERT" \
+  && printf 'Using CA bundle: %s\n' "$DCH_CA_CERT"
+```
+
+Continue only if this reports OpenSSL 3 and prints the selected bundle path.
+If you opened another terminal, repeat the appropriate `export DCH_CA_CERT=...`
+command from the prerequisites. Then check actual TLS/ALPN negotiation:
+
+```sh
+GW_HOST=$(oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}')
+openssl s_client -connect "${GW_HOST}:443" -servername "$GW_HOST" \
+  -alpn h2 -CAfile "$DCH_CA_CERT" -verify_hostname "$GW_HOST" -verify_return_error </dev/null
+```
+
+Expected output includes both:
+
+```text
+ALPN protocol: h2
+Verify return code: 0 (ok)
+```
+
+If the check fails:
+
+* **`unknown option -verify_hostname`:** macOS's bundled LibreSSL does not support
+  this option. Select Homebrew OpenSSL 3 as shown in the prerequisites, then
+  rerun the same command.
+* **`fopen(, r)`:** `DCH_CA_CERT` is empty. Set it using the appropriate generated,
+  private-CA or publicly trusted certificate option in the prerequisites.
+* **An error naming a missing file:** correct the CA bundle path and confirm the
+  file is readable and nonempty.
+* **Certificate verification fails:** check that the selected bundle trusts the
+  Route certificate, the server supplies the necessary chain, and the hostname
+  and certificate validity dates are correct. Do not disable TLS verification
+  or send tokens before resolving the error.
+* **Verification succeeds but `ALPN protocol: h2` is absent:** follow the next
+  section to investigate ingress HTTP/2 configuration and shared certificates.
+
 ## Flight fails because the Gateway does not negotiate HTTP/2
 
 REST requests can succeed while Flight SQL fails if the external Gateway Route
@@ -1113,14 +1141,8 @@ Copying the ingress wildcard certificate onto the Gateway Route can therefore
 still leave HTTP/2 disabled, for example when another application also uses an
 explicit copy of that wildcard certificate.
 
-First check actual TLS negotiation, using OpenSSL 3 and the trusted CA bundle
-configured earlier:
-
-```sh
-GW_HOST=$(oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}')
-openssl s_client -connect "${GW_HOST}:443" -servername "$GW_HOST" \
-  -alpn h2 -CAfile "$DCH_CA_CERT" -verify_hostname "$GW_HOST" -verify_return_error </dev/null
-```
+First run [Check gateway TLS and HTTP/2](#check-gateway-tls-and-http2) above.
+Keep `GW_HOST` and `DCH_CA_CERT` set in the same terminal for the following checks.
 
 If certificate verification succeeds but `ALPN protocol: h2` is absent, check
 whether other Routes explicitly use the same certificate. A second Secret
@@ -1162,7 +1184,8 @@ applications' Routes unchanged. If no suitable certificate exists, ask the
 cluster administrator to provide one; do not disable TLS verification or change
 another application's TLS configuration to work around this restriction.
 
-Allow the router to reload, then repeat the `openssl s_client` check above.
+Allow the router to reload, then repeat the
+[`openssl s_client` check](#check-gateway-tls-and-http2).
 Require successful CA/hostname verification and `ALPN protocol: h2`. Repeat the
 SDK Flight SQL query from this guide to verify gRPC end to end; a successful
 REST request alone is not sufficient. If ALPN is still absent, recheck whether
