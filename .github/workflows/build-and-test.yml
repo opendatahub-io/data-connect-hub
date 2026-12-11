@@ -48,6 +48,9 @@ jobs:
       - name: Unit tests
         run: make test-unit
 
+      - name: FIPS negative regression test
+        run: make test-fips-negative-rest
+
       - name: Doc check
         run: make doc
 

@@ -1,0 +1,44 @@
+name: FIPS Cluster Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      namespace:
+        description: OpenShift namespace containing rest-service
+        required: true
+        type: string
+      deployment:
+        description: rest-service Deployment name
+        required: true
+        type: string
+        default: rest-service
+      container:
+        description: rest-service container name
+        required: true
+        type: string
+        default: rest-server
+      tenant_id:
+        description: Tenant ID used for the connection-types health request
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify REST service on FIPS cluster
+    runs-on:
+      - self-hosted
+      - fips
+      - openshift
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify runtime FIPS state
+        env:
+          OC_NAMESPACE: ${{ inputs.namespace }}
+          FIPS_TENANT_ID: ${{ inputs.tenant_id || inputs.namespace }}
+        run: ./hack/verify-fips-cluster.sh "$OC_NAMESPACE" "${{ inputs.deployment }}" "${{ inputs.container }}"

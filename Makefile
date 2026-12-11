@@ -41,6 +41,9 @@ endif
 .PHONY: all build release check clean \
 	test test-unit test-integration \
 	check-elasticsearch-fips \
+	test-fips-negative-rest \
+	test-fips-negative-rest-container \
+	verify-fips-cluster \
 	lint fmt doc audit check-dco check-leaks check-sast \
 	require-container-engine \
 	container-flight container-rest container-all \
@@ -155,6 +158,21 @@ check-elasticsearch-fips:
 	if cargo tree -p elasticsearch-connector -e no-dev | grep -Eq '^(ring|aws-lc-rs) v'; then \
 		echo "elasticsearch-connector production dependency graph contains ring or aws-lc-rs" >&2; exit 1; \
 	fi
+
+# Runs the release binary in a fresh process with only OpenSSL's auxiliary
+# `base` provider loaded. FIPS enforcement is disabled for this test: startup
+# must still fail, proving the service cannot fall back to non-OpenSSL crypto.
+test-fips-negative-rest:
+	cargo build -p rest-service --release
+	./hack/test-fips-negative-rest.sh
+
+test-fips-negative-rest-container: container-rest | require-container-engine
+	./hack/test-fips-negative-rest-container.sh \
+		"$(CONTAINER_ENGINE)" \
+		"$(IMAGE)-rest:$(VERSION)"
+
+verify-fips-cluster:
+	./hack/verify-fips-cluster.sh "$${OC_NAMESPACE:?OC_NAMESPACE must be set}"
 
 # Live S3 tests. Brings up a local SeaweedFS that enforces SigV4, since the
 # unit stubs do not verify signatures and so cannot catch a bad one.
