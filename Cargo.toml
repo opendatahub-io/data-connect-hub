@@ -86,7 +86,7 @@ clap = { version = "4.6", features = ["derive"] }
 # password authentication omitted. The SQLite connector uses a separate alias
 # so a SQLite-only build does not enable the PostgreSQL driver.
 sqlx-fips = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "637e7025b1276ad3c08cc36e666b97fcfea4914c", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "bigdecimal", "tls-native-tls"] }
-sqlx-fips-sqlite = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "637e7025b1276ad3c08cc36e666b97fcfea4914c", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "tls-none"] }
+sqlx-fips-sqlite = { package = "sqlx", git = "https://github.com/praxis-proxy/sqlx", rev = "8b65c2fb42a3a523b77000f41b648986d1d49ba0", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "tls-none"] }
 libsqlite3-sys = "=0.39.0"
 bigdecimal = "0.4"
 async-trait = "0.1"
