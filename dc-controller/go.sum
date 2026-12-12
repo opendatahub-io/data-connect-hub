@@ -129,8 +129,8 @@ github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/onsi/ginkgo/v2 v2.28.1 h1:S4hj+HbZp40fNKuLUQOYLDgZLwNUVn19N3Atb98NCyI=
 github.com/onsi/ginkgo/v2 v2.28.1/go.mod h1:CLtbVInNckU3/+gC8LzkGUb9oF+e8W8TdUsxPwvdOgE=
-github.com/onsi/gomega v1.39.1 h1:1IJLAad4zjPn2PsnhH70V4DKRFlrCzGBNrNaru+Vf28=
-github.com/onsi/gomega v1.39.1/go.mod h1:hL6yVALoTOxeWudERyfppUcZXjMwIMLnuSfruD2lcfg=
+github.com/onsi/gomega v1.45.0 h1:xpeWdsohlUzRxFUutPre5uxBMq/Nf/P4WjkD652KCsc=
+github.com/onsi/gomega v1.45.0/go.mod h1:vBqSWf+GIMFRzr/kB1YAXm/6xEIPEBSUaxo2FuZUFRo=
 github.com/opendatahub-io/odh-platform-utilities/framework v0.4.0 h1:kiRaMPhR9JQfjkEZeqqzENViAS7gS4Q1EdSOpGKT3q8=
 github.com/opendatahub-io/odh-platform-utilities/framework v0.4.0/go.mod h1:S6DJv3u/ei458FSrKPU4Drvm8VVxjnS+SkOrEBIOjgQ=
 github.com/openshift/api v0.0.0-20261126211652-889c1f5c276a h1:7I19htwAAUQ7xHnAj1R5GCDBwPPJSwBtxUm/EMC2698=
