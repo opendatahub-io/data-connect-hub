@@ -11,8 +11,8 @@ use commons::api::connector::CredentialsResolver;
 use commons::api::connector::{DataReader, FlightConnector, Query, QueryOptions, QueryOutput};
 use commons::api::errors::ConnectorError;
 use commons::utils::config::ConnectorConfig;
+use commons::utils::http::parse_http_or_https_uri;
 use moka::future::Cache;
-use url::Url;
 
 use crate::query::EsRequestInput;
 use crate::types;
@@ -90,7 +90,7 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
     let base_url = credentials
         .get(KEY_URI)
         .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_URI}' credential is required")))?;
-    let base_url = parse_https_uri(base_url)?;
+    let base_url = parse_http_or_https_uri(base_url, KEY_URI)?.to_string();
 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(config.connection_timeout())
@@ -119,18 +119,6 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
     };
 
     Ok(EsClient { http, base_url, auth })
-}
-
-fn parse_https_uri(raw_uri: &str) -> Result<String, ConnectorError> {
-    let parsed_uri =
-        Url::parse(raw_uri).map_err(|e| ConnectorError::ConfigError(format!("Invalid '{KEY_URI}' credential: {e}")))?;
-    if parsed_uri.scheme() != "https" {
-        return Err(ConnectorError::ConfigError(format!(
-            "'{KEY_URI}' credential must use https://, got {}",
-            parsed_uri.scheme()
-        )));
-    }
-    Ok(parsed_uri.to_string())
 }
 
 #[async_trait::async_trait]
@@ -428,13 +416,11 @@ mod tests {
     }
 
     #[test]
-    fn test_build_client_rejects_http_uri() {
+    fn test_build_client_accepts_http_uri() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://elasticsearch.example.com:9200".to_string())]);
-        let error = build_client(&creds, ConnectorConfig::default())
-            .map(|_| ())
-            .unwrap_err();
+        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
 
-        assert!(error.message().contains("must use https://"), "{error}");
+        assert_eq!(client.base_url, "http://elasticsearch.example.com:9200/");
     }
 
     #[test]
@@ -444,7 +430,7 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
 
-        assert!(error.message().contains("must use https://"), "{error}");
+        assert!(error.message().contains("must use http:// or https://"), "{error}");
     }
 
     #[test]
