@@ -69,7 +69,11 @@ var _ = BeforeSuite(func() {
 	buildAndLoadImage(flightImage, "../services/flight/Containerfile")
 
 	By("building and loading the sample custom connector image")
-	cmd = exec.Command("make", "-C", "..", "container-sample", "IMAGE=example.com/dch", "VERSION=e2e")
+	// The suite builds and loads every image through Docker (kind uses the
+	// Docker provider), so pin the engine: container-sample otherwise
+	// prefers podman when installed, which builds into podman's own store
+	// and leaves kind unable to find the image.
+	cmd = exec.Command("make", "-C", "..", "container-sample", "IMAGE=example.com/dch", "VERSION=e2e", "CONTAINER_ENGINE=docker")
 	_, err = utils.Run(cmd)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the sample connector image")
 	err = utils.LoadImageToKindClusterWithName(sampleImage)
