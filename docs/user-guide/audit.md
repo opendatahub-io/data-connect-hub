@@ -44,6 +44,11 @@ oc apply -f dataconnectservice.yaml
 To turn audit logging back on, set `enabled: true` (or remove the `audit`
 section entirely — on is the default).
 
+This setting cannot be overridden from outside the CR: the controller always
+sets `AUDIT_ENABLED` explicitly on the service containers, and a container's
+own environment variables take precedence over anything supplied through
+`envFrom` (see [Turning on query logging](#turning-on-query-logging)).
+
 Changing this setting causes the REST and Flight service pods to restart, the
 same way changing any other setting on the CR does.
 
@@ -65,6 +70,16 @@ spec:
 `logQueries` only takes effect when audit logging itself is enabled, and is
 off by default. With it off, the audit records are still emitted — they just
 have no `audit.query` field.
+
+Audit settings are controlled only by the `audit` section of the
+`DataConnectService` CR. The controller always sets `AUDIT_ENABLED` and
+`AUDIT_LOG_QUERIES` explicitly on the `rest-server` and `flight-server`
+containers, and a container's own environment variables take precedence over
+anything supplied through `envFrom` — so a ConfigMap or Secret wired into
+the containers via `envFrom` cannot turn query logging (or audit logging)
+on or off. If you previously enabled query logging by setting
+`AUDIT_LOG_QUERIES=true` through `envFrom`, set `logQueries: true` in the
+CR instead.
 
 ## What an audit record looks like
 

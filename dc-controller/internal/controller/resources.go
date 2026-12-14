@@ -718,24 +718,24 @@ func traceEnv(trace *dchv1alpha1.Trace) []corev1.EnvVar {
 }
 
 // auditEnv maps spec.audit onto the audit logging environment variables,
-// returning none only when audit logging is explicitly disabled; a missing
-// audit section means audit logging is on (the default).
+// always setting both explicitly: container env takes precedence over
+// envFrom, so a ConfigMap cannot turn audit logging or query logging on
+// against the CR. A missing audit section means audit logging is on and
+// query logging is off (the defaults).
 func auditEnv(audit *dchv1alpha1.Audit) []corev1.EnvVar {
 	enabled := audit == nil || audit.Enabled == nil || *audit.Enabled
-	if !enabled {
-		return nil
+	logQueries := enabled && audit != nil && audit.LogQueries != nil && *audit.LogQueries
+	return []corev1.EnvVar{
+		{Name: envAuditEnabled, Value: strconv.FormatBool(enabled)},
+		{Name: envAuditLogQueries, Value: strconv.FormatBool(logQueries)},
 	}
-	vars := []corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}
-	if audit != nil && audit.LogQueries != nil && *audit.LogQueries {
-		vars = append(vars, corev1.EnvVar{Name: envAuditLogQueries, Value: valueTrue})
-	}
-	return vars
 }
 
 // reconcileAuditEnv reconciles the audit logging environment variables in
-// deployments, removing stale variables when audit logging (or query
-// logging) is explicitly disabled so that turning spec.audit off actually
-// turns it off in the running containers.
+// deployments, replacing stale values with the desired ones so that
+// changing spec.audit actually takes effect in the running containers.
+// Both variables are always set explicitly, so envFrom sources cannot
+// override the CR (container env takes precedence over envFrom).
 func reconcileAuditEnv(resources []*unstructured.Unstructured, audit *dchv1alpha1.Audit, containerNames ...string) bool {
 	wanted := make(map[string]bool, len(containerNames))
 	for _, name := range containerNames {

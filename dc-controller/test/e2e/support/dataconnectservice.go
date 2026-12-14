@@ -223,9 +223,9 @@ func (e *E2EFixture) ResetFlightConnectorConfig() {
 	e.restoreFlightDeploymentStrategy()
 }
 
-// AssertAuditEnabled verifies that AUDIT_ENABLED is set to true and
-// AUDIT_LOG_QUERIES is absent on both service containers (the default
-// state when the CR has no audit section).
+// AssertAuditEnabled verifies that AUDIT_ENABLED=true and
+// AUDIT_LOG_QUERIES=false are set explicitly on both service containers
+// (the default state when the CR has no audit section).
 func (e *E2EFixture) AssertAuditEnabled() {
 	By("verifying AUDIT_ENABLED=true on the service containers")
 	e.assertAuditEnvOnContainers(true, false)
@@ -328,34 +328,107 @@ func (e *E2EFixture) ResetAudit() {
 	e.restoreFlightDeploymentStrategy()
 }
 
+// AssertEnvFromCannotEnableQueryLogging wires a ConfigMap that sets
+// AUDIT_LOG_QUERIES=true into both service containers via envFrom and
+// verifies the controller's explicit AUDIT_LOG_QUERIES=false wins:
+// container env takes precedence over envFrom, so spec.audit.logQueries
+// stays the only way to turn on query logging.
+func (e *E2EFixture) AssertEnvFromCannotEnableQueryLogging() {
+	DeferCleanup(e.ResetEnvFromAuditOverride)
+	// See ReconcileFlightConnectorConfig for why Recreate is set before the patch.
+	e.useRecreateFlightDeploymentStrategy()
+
+	By("creating a ConfigMap that enables query logging via envFrom")
+	override := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: envFromAuditOverrideName, Namespace: applicationNamespace},
+		Data:       map[string]string{"AUDIT_LOG_QUERIES": "true"},
+	}
+	Expect(e.k8sClient.Create(e.ctx, override)).To(Succeed())
+
+	By("wiring the ConfigMap into both service containers via envFrom")
+	patched := e.patchDCS(func(dcs *dchv1alpha1.DataConnectService) {
+		dcs.Spec.Audit = &dchv1alpha1.Audit{Enabled: ptr.To(true)}
+		envFrom := []corev1.EnvFromSource{{
+			ConfigMapRef: &corev1.ConfigMapEnvSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: envFromAuditOverrideName},
+			},
+		}}
+		dcs.Spec.RestService.EnvFrom = envFrom
+		dcs.Spec.FlightService.EnvFrom = envFrom
+	})
+
+	e.waitForDCSObservedGeneration(patched.Generation)
+
+	By("waiting for the envFrom change to reconcile and become Ready")
+	e.waitForDCSReady(patched.Generation, 2, 2)
+
+	By("verifying the explicit audit env overrides the envFrom ConfigMap")
+	e.assertAuditEnvOnContainers(true, false)
+}
+
+// ResetEnvFromAuditOverride removes the envFrom ConfigMap wiring and the
+// ConfigMap itself, restoring the pre-scenario state.
+func (e *E2EFixture) ResetEnvFromAuditOverride() {
+	current := &dchv1alpha1.DataConnectService{}
+	err := e.k8sClient.Get(e.ctx, e.dcsKey, current)
+	if apierrors.IsNotFound(err) {
+		// Tolerate cleanups running after the cluster teardown (see ResetAudit).
+		return
+	}
+	Expect(err).To(Succeed())
+	if (current.Spec.RestService != nil && len(current.Spec.RestService.EnvFrom) > 0) ||
+		(current.Spec.FlightService != nil && len(current.Spec.FlightService.EnvFrom) > 0) {
+		By("removing the envFrom ConfigMap wiring")
+		e.useRecreateFlightDeploymentStrategy()
+		patched := e.patchDCS(func(dcs *dchv1alpha1.DataConnectService) {
+			if dcs.Spec.RestService != nil {
+				dcs.Spec.RestService.EnvFrom = nil
+			}
+			if dcs.Spec.FlightService != nil {
+				dcs.Spec.FlightService.EnvFrom = nil
+			}
+		})
+		e.waitForDCSObservedGeneration(patched.Generation)
+
+		By("waiting for the envFrom removal to reconcile and become Ready")
+		e.waitForDCSReady(patched.Generation, 2, 2)
+	}
+	e.restoreFlightDeploymentStrategy()
+
+	override := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: envFromAuditOverrideName, Namespace: applicationNamespace},
+	}
+	Expect(client.IgnoreNotFound(e.k8sClient.Delete(e.ctx, override))).To(Succeed())
+}
+
 // assertAuditEnvOnContainers asserts the audit environment variables'
-// presence and value on the rest-server and flight-server containers. The
-// deployment spec can lag the Ready/observedGeneration gates by a reconcile,
-// so settle instead of failing on the first read.
+// explicit values on the rest-server and flight-server containers. Both
+// variables are always rendered explicitly (container env takes
+// precedence over envFrom), so each must be present with the expected
+// value. The deployment spec can lag the Ready/observedGeneration gates
+// by a reconcile, so settle instead of failing on the first read.
 func (e *E2EFixture) assertAuditEnvOnContainers(wantEnabled, wantLogQueries bool) {
 	deployments := map[string]string{
 		restDeploymentName:  "rest-server",
 		e.flightServiceName: "flight-server",
+	}
+	wanted := map[string]bool{
+		"AUDIT_ENABLED":     wantEnabled,
+		"AUDIT_LOG_QUERIES": wantLogQueries,
 	}
 	Eventually(func(g Gomega) {
 		for deploymentName, containerName := range deployments {
 			deployment := &appsv1.Deployment{}
 			deploymentKey := types.NamespacedName{Name: deploymentName, Namespace: applicationNamespace}
 			g.Expect(e.k8sClient.Get(e.ctx, deploymentKey, deployment)).To(Succeed())
-			for _, check := range []struct {
-				name string
-				want bool
-			}{
-				{name: "AUDIT_ENABLED", want: wantEnabled},
-				{name: "AUDIT_LOG_QUERIES", want: wantLogQueries},
-			} {
-				value, found := auditEnvOf(deployment, containerName, check.name)
-				if check.want {
-					g.Expect(found).To(BeTrue(), "expected %s on %s in %s", check.name, containerName, deploymentName)
-					g.Expect(value).To(Equal("true"), "unexpected %s on %s in %s", check.name, containerName, deploymentName)
-				} else {
-					g.Expect(found).To(BeFalse(), "expected no %s on %s in %s", check.name, containerName, deploymentName)
+			for name, wantTrue := range wanted {
+				expected := "false"
+				if wantTrue {
+					expected = "true"
 				}
+				value, found := auditEnvOf(deployment, containerName, name)
+				g.Expect(found).To(BeTrue(), "expected %s on %s in %s", name, containerName, deploymentName)
+				g.Expect(value).To(Equal(expected), "unexpected %s on %s in %s", name, containerName, deploymentName)
 			}
 		}
 	}, 1*time.Minute, 1*time.Second).Should(Succeed())

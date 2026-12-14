@@ -281,14 +281,14 @@ var _ = Describe("DataConnectService Controller", func() {
 			Expect(flightService["address"]).To(Equal(flightResourceName + "." + targetNamespace + ".svc"))
 		})
 
-		It("removes AUDIT_ENABLED from both deployments when audit is explicitly disabled", func() {
-			auditEnvOn := func(deployName, containerName string) (string, bool) {
+		It("sets AUDIT_ENABLED=false on both deployments when audit is explicitly disabled", func() {
+			auditEnvOn := func(deployName, containerName, envName string) (string, bool) {
 				deploy := &appsv1.Deployment{}
 				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: deployName, Namespace: targetNamespace}, deploy)).To(Succeed())
 				container := findContainer(deploy, containerName)
 				Expect(container).NotTo(BeNil())
 				for _, env := range container.Env {
-					if env.Name == envAuditEnabled {
+					if env.Name == envName {
 						return env.Value, true
 					}
 				}
@@ -302,7 +302,7 @@ var _ = Describe("DataConnectService Controller", func() {
 			reconcileUntilReady()
 
 			for _, d := range serviceContainers {
-				value, found := auditEnvOn(d.deploy, d.container)
+				value, found := auditEnvOn(d.deploy, d.container, envAuditEnabled)
 				Expect(found).To(BeTrue(), "expected default-on %s on %s", envAuditEnabled, d.deploy)
 				Expect(value).To(Equal("true"))
 			}
@@ -316,8 +316,11 @@ var _ = Describe("DataConnectService Controller", func() {
 			reconcileUntilReady()
 
 			for _, d := range serviceContainers {
-				_, found := auditEnvOn(d.deploy, d.container)
-				Expect(found).To(BeFalse(), "expected %s removed from %s", envAuditEnabled, d.deploy)
+				for _, envName := range []string{envAuditEnabled, envAuditLogQueries} {
+					value, found := auditEnvOn(d.deploy, d.container, envName)
+					Expect(found).To(BeTrue(), "expected explicit %s on %s", envName, d.deploy)
+					Expect(value).To(Equal("false"), "unexpected %s on %s", envName, d.deploy)
+				}
 			}
 		})
 
@@ -1351,25 +1354,31 @@ var _ = Describe("reconcileTraceEnv", func() {
 })
 
 var _ = Describe("auditEnv", func() {
-	It("returns AUDIT_ENABLED=true when audit is unset", func() {
+	It("returns AUDIT_ENABLED=true and AUDIT_LOG_QUERIES=false when audit is unset", func() {
 		Expect(auditEnv(nil)).To(Equal([]corev1.EnvVar{
 			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
 		}))
 	})
 
-	It("returns AUDIT_ENABLED=true when enabled is unset", func() {
+	It("returns AUDIT_ENABLED=true and AUDIT_LOG_QUERIES=false when enabled is unset", func() {
 		Expect(auditEnv(&dchv1alpha1.Audit{})).To(Equal([]corev1.EnvVar{
 			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
 		}))
 	})
 
-	It("returns nil when disabled", func() {
-		Expect(auditEnv(&dchv1alpha1.Audit{Enabled: ptr.To(false)})).To(BeNil())
+	It("returns AUDIT_ENABLED=false and AUDIT_LOG_QUERIES=false when disabled", func() {
+		Expect(auditEnv(&dchv1alpha1.Audit{Enabled: ptr.To(false)})).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueFalse},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
 	})
 
-	It("returns AUDIT_ENABLED=true when enabled", func() {
+	It("returns AUDIT_ENABLED=true and AUDIT_LOG_QUERIES=false when enabled", func() {
 		Expect(auditEnv(&dchv1alpha1.Audit{Enabled: ptr.To(true)})).To(Equal([]corev1.EnvVar{
 			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
 		}))
 	})
 
@@ -1380,20 +1389,25 @@ var _ = Describe("auditEnv", func() {
 		}))
 	})
 
-	It("omits AUDIT_LOG_QUERIES when logQueries is unset", func() {
+	It("returns AUDIT_LOG_QUERIES=false when logQueries is unset", func() {
 		Expect(auditEnv(&dchv1alpha1.Audit{Enabled: ptr.To(true)})).To(Equal([]corev1.EnvVar{
 			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
 		}))
 	})
 
-	It("omits AUDIT_LOG_QUERIES when logQueries is false", func() {
+	It("returns AUDIT_LOG_QUERIES=false when logQueries is false", func() {
 		Expect(auditEnv(&dchv1alpha1.Audit{Enabled: ptr.To(true), LogQueries: ptr.To(false)})).To(Equal([]corev1.EnvVar{
 			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
 		}))
 	})
 
-	It("returns nil when logQueries is enabled but audit is disabled", func() {
-		Expect(auditEnv(&dchv1alpha1.Audit{Enabled: ptr.To(false), LogQueries: ptr.To(true)})).To(BeNil())
+	It("returns AUDIT_LOG_QUERIES=false when logQueries is enabled but audit is disabled", func() {
+		Expect(auditEnv(&dchv1alpha1.Audit{Enabled: ptr.To(false), LogQueries: ptr.To(true)})).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueFalse},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
 	})
 })
 
@@ -1406,8 +1420,14 @@ var _ = Describe("reconcileAuditEnv", func() {
 		audit := &dchv1alpha1.Audit{Enabled: ptr.To(true)}
 
 		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, audit, nameRestServiceContainer, nameFlightServiceContainer)).To(BeTrue())
-		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}))
-		Expect(envOf(deploy, nameFlightServiceContainer)).To(Equal([]corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}))
+		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
+		Expect(envOf(deploy, nameFlightServiceContainer)).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
 	})
 
 	It("sets AUDIT_LOG_QUERIES=true on both service containers when logQueries is enabled", func() {
@@ -1428,26 +1448,35 @@ var _ = Describe("reconcileAuditEnv", func() {
 		}))
 	})
 
-	It("sets AUDIT_ENABLED=true on both service containers by default when audit is nil", func() {
+	It("sets AUDIT_ENABLED=true and AUDIT_LOG_QUERIES=false by default when audit is nil", func() {
 		deploy := newDeployment(
 			corev1.Container{Name: nameRestServiceContainer},
 			corev1.Container{Name: nameFlightServiceContainer},
 		)
 
 		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, nil, nameRestServiceContainer, nameFlightServiceContainer)).To(BeTrue())
-		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}))
-		Expect(envOf(deploy, nameFlightServiceContainer)).To(Equal([]corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}))
+		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
+		Expect(envOf(deploy, nameFlightServiceContainer)).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
 	})
 
-	It("leaves AUDIT_ENABLED unset when disabled", func() {
+	It("sets AUDIT_ENABLED=false and AUDIT_LOG_QUERIES=false when disabled", func() {
 		deploy := newDeployment(corev1.Container{Name: nameRestServiceContainer})
 		audit := &dchv1alpha1.Audit{Enabled: ptr.To(false)}
 
-		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, audit, nameRestServiceContainer)).To(BeFalse())
-		Expect(envOf(deploy, nameRestServiceContainer)).To(BeEmpty())
+		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, audit, nameRestServiceContainer)).To(BeTrue())
+		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueFalse},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
 	})
 
-	It("removes a stale AUDIT_ENABLED=true when toggled back to disabled", func() {
+	It("replaces a stale AUDIT_ENABLED=true with false when toggled back to disabled", func() {
 		existing := corev1.EnvVar{Name: testEnvRustLog, Value: testEnvRustWarn}
 		stale := corev1.EnvVar{Name: envAuditEnabled, Value: valueTrue}
 		deploy := newDeployment(corev1.Container{
@@ -1457,10 +1486,14 @@ var _ = Describe("reconcileAuditEnv", func() {
 		audit := &dchv1alpha1.Audit{Enabled: ptr.To(false)}
 
 		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, audit, nameRestServiceContainer)).To(BeTrue())
-		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{existing}))
+		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{
+			existing,
+			{Name: envAuditEnabled, Value: valueFalse},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
 	})
 
-	It("removes a stale AUDIT_LOG_QUERIES=true when logQueries is toggled back to disabled", func() {
+	It("replaces a stale AUDIT_LOG_QUERIES=true with false when logQueries is toggled back to disabled", func() {
 		existing := corev1.EnvVar{Name: testEnvRustLog, Value: testEnvRustWarn}
 		staleQueries := corev1.EnvVar{Name: envAuditLogQueries, Value: valueTrue}
 		deploy := newDeployment(corev1.Container{
@@ -1473,10 +1506,11 @@ var _ = Describe("reconcileAuditEnv", func() {
 		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{
 			existing,
 			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
 		}))
 	})
 
-	It("removes stale audit env vars when audit is disabled", func() {
+	It("replaces stale audit env vars with explicit false values when audit is disabled", func() {
 		existing := corev1.EnvVar{Name: testEnvRustLog, Value: testEnvRustWarn}
 		stale := []corev1.EnvVar{
 			{Name: envAuditEnabled, Value: valueTrue},
@@ -1489,7 +1523,11 @@ var _ = Describe("reconcileAuditEnv", func() {
 		audit := &dchv1alpha1.Audit{Enabled: ptr.To(false), LogQueries: ptr.To(true)}
 
 		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, audit, nameRestServiceContainer)).To(BeTrue())
-		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{existing}))
+		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{
+			existing,
+			{Name: envAuditEnabled, Value: valueFalse},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
 	})
 
 	It("updates an existing AUDIT_LOG_QUERIES rather than duplicating it", func() {
@@ -1500,7 +1538,10 @@ var _ = Describe("reconcileAuditEnv", func() {
 
 		queriesOff := &dchv1alpha1.Audit{Enabled: ptr.To(true), LogQueries: ptr.To(false)}
 		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, queriesOff, nameRestServiceContainer)).To(BeTrue())
-		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}))
+		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
 	})
 
 	It("updates an existing AUDIT_ENABLED rather than duplicating it", func() {
@@ -1510,7 +1551,31 @@ var _ = Describe("reconcileAuditEnv", func() {
 
 		disabled := &dchv1alpha1.Audit{Enabled: ptr.To(false)}
 		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, disabled, nameRestServiceContainer)).To(BeTrue())
-		Expect(envOf(deploy, nameRestServiceContainer)).To(BeEmpty())
+		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueFalse},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
+	})
+
+	It("pins AUDIT_LOG_QUERIES=false so envFrom cannot enable query logging", func() {
+		deploy := newDeployment(corev1.Container{
+			Name: nameRestServiceContainer,
+			EnvFrom: []corev1.EnvFromSource{{
+				ConfigMapRef: &corev1.ConfigMapEnvSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "audit-override"},
+				},
+			}},
+		})
+		audit := &dchv1alpha1.Audit{Enabled: ptr.To(true)}
+
+		Expect(reconcileAuditEnv([]*unstructured.Unstructured{deploy}, audit, nameRestServiceContainer)).To(BeTrue())
+		// Container env takes precedence over envFrom, so the explicit
+		// AUDIT_LOG_QUERIES=false neutralizes an AUDIT_LOG_QUERIES=true
+		// supplied by the referenced ConfigMap.
+		Expect(envOf(deploy, nameRestServiceContainer)).To(Equal([]corev1.EnvVar{
+			{Name: envAuditEnabled, Value: valueTrue},
+			{Name: envAuditLogQueries, Value: valueFalse},
+		}))
 	})
 
 	It("preserves non-audit env vars", func() {
@@ -1525,7 +1590,8 @@ var _ = Describe("reconcileAuditEnv", func() {
 		env := envOf(deploy, nameRestServiceContainer)
 		Expect(env).To(ContainElements(existing))
 		Expect(env).To(ContainElement(corev1.EnvVar{Name: envAuditEnabled, Value: valueTrue}))
-		Expect(env).To(HaveLen(3))
+		Expect(env).To(ContainElement(corev1.EnvVar{Name: envAuditLogQueries, Value: valueFalse}))
+		Expect(env).To(HaveLen(4))
 	})
 
 	It("only touches named containers", func() {
