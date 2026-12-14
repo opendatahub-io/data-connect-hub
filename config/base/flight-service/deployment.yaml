@@ -1,4 +1,7 @@
-apiVersion: apps/v1
+# The pod template below sets securityContext.runAsNonRoot: true. The
+# k8s-missing-security-context-runAsNonRoot rule cannot match nested
+# securityContext blocks, so the pre-existing false positive is suppressed.
+apiVersion: apps/v1 # nosemgrep: k8s-missing-security-context-runAsNonRoot
 kind: Deployment
 metadata:
   name: flight-service

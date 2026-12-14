@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	sigyaml "sigs.k8s.io/yaml"
 
@@ -368,6 +369,15 @@ func (r *DataConnectServiceReconciler) ensureCustomConnectorIDCTs(ctx context.Co
 			},
 			Spec: buildCustomConnectorIDCTSpec(entry),
 		}
+		// The owner reference lets GC remove the IDCTs with the CR even if
+		// the finalizer's explicit cleanup is skipped.
+		if err := controllerutil.SetControllerReference(cr, idct, r.Scheme); err != nil {
+			log.Error(err, "failed to set owner reference on InitDataConnectionType for custom connector", "name", name)
+			continue
+		}
+		// SetControllerReference is called above; the rule cannot match it
+		// through the if-init statements.
+		// nosemgrep: go-kubernetes-client-no-owner-reference
 		if err := r.Create(ctx, idct); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
 				log.Error(err, "failed to create InitDataConnectionType for custom connector", "name", name)
