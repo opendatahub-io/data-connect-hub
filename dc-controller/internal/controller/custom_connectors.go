@@ -417,10 +417,9 @@ func buildCustomConnectorIDCTSpec(entry *dchv1alpha1.CustomConnector) dchv1alpha
 // registerCustomFlightServices registers every custom connector deployment
 // with the REST service. A conflict is treated as idempotent success: the
 // registration (name, namespace) pair is deterministic, so a stale row from a
-// previous incarnation of the same entry points at the same URL. Note that the
-// REST API exposes no way to resolve a registration ID from a name, so
-// removing an entry from the spec cannot unregister it; the stale row only
-// blocks other services from claiming the same connectors.
+// previous incarnation of the same entry points at the same URL. Removing an
+// entry unregisters its flight service by name; see
+// deleteRemovedCustomConnectors.
 func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.Context, cr *dchv1alpha1.DataConnectService) error {
 	if r.FlightServiceClient == nil {
 		return nil
@@ -460,9 +459,10 @@ func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.
 // deleteRemovedCustomConnectors deletes the resources and InitDataConnectionType
 // of entries that are no longer present in the spec. Server-side apply does not
 // delete resources that stop being rendered, so removal needs this explicit
-// pass. Resources are identified by the custom-connector label; the connection
-// type in the REST database is left in place (the REST API has no
-// delete-by-name), and re-adding the entry re-registers idempotently.
+// pass. Resources are identified by the custom-connector label; the flight
+// service registration is unregistered by name, while the connection type in
+// the REST database is left in place (the REST API exposes no delete-by-name
+// for connection types), and re-adding the entry re-registers idempotently.
 func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectors(ctx context.Context, cr *dchv1alpha1.DataConnectService) error {
 	desired := make(map[string]bool, len(cr.Spec.CustomConnectors))
 	for i := range cr.Spec.CustomConnectors {

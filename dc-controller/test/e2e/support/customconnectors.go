@@ -112,9 +112,9 @@ func (e *E2EFixture) RunSampleCustomConnector(image string) {
 
 // RemoveCustomConnector adds the customConnectors entry, removes it again, and
 // verifies the controller deletes every Kubernetes resource it created for the
-// entry while the default deployments stay Ready. The flight service
-// registration and the connection type remain in the metadata database: the
-// REST API has no delete-by-name, so removal cannot unregister them.
+// entry and unregisters its flight service while the default deployments stay
+// Ready. The connection type remains in the metadata database: the REST API
+// cannot delete it, so re-adding the entry resolves to AlreadyExists.
 func (e *E2EFixture) RemoveCustomConnector(image string) {
 	DeferCleanup(e.ResetCustomConnector)
 
@@ -138,10 +138,10 @@ func (e *E2EFixture) RemoveCustomConnector(image string) {
 	Expect(e.k8sClient.Get(e.ctx, types.NamespacedName{Name: e.flightServiceName, Namespace: applicationNamespace},
 		&appsv1.Deployment{})).To(Succeed())
 
-	By("verifying the registration rows remain in the metadata database (no delete-by-name in the REST API)")
+	By("verifying the flight service registration was removed while the connection type remains")
 	count, err := e.psqlCount("flight_services", customConnectorInstanceName(customConnectorEntry))
 	Expect(err).NotTo(HaveOccurred())
-	Expect(count).To(Equal(1), "expected the flight_services row for %s to remain", customConnectorEntry)
+	Expect(count).To(BeZero(), "expected the flight_services row for %s to be removed", customConnectorEntry)
 	count, err = e.psqlCount("data_connection_types", customConnectorEntry)
 	Expect(err).NotTo(HaveOccurred())
 	Expect(count).To(Equal(1), "expected the data_connection_types row for %s to remain", customConnectorEntry)
@@ -203,10 +203,10 @@ func (e *E2EFixture) RemoveOneCustomConnector(image string) {
 	e.assertCustomConnectorDeployment(customConnectorEntry, image)
 	e.assertCustomConnectorResourcesPresent(customConnectorEntry)
 
-	By("verifying the removed entry's registration rows remain in the metadata database (no delete-by-name in the REST API)")
+	By("verifying the removed entry's flight service registration was removed while the connection type remains")
 	count, err := e.psqlCount("flight_services", customConnectorInstanceName(customConnectorEntryAlt))
 	Expect(err).NotTo(HaveOccurred())
-	Expect(count).To(Equal(1), "expected the flight_services row for %s to remain", customConnectorEntryAlt)
+	Expect(count).To(BeZero(), "expected the flight_services row for %s to be removed", customConnectorEntryAlt)
 	count, err = e.psqlCount("data_connection_types", customConnectorEntryAlt)
 	Expect(err).NotTo(HaveOccurred())
 	Expect(count).To(Equal(1), "expected the data_connection_types row for %s to remain", customConnectorEntryAlt)
@@ -504,7 +504,7 @@ func (e *E2EFixture) assertCustomConnectorConfig(entryName string) {
 
 	Expect(parsed.Auth["discovery_service_account"]).
 		To(Equal(fmt.Sprintf("system:serviceaccount:%s:dch-rest-service-sa", applicationNamespace)))
-	Expect(parsed.GlobalConnectionTypes["tenant-id"]).To(Equal(applicationNamespace))
+	Expect(parsed.GlobalConnectionTypes["tenant-ids"]).To(ContainElement(applicationNamespace))
 
 	// Built-in connectors are disabled so the registration claims none of the
 	// connectors the default flight service already registered.
@@ -532,7 +532,7 @@ func (e *E2EFixture) assertSampleCustomConnectorConfig(entryName string) {
 	Expect(toml.Unmarshal([]byte(config.Data["config.toml"]), &parsed)).To(Succeed())
 	Expect(parsed.Auth["discovery_service_account"]).To(Equal(
 		fmt.Sprintf("system:serviceaccount:%s:dch-rest-service-sa", applicationNamespace)))
-	Expect(parsed.GlobalConnectionTypes["tenant-id"]).To(Equal(applicationNamespace))
+	Expect(parsed.GlobalConnectionTypes["tenant-ids"]).To(ContainElement(applicationNamespace))
 	Expect(parsed.Connectors).To(HaveKey("default"))
 }
 
@@ -638,27 +638,23 @@ func (e *E2EFixture) ResetCustomConnector() {
 // psqlCount returns the number of rows in the given table whose data column
 // carries the given resource name.
 func (e *E2EFixture) psqlCount(table, resourceName string) (int, error) {
-	query := fmt.Sprintf(
+	return e.psqlQueryCount(fmt.Sprintf(
 		"SELECT count(*) FROM %s WHERE data->'resource'->>'name' = '%s'",
 		table, resourceName,
-	)
-	cmd := exec.Command("kubectl", "exec", "-n", applicationNamespace,
-		"deployment/"+postgresName, "--",
-		"env", "PGPASSWORD="+e.postgresPassword,
-		"psql", "-U", postgresUser, "-d", postgresDatabase, "-t", "-A", "-c", query)
-	output, err := utils.Run(cmd)
-	if err != nil {
-		return 0, fmt.Errorf("psql query failed (%s): %w", query, err)
-	}
-	count, err := strconv.Atoi(strings.TrimSpace(output))
-	if err != nil {
-		return 0, fmt.Errorf("unexpected psql output %q: %w", output, err)
-	}
-	return count, nil
+	))
 }
 
 func (e *E2EFixture) psqlCountForQuery(query string) (int, error) {
+	return e.psqlQueryCount(query)
+}
+
+// psqlQueryCount runs a count query against the test postgres deployment.
+// utils.Run merges stderr into the output, and kubectl exec emits a
+// container-defaulting warning for multi-container deployments unless the
+// container is pinned, so the count is read from the last non-empty line.
+func (e *E2EFixture) psqlQueryCount(query string) (int, error) {
 	cmd := exec.Command("kubectl", "exec", "-n", applicationNamespace,
+		"-c", "postgresql",
 		"deployment/"+postgresName, "--",
 		"env", "PGPASSWORD="+e.postgresPassword,
 		"psql", "-U", postgresUser, "-d", postgresDatabase, "-t", "-A", "-c", query)
@@ -666,7 +662,13 @@ func (e *E2EFixture) psqlCountForQuery(query string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("psql query failed (%s): %w", query, err)
 	}
-	count, err := strconv.Atoi(strings.TrimSpace(output))
+	countStr := ""
+	for _, line := range strings.Split(output, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			countStr = trimmed
+		}
+	}
+	count, err := strconv.Atoi(countStr)
 	if err != nil {
 		return 0, fmt.Errorf("unexpected psql output %q: %w", output, err)
 	}
@@ -684,7 +686,8 @@ func (e *E2EFixture) waitForDCSReadyGeneration(expectedGeneration int64) {
 			return
 		}
 		g.Expect(current.Status.ObservedGeneration).To(Equal(expectedGeneration))
-		g.Expect(current.Status.Phase).To(Equal("Ready"))
+		g.Expect(current.Status.Phase).To(Equal("Ready"),
+			"DataConnectService status: %+v", current.Status)
 
 		ready := false
 		for _, condition := range current.Status.Conditions {

@@ -117,6 +117,16 @@ data:
                     apiGroup: dataconnecthub.opendatahub.io
                     resource: flight-services
                     verb: create
+            - methods: [delete]
+              resources:
+                - rewrites:
+                    byHttpHeader:
+                      name: X-Tenant-Id
+                  resourceAttributes:
+                    namespace: "{{.FromHeader}}"
+                    apiGroup: dataconnecthub.opendatahub.io
+                    resource: flight-services
+                    verb: delete
         - path: /api/v1alpha1/data/flights/*
           mappings:
             - methods: [patch, delete]

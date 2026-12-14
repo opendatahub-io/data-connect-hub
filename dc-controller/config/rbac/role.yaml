@@ -97,6 +97,7 @@ rules:
   - flight-services
   verbs:
   - create
+  - delete
 - apiGroups:
   - dataconnecthub.opendatahub.io
   resources:
