@@ -82,11 +82,13 @@ remains in the platform application namespace. The `dch-database-config` Secret
 must be provisioned in the DCH infrastructure namespace; PostgreSQL may run
 elsewhere if reachable from the DCH services.
 
-`spec.gateway.routeNamespace` places the HTTPRoute in the allowed application
-namespace. The controller sets explicit backend namespaces, creates one named
-Service ReferenceGrant per backend, and cleans up cross-namespace routes through
-its finalizer. Omission retains same-namespace routing for standalone installs.
-The platform ConfigMap key `gateway.routeNamespace` supplies the same default.
+`spec.gateway.routeNamespace` places every DCH HTTPRoute — the REST and
+default flight services' route plus one route per customConnectors entry — in
+the allowed application namespace. The controller sets explicit backend
+namespaces, creates one named Service ReferenceGrant per backend, and cleans
+up cross-namespace routes through its finalizer. Omission retains
+same-namespace routing for standalone installs. The platform ConfigMap key
+`gateway.routeNamespace` supplies the same default.
 
 Legacy ODH connection Secrets stay in their tenant namespaces. Migration discovers
 REST through the namespaced DCH CR and stores references to the original Secrets,

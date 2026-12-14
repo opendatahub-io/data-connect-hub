@@ -41,10 +41,29 @@ var httpRouteGVK = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1"
 var referenceGrantGVK = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"}
 
 // reconcileGatewayRouting keeps HTTPRoute placement independent of operand
-// placement. Cross-namespace routes cannot have an ownerReference to the CR;
-// a UID label and the CR finalizer provide explicit ownership and cleanup.
+// placement for the REST and default flight services. Cross-namespace routes
+// cannot have an ownerReference to the CR; a UID label and the CR finalizer
+// provide explicit ownership and cleanup.
 func (r *DataConnectServiceReconciler) reconcileGatewayRouting(
 	ctx context.Context, cr *dchv1alpha1.DataConnectService, gw dchv1alpha1.Gateway,
+	resources []*unstructured.Unstructured,
+) ([]*unstructured.Unstructured, error) {
+	return r.reconcileRoutePlacement(ctx, cr, gw, cr.Name, "", resources)
+}
+
+// reconcileRoutePlacement applies the shared HTTPRoute placement rules to
+// every HTTPRoute in resources: unless Gateway routes are pinned to a
+// separate route namespace the routes are returned for the caller to apply
+// beside their operands; otherwise each route is created in the route
+// namespace with namespaced backendRefs plus one ReferenceGrant per backend,
+// so the Gateway may resolve the operand Service in the CR namespace.
+// grantPrefix names the grants (<prefix>-backend-<rule>-<backend>) and
+// connectorEntry marks the grants of a customConnectors entry with the entry
+// label, so grants of different entries cannot collide and removed entries
+// can be swept by label.
+func (r *DataConnectServiceReconciler) reconcileRoutePlacement(
+	ctx context.Context, cr *dchv1alpha1.DataConnectService, gw dchv1alpha1.Gateway,
+	grantPrefix, connectorEntry string,
 	resources []*unstructured.Unstructured,
 ) ([]*unstructured.Unstructured, error) {
 	if gw.RouteNamespace == "" || gw.RouteNamespace == cr.Namespace {
@@ -87,7 +106,10 @@ func (r *DataConnectServiceReconciler) reconcileGatewayRouting(
 						"to":   []any{map[string]any{"group": "", gatewayKindField: kindService, resourceNameField: name}},
 					},
 				}}
-				grant.SetName(fmt.Sprintf("%s-backend-%d-%d", cr.Name, i, j))
+				grant.SetName(fmt.Sprintf("%s-backend-%d-%d", grantPrefix, i, j))
+				if connectorEntry != "" {
+					setCustomConnectorLabel(grant, connectorEntry)
+				}
 				current := &unstructured.Unstructured{}
 				current.SetGroupVersionKind(referenceGrantGVK)
 				key := client.ObjectKey{Name: grant.GetName(), Namespace: cr.Namespace}
@@ -155,10 +177,11 @@ func (r *DataConnectServiceReconciler) deleteGatewayRoutes(ctx context.Context, 
 		}
 		return fmt.Errorf("listing DCH HTTPRoutes for cleanup: %w", err)
 	}
+	keep := desiredRouteNames(cr)
 	for i := range list.Items {
 		obj := &list.Items[i]
 		owned := cr.UID != "" && obj.GetLabels()[labelGatewayOwnerUID] == string(cr.UID) || hasControllerOwner(obj, cr.UID)
-		if !owned || keepNamespace != "" && obj.GetNamespace() == keepNamespace && obj.GetName() == httpRouteResourceName(cr.Name) {
+		if !owned || keepNamespace != "" && obj.GetNamespace() == keepNamespace && keep[obj.GetName()] {
 			continue
 		}
 		uid := obj.GetUID()
@@ -176,6 +199,20 @@ func (r *DataConnectServiceReconciler) deleteGatewayRoutes(ctx context.Context, 
 		}
 	}
 	return nil
+}
+
+// desiredRouteNames returns the HTTPRoute names the DataConnectService keeps
+// in the current route namespace: the REST and default flight services' route
+// plus one route per customConnectors entry. deleteGatewayRoutes sweeps
+// routes of entries removed from the spec and routes left in stale route
+// namespaces.
+func desiredRouteNames(cr *dchv1alpha1.DataConnectService) map[string]bool {
+	names := make(map[string]bool, len(cr.Spec.CustomConnectors)+1)
+	names[httpRouteResourceName(cr.Name)] = true
+	for i := range cr.Spec.CustomConnectors {
+		names[customConnectorRouteName(cr.Name, cr.Spec.CustomConnectors[i].Name)] = true
+	}
+	return names
 }
 
 func (r *DataConnectServiceReconciler) deleteGatewayGrants(ctx context.Context, cr *dchv1alpha1.DataConnectService) error {

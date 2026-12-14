@@ -221,10 +221,12 @@ func (r *DataConnectServiceReconciler) reconcileCustomConnectors(
 		return fmt.Errorf("resolving cluster TLS profile: %w", err)
 	}
 
+	gw := r.resolveGateway(cr, platCfg)
+
 	for i := range cr.Spec.CustomConnectors {
 		entry := &cr.Spec.CustomConnectors[i]
 
-		resources, err := r.renderCustomConnectorResources(ctx, cr, platCfg, entry, manifestPath, tlsProfile.Spec)
+		resources, routes, err := r.renderCustomConnectorResources(ctx, cr, platCfg, gw, entry, manifestPath, tlsProfile.Spec)
 		if err != nil {
 			return fmt.Errorf("rendering custom connector %s: %w", entry.Name, err)
 		}
@@ -237,6 +239,18 @@ func (r *DataConnectServiceReconciler) reconcileCustomConnectors(
 			return fmt.Errorf("applying custom connector %s resources: %w", entry.Name, err)
 		}
 
+		// The route follows the main HTTPRoute's placement: it stays beside
+		// the operands unless Gateway routes are pinned to a separate route
+		// namespace, where per-backend ReferenceGrants authorize the
+		// cross-namespace hop to the entry Service.
+		remaining, err := r.reconcileRoutePlacement(ctx, cr, gw, customConnectorResourceName(cr.Name, entry.Name), entry.Name, routes)
+		if err != nil {
+			return fmt.Errorf("routing custom connector %s: %w", entry.Name, err)
+		}
+		if err := r.applyResources(ctx, cr, cr.Namespace, remaining); err != nil {
+			return fmt.Errorf("applying custom connector %s routes: %w", entry.Name, err)
+		}
+
 		log.Info("reconciled custom connector", "name", entry.Name, "namespace", cr.Namespace)
 	}
 
@@ -245,18 +259,19 @@ func (r *DataConnectServiceReconciler) reconcileCustomConnectors(
 
 // renderCustomConnectorResources renders the standard manifests with the
 // entry's image and overrides, keeps only the flight-service resources, and
-// renames them to the per-entry instance name.
+// renames them to the per-entry instance name. The HTTPRoute is returned
+// separately so it can follow the Gateway route placement.
 func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 	ctx context.Context,
 	cr *dchv1alpha1.DataConnectService,
 	platCfg *platformConfig,
+	gw dchv1alpha1.Gateway,
 	entry *dchv1alpha1.CustomConnector,
 	manifestPath string,
 	tlsSpec configv1.TLSProfileSpec,
-) ([]*unstructured.Unstructured, error) {
+) ([]*unstructured.Unstructured, []*unstructured.Unstructured, error) {
 	patches := buildServicePatches(nameFlightService, nameFlightServiceContainer, customConnectorOverrides(entry))
 
-	gw := r.resolveGateway(cr, platCfg)
 	params := map[string]string{
 		RelatedImageRestService:   r.RestImage,
 		RelatedImageFlightService: entry.Image,
@@ -271,7 +286,7 @@ func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 
 	resources, err := renderKustomization(r.ManifestsPath, manifestPath, patches, params)
 	if err != nil {
-		return nil, fmt.Errorf("rendering manifests: %w", err)
+		return nil, nil, fmt.Errorf("rendering manifests: %w", err)
 	}
 
 	instanceName := customConnectorResourceName(cr.Name, entry.Name)
@@ -293,21 +308,21 @@ func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 	// The routing resources point the Gateway at the rendered Service.
 	serviceName := findFlightServiceName(filtered)
 	if serviceName == "" {
-		return nil, fmt.Errorf("flight Service not found in rendered resources")
+		return nil, nil, fmt.Errorf("flight Service not found in rendered resources")
 	}
 
 	if err := setConfigMapDiscoveryIdentity(filtered, cr.Namespace, restServiceAccount, instanceName); err != nil {
-		return nil, fmt.Errorf("setting discovery service account: %w", err)
+		return nil, nil, fmt.Errorf("setting discovery service account: %w", err)
 	}
 
 	if err := setConfigMapGlobalTenants(filtered, []string{cr.Namespace}); err != nil {
-		return nil, fmt.Errorf("setting config namespace: %w", err)
+		return nil, nil, fmt.Errorf("setting config namespace: %w", err)
 	}
 	if err := setConfigMapFlightTLSProfile(ctx, filtered, instanceName, tlsSpec); err != nil {
-		return nil, fmt.Errorf("setting flight TLS profile: %w", err)
+		return nil, nil, fmt.Errorf("setting flight TLS profile: %w", err)
 	}
 	if err := setConfigMapFlightConnectorSettings(filtered, instanceName, customConnectorOverrides(entry)); err != nil {
-		return nil, fmt.Errorf("setting connector configuration: %w", err)
+		return nil, nil, fmt.Errorf("setting connector configuration: %w", err)
 	}
 
 	reconcileTraceEnv(filtered, cr.Spec.Trace, nameFlightServiceContainer)
@@ -315,17 +330,15 @@ func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 	audiences := r.resolveTokenReviewAudiences(cr, platCfg)
 	if len(audiences) > 0 {
 		if _, err := setConfigMapAudiences(filtered, audiences); err != nil {
-			return nil, fmt.Errorf("setting token review audiences: %w", err)
+			return nil, nil, fmt.Errorf("setting token review audiences: %w", err)
 		}
 	}
 
 	routes, err := r.buildCustomConnectorRoutes(ctx, cr, entry, gw, serviceName)
 	if err != nil {
-		return nil, fmt.Errorf("building custom connector %s routing resources: %w", entry.Name, err)
+		return nil, nil, fmt.Errorf("building custom connector %s routing resources: %w", entry.Name, err)
 	}
-	filtered = append(filtered, routes...)
-
-	return filtered, nil
+	return filtered, routes, nil
 }
 
 // findFlightServiceName returns the name of the flight Service in the
@@ -540,7 +553,7 @@ func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectors(ctx context
 		return err
 	}
 
-	if err := r.deleteRemovedCustomConnectorRoutes(ctx, cr, desired); err != nil {
+	if err := r.deleteRemovedCustomConnectorGatewayResources(ctx, cr, desired); err != nil {
 		return err
 	}
 
@@ -567,10 +580,14 @@ func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectors(ctx context
 	return nil
 }
 
-// deleteRemovedCustomConnectorRoutes deletes the HTTPRoute of removed custom
-// connector entries. The Gateway API is an optional cluster dependency, so
-// clusters that do not serve its CRDs are tolerated.
-func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectorRoutes(
+// deleteRemovedCustomConnectorGatewayResources deletes the HTTPRoute and
+// ReferenceGrant resources of removed custom connector entries. The Gateway
+// API is an optional cluster dependency, so clusters that do not serve its
+// CRDs are tolerated. Routes pinned to a separate gateway route namespace
+// are swept by deleteGatewayRoutes through the desired route names; this
+// label sweep covers the same-namespace placement and the ReferenceGrants,
+// which always live in the CR namespace.
+func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectorGatewayResources(
 	ctx context.Context,
 	cr *dchv1alpha1.DataConnectService,
 	desired map[string]bool,
@@ -582,6 +599,7 @@ func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectorRoutes(
 
 	kinds := []schema.GroupVersionKind{
 		{Group: gatewayAPIGroup, Version: "v1", Kind: kindHTTPRoute},
+		referenceGrantGVK,
 	}
 	for _, gvk := range kinds {
 		list := &unstructured.UnstructuredList{}
