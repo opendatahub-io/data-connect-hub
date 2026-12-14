@@ -62,12 +62,12 @@ const (
 
 	roleBindingGlobalRead               = "dch-global-read"
 	roleBindingGlobalReadWrite          = "dch-global-read-write"
-	roleBindingGlobalRestSecretAccess   = "dch-global-rest-service-secret-access"
-	roleBindingGlobalFlightSecretAccess = "dch-global-flight-service-secret-access"
+	roleBindingGlobalRestSecretAccess   = "dch-global-rest-service-secret-access"   //nolint:gosec // RoleBinding name, not a credential
+	roleBindingGlobalFlightSecretAccess = "dch-global-flight-service-secret-access" //nolint:gosec // RoleBinding name, not a credential
 	clusterRoleRead                     = "dch-read"
 	clusterRoleReadWrite                = "dch-read-write"
 	clusterRoleRestSecretAccess         = "dch-rest-service-secret-access"
-	clusterRoleFlightSecretAccess       = "dch-flight-service-secret-access"
+	clusterRoleFlightSecretAccess       = "dch-flight-service-secret-access" //nolint:gosec // RoleBinding name, not a credential
 	serviceAccountRestService           = "dch-rest-service-sa"
 	globalNSReconcileKeyStr             = "global-namespace"
 	globalNSFieldOwner                  = "dc-controller-global-namespace"
