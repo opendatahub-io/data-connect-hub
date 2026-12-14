@@ -337,6 +337,8 @@ container-sample: | require-container-engine
 	cp -r $(SAMPLES_DIR)/. "$(SAMPLE_BUILD_DIR)"
 	rm -rf "$(SAMPLE_BUILD_DIR)/target"
 	cp rust-toolchain.toml services/flight/Containerfile "$(SAMPLE_BUILD_DIR)"
+	mkdir -p "$(SAMPLE_BUILD_DIR)/config/openssl"
+	cp config/openssl/fips.cnf "$(SAMPLE_BUILD_DIR)/config/openssl/"
 	sed -i \
 		-e 's|name = "custom-connector"|name = "sample-flight-service"|' \
 		-e 's|{ path = "../../libs/commons" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
