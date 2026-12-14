@@ -148,8 +148,8 @@ kubectl create configmap dch-rest-service-ca -n "$CI_CONTROLLER_NAMESPACE" \
     --from-file=service-ca.crt="${CI_TEMP_DIR}/${CI_REST_SERVICE_NAME}-tls.crt" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-# Flight service CA configmap (rest-to-flight mTLS)
-kubectl create configmap dch-flight-service-ca -n "$CI_SVC_NAMESPACE" \
+# Shared service-CA bundle ConfigMap (rest-to-flight and flight-to-rest TLS)
+kubectl create configmap dch-service-ca-bundle -n "$CI_SVC_NAMESPACE" \
     --from-file=service-ca.crt="${CI_TEMP_DIR}/${CI_FLIGHT_SERVICE_NAME}-tls.crt" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 

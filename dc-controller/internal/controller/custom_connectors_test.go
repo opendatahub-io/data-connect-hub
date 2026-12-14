@@ -1,0 +1,645 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"path/filepath"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	toml "github.com/pelletier/go-toml/v2"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	dchv1alpha1 "github.com/opendatahub-io/data-connect-hub/dc-controller/api/dataconnecthub/v1alpha1"
+)
+
+const (
+	testCustomConnectorEntryName = "my-connector"
+	testCustomConnectorEntryImg  = "example.com/my-connector:1"
+	testCustomConnectorTag       = "custom"
+	testCustomConnectorProvider  = "foodb-v2"
+)
+
+// mockFlightServiceClient captures RegisterFlightService calls so tests can
+// assert the registrations the controller issues.
+type mockFlightServiceClient struct {
+	registrations []FlightServiceRegistration
+	deletions     []string
+	registerFn    func(ctx context.Context, tenantID string, fs FlightServiceRegistration) error
+}
+
+func (m *mockFlightServiceClient) RegisterFlightService(ctx context.Context, tenantID string, fs FlightServiceRegistration) error {
+	m.registrations = append(m.registrations, fs)
+	if m.registerFn != nil {
+		return m.registerFn(ctx, tenantID, fs)
+	}
+	return nil
+}
+
+func (m *mockFlightServiceClient) registered(name string) *FlightServiceRegistration {
+	for i := range m.registrations {
+		if m.registrations[i].Name == name {
+			fs := m.registrations[i]
+			return &fs
+		}
+	}
+	return nil
+}
+
+func (m *mockFlightServiceClient) DeleteFlightService(_ context.Context, _, name, _ string) error {
+	m.deletions = append(m.deletions, name)
+	return nil
+}
+
+var _ = Describe("DataConnectService Controller custom connectors", func() {
+	const (
+		crName        = "default-dataconnectservice"
+		testNamespace = "default"
+		testRestImage = "quay.io/opendatahub/odh-data-connect-hub-rest:odh-stable"
+
+		// Kustomize adds this prefix to all resource names.
+		np = "dch-"
+
+		entryName    = testCustomConnectorEntryName
+		entryImage   = "quay.io/example/my-connector:v1.2.3"
+		instanceName = crName + "-" + entryName
+	)
+
+	ctx := context.Background()
+
+	crKey := types.NamespacedName{Name: crName, Namespace: testNamespace}
+
+	manifestsPath := filepath.Join("..", "..", "..", "config")
+
+	newReconciler := func(flightClient FlightServiceClient) *DataConnectServiceReconciler {
+		return &DataConnectServiceReconciler{
+			Client:                   k8sClient,
+			Scheme:                   k8sClient.Scheme(),
+			ManifestsPath:            manifestsPath,
+			RestImage:                testRestImage,
+			FlightImage:              "quay.io/opendatahub/odh-data-connect-hub-flight:odh-stable",
+			KubeRbacProxyImage:       "quay.io/opendatahub/odh-kube-rbac-proxy:odh-stable",
+			ControllerNamespace:      "controller-ns",
+			ControllerServiceAccount: "test-controller",
+			FlightServiceClient:      flightClient,
+		}
+	}
+
+	customEntry := func() dchv1alpha1.CustomConnector {
+		return dchv1alpha1.CustomConnector{
+			Name:  entryName,
+			Image: entryImage,
+			ConnectionType: &dchv1alpha1.CustomConnectionType{
+				Label:       ptr.To("My Connector"),
+				Description: ptr.To("A custom connector"),
+				CredentialsFields: []dchv1alpha1.CredentialsField{
+					{
+						Name:     "HOST",
+						Label:    "Host",
+						Required: true,
+						Type:     testFieldType,
+					},
+				},
+				Tags: []string{testCustomConnectorTag},
+			},
+		}
+	}
+
+	createDatabaseSecret := func() {
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      nameDatabaseConfig,
+				Namespace: testNamespace,
+			},
+			StringData: map[string]string{
+				nameSecretConfigTOML: "[database]\nurl = \"postgresql://dch:testpass@postgres:5432/dataconnecthub\"\n",
+			},
+		}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+	}
+
+	createCR := func(entries ...dchv1alpha1.CustomConnector) {
+		createDatabaseSecret()
+		cr := &dchv1alpha1.DataConnectService{
+			ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: testNamespace},
+			Spec: dchv1alpha1.DataConnectServiceSpec{
+				CustomConnectors: entries,
+			},
+		}
+		Expect(k8sClient.Create(ctx, cr)).To(Succeed())
+	}
+
+	deleteCR := func() {
+		cr := &dchv1alpha1.DataConnectService{}
+		if err := k8sClient.Get(ctx, crKey, cr); err != nil {
+			return
+		}
+		if controllerutil.ContainsFinalizer(cr, finalizerName) {
+			controllerutil.RemoveFinalizer(cr, finalizerName)
+			_ = k8sClient.Update(ctx, cr)
+		}
+		_ = k8sClient.Delete(ctx, cr)
+	}
+
+	cleanupCustomConnectorResources := func() {
+		_ = k8sClient.Delete(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: applicationClaimName}})
+		var idcts dchv1alpha1.InitDataConnectionTypeList
+		if err := k8sClient.List(ctx, &idcts, client.InNamespace(testNamespace)); err == nil {
+			for i := range idcts.Items {
+				_ = k8sClient.Delete(ctx, &idcts.Items[i])
+			}
+		}
+		for _, name := range []string{
+			np + nameRestService,
+			np + crName + "-flight",
+			np + instanceName,
+			np + instanceName + "-config",
+			np + instanceName + "-sa",
+		} {
+			_ = k8sClient.Delete(ctx, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
+			_ = k8sClient.Delete(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
+			_ = k8sClient.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
+			_ = k8sClient.Delete(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
+			_ = k8sClient.Delete(ctx, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
+		}
+		for _, name := range []string{
+			np + nameRestService + "-config",
+			np + crName + "-flight" + "-config",
+			np + nameRestService + "-kube-rbac-proxy-config",
+			np + "params",
+		} {
+			_ = k8sClient.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
+		}
+		_ = k8sClient.Delete(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: np + nameDataConnectHub + "-sa", Namespace: testNamespace}})
+		_ = k8sClient.Delete(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: np + crName + "-flight" + "-sa", Namespace: testNamespace}})
+		_ = k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: nameDatabaseConfig, Namespace: testNamespace}})
+		_ = k8sClient.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: platformConfigName, Namespace: testNamespace}})
+		for _, name := range []string{
+			np + "kube-rbac-proxy-auth-review",
+			np + crName + "-flight" + "-auth-delegator",
+			np + instanceName + "-auth-delegator",
+		} {
+			_ = k8sClient.Delete(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}})
+		}
+		_ = k8sClient.Delete(ctx, &dchv1alpha1.InitDataConnectionType{ObjectMeta: metav1.ObjectMeta{Name: instanceName, Namespace: testNamespace}})
+	}
+
+	simulateDeploymentReady := func(name string) {
+		deploy := &appsv1.Deployment{}
+		ExpectWithOffset(1, k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy)).To(Succeed())
+		deploy.Status.Replicas = *deploy.Spec.Replicas
+		deploy.Status.ReadyReplicas = *deploy.Spec.Replicas
+		deploy.Status.AvailableReplicas = *deploy.Spec.Replicas
+		deploy.Status.UpdatedReplicas = *deploy.Spec.Replicas
+		deploy.Status.ObservedGeneration = deploy.Generation
+		ExpectWithOffset(1, k8sClient.Status().Update(ctx, deploy)).To(Succeed())
+	}
+
+	reconcileUntilReady := func(r *DataConnectServiceReconciler) {
+		req := reconcile.Request{NamespacedName: crKey}
+
+		for range 10 {
+			_, err := r.Reconcile(ctx, req)
+			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+
+			cr := &dchv1alpha1.DataConnectService{}
+			ExpectWithOffset(1, k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			if cr.Status.Phase == conditionTypeReady {
+				return
+			}
+
+			for _, name := range []string{np + nameRestService, np + crName + "-flight", np + instanceName} {
+				deploy := &appsv1.Deployment{}
+				if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, deploy); err == nil {
+					simulateDeploymentReady(name)
+				}
+			}
+		}
+
+		cr := &dchv1alpha1.DataConnectService{}
+		ExpectWithOffset(1, k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+		ExpectWithOffset(1, cr.Status.Phase).To(Equal(conditionTypeReady))
+	}
+
+	Context("When reconciling with a custom connector", func() {
+		BeforeEach(func() {
+			createCR(customEntry())
+		})
+
+		AfterEach(func() {
+			cleanupCustomConnectorResources()
+			deleteCR()
+		})
+
+		It("should create the custom connector flight deployment with the entry image", func() {
+			reconcileUntilReady(newReconciler(nil))
+
+			deploy := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, deploy)).To(Succeed())
+			Expect(deploy.Spec.Template.Spec.Containers).NotTo(BeEmpty())
+			Expect(deploy.Spec.Template.Spec.Containers[0].Image).To(Equal(entryImage))
+			Expect(deploy.Spec.Template.Spec.Containers[0].Name).To(Equal(nameFlightServiceContainer))
+			Expect(deploy.Labels).To(HaveKeyWithValue(labelCustomConnector, entryName))
+			Expect(deploy.Labels).To(HaveKeyWithValue(labelManagedBy, managedByDCHService))
+		})
+
+		It("should create the custom connector service, config map, service account, network policy and role binding", func() {
+			reconcileUntilReady(newReconciler(nil))
+
+			svc := &corev1.Service{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, svc)).To(Succeed())
+			Expect(svc.Spec.Ports[0].Port).To(Equal(int32(8443)))
+			Expect(svc.Labels).To(HaveKeyWithValue(labelCustomConnector, entryName))
+
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName + "-config", Namespace: testNamespace}, cm)).To(Succeed())
+
+			sa := &corev1.ServiceAccount{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName + "-sa", Namespace: testNamespace}, sa)).To(Succeed())
+
+			policy := &networkingv1.NetworkPolicy{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, policy)).To(Succeed())
+
+			crb := &rbacv1.ClusterRoleBinding{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName + "-auth-delegator"}, crb)).To(Succeed())
+			Expect(crb.RoleRef.Name).To(Equal("system:auth-delegator"))
+			Expect(crb.Subjects).To(HaveLen(1))
+			Expect(crb.Subjects[0].Kind).To(Equal(kindServiceAccount))
+			Expect(crb.Subjects[0].Name).To(Equal(np + instanceName + "-sa"))
+			Expect(crb.Subjects[0].Namespace).To(Equal(testNamespace))
+		})
+
+		It("should render the custom connector config with discovery, tenant and connector defaults", func() {
+			reconcileUntilReady(newReconciler(nil))
+
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName + "-config", Namespace: testNamespace}, cm)).To(Succeed())
+			var cfg map[string]any
+			Expect(toml.Unmarshal([]byte(cm.Data["config.toml"]), &cfg)).To(Succeed())
+
+			auth, ok := cfg["auth"].(map[string]any)
+			Expect(ok).To(BeTrue(), "expected [auth] section in custom connector config")
+			Expect(auth["discovery_service_account"]).To(Equal("system:serviceaccount:" + testNamespace + ":" + np + nameRestService + "-sa"))
+
+			global, ok := cfg["global-connection-types"].(map[string]any)
+			Expect(ok).To(BeTrue(), "expected [global-connection-types] section in custom connector config")
+			Expect(global["tenant-ids"]).To(Equal([]any{testNamespace}))
+
+			connectors, ok := cfg["connectors"].(map[string]any)
+			Expect(ok).To(BeTrue(), "expected [connectors] section in custom connector config")
+			def, ok := connectors["default"].(map[string]any)
+			Expect(ok).To(BeTrue(), "expected [connectors.default] section in custom connector config")
+			Expect(def["enabled"]).To(BeTrue())
+		})
+
+		It("should apply connector overrides to the custom connector config", func() {
+			disabled := false
+			entry := customEntry()
+			entry.ServiceConfig = &dchv1alpha1.CustomConnectorServiceConfig{
+				Connectors: []dchv1alpha1.ConnectorConfig{{Name: "postgres", Enabled: &disabled}},
+			}
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			cr.Spec.CustomConnectors = []dchv1alpha1.CustomConnector{entry}
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+			reconcileUntilReady(newReconciler(nil))
+
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName + "-config", Namespace: testNamespace}, cm)).To(Succeed())
+			var cfg map[string]any
+			Expect(toml.Unmarshal([]byte(cm.Data["config.toml"]), &cfg)).To(Succeed())
+			connectors := cfg["connectors"].(map[string]any)
+			postgres := connectors["postgres"].(map[string]any)
+			Expect(postgres["enabled"]).To(BeFalse())
+		})
+
+		It("should apply replicas overrides to the custom connector deployment", func() {
+			replicas := int32(2)
+			entry := customEntry()
+			entry.ServiceConfig = &dchv1alpha1.CustomConnectorServiceConfig{Replicas: &replicas}
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			cr.Spec.CustomConnectors = []dchv1alpha1.CustomConnector{entry}
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+			reconcileUntilReady(newReconciler(nil))
+
+			deploy := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, deploy)).To(Succeed())
+			Expect(*deploy.Spec.Replicas).To(Equal(int32(2)))
+		})
+
+		It("should create an InitDataConnectionType from the connectionType", func() {
+			reconcileUntilReady(newReconciler(nil))
+
+			idct := &dchv1alpha1.InitDataConnectionType{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: instanceName, Namespace: testNamespace}, idct)).To(Succeed())
+			Expect(idct.Spec.Name).To(Equal(entryName))
+			Expect(idct.Spec.Provider).To(Equal(entryName))
+			Expect(*idct.Spec.Label).To(Equal("My Connector"))
+			Expect(*idct.Spec.Description).To(Equal("A custom connector"))
+			Expect(idct.Spec.CredentialsFields).To(HaveLen(1))
+			Expect(idct.Spec.CredentialsFields[0].Name).To(Equal("HOST"))
+			Expect(idct.Spec.CredentialsFields[0].Required).To(BeTrue())
+			Expect(idct.Spec.Tags).To(Equal([]string{testCustomConnectorTag}))
+			Expect(idct.Labels).To(HaveKeyWithValue(labelCustomConnector, entryName))
+		})
+
+		It("should honor explicit connectionType name and provider", func() {
+			entry := customEntry()
+			entry.ConnectionType.Name = "foodb"
+			entry.ConnectionType.Provider = testCustomConnectorProvider
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			cr.Spec.CustomConnectors = []dchv1alpha1.CustomConnector{entry}
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+			reconcileUntilReady(newReconciler(nil))
+
+			idct := &dchv1alpha1.InitDataConnectionType{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: instanceName, Namespace: testNamespace}, idct)).To(Succeed())
+			Expect(idct.Spec.Name).To(Equal("foodb"))
+			Expect(idct.Spec.Provider).To(Equal(testCustomConnectorProvider))
+		})
+
+		It("should register the custom connector flight service with the REST service", func() {
+			mock := &mockFlightServiceClient{}
+			reconcileUntilReady(newReconciler(mock))
+
+			fs := mock.registered(instanceName)
+			Expect(fs).NotTo(BeNil(), "expected a registration for %s", instanceName)
+			Expect(fs.Namespace).To(Equal(testNamespace))
+			Expect(fs.InternalURL).To(Equal("https://" + np + instanceName + "." + testNamespace + ".svc:8443"))
+			Expect(fs.ExternalURL).To(Equal(fs.InternalURL))
+			Expect(fs.Status.Ready).To(BeTrue())
+
+			Expect(mock.registered(crName+"-flight")).NotTo(BeNil(), "expected the default flight service to be registered too")
+		})
+
+		It("should tolerate an already-registered custom connector flight service", func() {
+			mock := &mockFlightServiceClient{
+				registerFn: func(_ context.Context, _ string, fs FlightServiceRegistration) error {
+					if fs.Name == instanceName {
+						return ErrConflict
+					}
+					return nil
+				},
+			}
+
+			reconcileUntilReady(newReconciler(mock))
+		})
+
+		It("should only become Ready when the custom connector deployment is ready", func() {
+			r := newReconciler(nil)
+			req := reconcile.Request{NamespacedName: crKey}
+
+			_, err := r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			simulateDeploymentReady(np + nameRestService)
+			simulateDeploymentReady(np + crName + "-flight")
+
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			Expect(cr.Status.Phase).To(Equal("Progressing"))
+
+			simulateDeploymentReady(np + instanceName)
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			Expect(cr.Status.Phase).To(Equal(conditionTypeReady))
+		})
+
+		It("should delete the custom connector resources when the entry is removed", func() {
+			mock := &mockFlightServiceClient{}
+			reconcileUntilReady(newReconciler(mock))
+
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			cr.Spec.CustomConnectors = nil
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+			reconcileUntilReady(newReconciler(mock))
+			Expect(mock.deletions).To(ContainElement(instanceName))
+
+			err := k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, &appsv1.Deployment{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, &corev1.Service{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, &corev1.ConfigMap{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, &corev1.ServiceAccount{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, &networkingv1.NetworkPolicy{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName + "-auth-delegator"}, &rbacv1.ClusterRoleBinding{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: instanceName, Namespace: testNamespace}, &dchv1alpha1.InitDataConnectionType{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+			// The default flight service must be untouched.
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: np + crName + "-flight", Namespace: testNamespace}, &appsv1.Deployment{})
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should degrade when the REST service is unavailable for custom connector registration", func() {
+			mock := &mockFlightServiceClient{
+				registerFn: func(_ context.Context, _ string, fs FlightServiceRegistration) error {
+					if fs.Name == instanceName {
+						return ErrServiceUnavailable
+					}
+					return nil
+				},
+			}
+
+			req := reconcile.Request{NamespacedName: crKey}
+			for range 10 {
+				_, err := newReconciler(mock).Reconcile(ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				simulateDeploymentReady(np + nameRestService)
+				simulateDeploymentReady(np + crName + "-flight")
+				simulateDeploymentReady(np + instanceName)
+			}
+
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			Expect(cr.Status.Phase).To(Equal("Error"))
+
+			var degraded *metav1.Condition
+			for i := range cr.Status.Conditions {
+				if cr.Status.Conditions[i].Type == conditionTypeDegraded {
+					degraded = &cr.Status.Conditions[i]
+					break
+				}
+			}
+			Expect(degraded).NotTo(BeNil())
+			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+			Expect(degraded.Reason).To(Equal("FlightRegistrationError"))
+		})
+
+		It("should not create an InitDataConnectionType when connectionType is omitted", func() {
+			entry := customEntry()
+			entry.ConnectionType = nil
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			cr.Spec.CustomConnectors = []dchv1alpha1.CustomConnector{entry}
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+			reconcileUntilReady(newReconciler(nil))
+
+			err := k8sClient.Get(ctx, types.NamespacedName{Name: instanceName, Namespace: testNamespace}, &dchv1alpha1.InitDataConnectionType{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+			deploy := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, deploy)).To(Succeed())
+		})
+	})
+})
+
+var _ = Describe("buildCustomConnectorIDCTSpec", func() {
+	It("defaults name and provider to the entry name", func() {
+		entry := &dchv1alpha1.CustomConnector{
+			Name:           testCustomConnectorEntryName,
+			Image:          testCustomConnectorEntryImg,
+			ConnectionType: &dchv1alpha1.CustomConnectionType{},
+		}
+		spec := buildCustomConnectorIDCTSpec(entry)
+		Expect(spec.Name).To(Equal("my-connector"))
+		Expect(spec.Provider).To(Equal("my-connector"))
+		Expect(spec.CredentialsFields).NotTo(BeNil())
+		Expect(spec.CredentialsFields).To(BeEmpty())
+	})
+
+	It("keeps explicit name and provider", func() {
+		entry := &dchv1alpha1.CustomConnector{
+			Name:  testCustomConnectorEntryName,
+			Image: testCustomConnectorEntryImg,
+			ConnectionType: &dchv1alpha1.CustomConnectionType{
+				Name:     "foodb",
+				Provider: testCustomConnectorProvider,
+			},
+		}
+		spec := buildCustomConnectorIDCTSpec(entry)
+		Expect(spec.Name).To(Equal("foodb"))
+		Expect(spec.Provider).To(Equal(testCustomConnectorProvider))
+	})
+
+	It("maps credentials fields and tags unchanged", func() {
+		entry := &dchv1alpha1.CustomConnector{
+			Name:  testCustomConnectorEntryName,
+			Image: testCustomConnectorEntryImg,
+			ConnectionType: &dchv1alpha1.CustomConnectionType{
+				CredentialsFields: []dchv1alpha1.CredentialsField{
+					{Name: "HOST", Label: "Host", Required: true, Type: testFieldType},
+				},
+				Tags: []string{"alpha", "beta"},
+			},
+		}
+		spec := buildCustomConnectorIDCTSpec(entry)
+		Expect(spec.CredentialsFields).To(Equal(entry.ConnectionType.CredentialsFields))
+		Expect(spec.Tags).To(Equal([]string{"alpha", "beta"}))
+	})
+})
+
+var _ = Describe("customConnectorRoutingKey", func() {
+	It("uses the configured provider", func() {
+		entry := &dchv1alpha1.CustomConnector{
+			Name: testCustomConnectorEntryName,
+			ConnectionType: &dchv1alpha1.CustomConnectionType{
+				Provider: testCustomConnectorProvider,
+			},
+		}
+
+		Expect(customConnectorRoutingKey(entry)).To(Equal(testCustomConnectorProvider))
+	})
+
+	It("falls back to the connector entry name", func() {
+		entry := &dchv1alpha1.CustomConnector{Name: testCustomConnectorEntryName}
+
+		Expect(customConnectorRoutingKey(entry)).To(Equal(testCustomConnectorEntryName))
+	})
+})
+
+var _ = Describe("customConnectorResourceName", func() {
+	It("embeds the entry name after the CR name", func() {
+		Expect(customConnectorResourceName("default-dataconnectservice", "foodb")).
+			To(Equal("default-dataconnectservice-foodb"))
+	})
+})
+
+var _ = Describe("buildCustomConnectorHTTPRoute", func() {
+	const (
+		crName      = "default-dataconnectservice"
+		entryName   = testCustomConnectorEntryName
+		serviceName = "dch-default-dataconnectservice-my-connector"
+		routingKey  = "my-connector"
+	)
+
+	gateway := dchv1alpha1.Gateway{Name: "dch-gateway", Namespace: "dch-gateway-ns"}
+
+	It("builds a header-routed HTTPRoute to the entry flight service", func() {
+		obj, err := buildCustomConnectorHTTPRoute(crName, entryName, serviceName, routingKey, gateway)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(obj.GetAPIVersion()).To(Equal("gateway.networking.k8s.io/v1"))
+		Expect(obj.GetKind()).To(Equal(kindHTTPRoute))
+		Expect(obj.GetName()).To(Equal(customConnectorRouteName(crName, entryName)))
+		Expect(obj.GetLabels()).To(HaveKeyWithValue("app.kubernetes.io/part-of", "data-connect-hub"))
+
+		route := &gatewayv1.HTTPRoute{}
+		Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, route)).To(Succeed())
+
+		Expect(route.Spec.ParentRefs).To(HaveLen(1))
+		Expect(route.Spec.ParentRefs[0].Group).To(Equal(ptr.To(gatewayv1.Group("gateway.networking.k8s.io"))))
+		Expect(route.Spec.ParentRefs[0].Kind).To(Equal(ptr.To(gatewayv1.Kind("Gateway"))))
+		Expect(string(route.Spec.ParentRefs[0].Name)).To(Equal(gateway.Name))
+		Expect(route.Spec.ParentRefs[0].Namespace).To(Equal(ptr.To(gatewayv1.Namespace(gateway.Namespace))))
+
+		Expect(route.Spec.Hostnames).To(BeEmpty())
+
+		Expect(route.Spec.Rules).To(HaveLen(1))
+		rule := route.Spec.Rules[0]
+		Expect(rule.Matches).To(HaveLen(2))
+		for i, path := range []string{flightGRPCHealthPath, flightGRPCServicePath} {
+			Expect(rule.Matches[i].Path).NotTo(BeNil())
+			Expect(*rule.Matches[i].Path.Value).To(Equal(path))
+			Expect(rule.Matches[i].Headers).To(ConsistOf(gatewayv1.HTTPHeaderMatch{
+				Name:  gatewayv1.HTTPHeaderName(connectorRouteHeader),
+				Value: routingKey,
+			}))
+		}
+
+		Expect(rule.BackendRefs).To(HaveLen(1))
+		Expect(string(rule.BackendRefs[0].Name)).To(Equal(serviceName))
+		Expect(int(*rule.BackendRefs[0].Port)).To(Equal(flightServicePort))
+	})
+})

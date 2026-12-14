@@ -2,10 +2,13 @@ use crate::flight::QueryContext;
 use crate::flight::audit::{AuditContext, PendingAudit, action_operation};
 use crate::flight::errors::map_connector_error;
 use crate::flight::service::DataIngestionService;
+use crate::flight::service::FlightDiscoveryClientConfig;
 use crate::flight::trace::{StreamAudit, TracedStream};
 use arrow::array::{Array, StringArray};
 use arrow::record_batch::RecordBatch;
-use arrow_flight::{Action, ActionType, flight_service_server::FlightService};
+use arrow_flight::{
+    Action, ActionType, flight_service_client::FlightServiceClient, flight_service_server::FlightService,
+};
 use commons::api::ResourceMetadata;
 use commons::api::connections::CredentialsRef;
 use commons::api::connections::DataConnection;
@@ -14,9 +17,13 @@ use commons::api::connections::DataConnectionStatus;
 use commons::api::connections::DataFormat;
 use commons::api::connector::CredentialsResolver;
 use commons::api::errors::ConnectorError;
+use commons::api::flight_discovery::FlightServiceResource;
+use futures::stream::{self, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
+use tonic::metadata::MetadataValue;
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
@@ -183,19 +190,62 @@ impl DataIngestionService {
         &self,
     ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
         let connectors = self.connectors_registry.get_supported_connectors();
-        let names: Vec<String> = connectors.iter().map(|c| c.provider()).collect();
-        let descriptions: Vec<String> = connectors.iter().map(|c| c.description()).collect();
-        // Comma-separated within a single Utf8 column; the REST client splits on ',' when parsing.
-        let formats: Vec<String> = connectors
+        let local_names: std::collections::HashSet<String> = connectors.iter().map(|c| c.provider()).collect();
+        let mut rows: Vec<SupportedConnectorRow> = connectors
             .iter()
-            .map(|c| {
-                c.supported_formats()
-                    .iter()
-                    .map(|f| f.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
+            .map(|c| SupportedConnectorRow {
+                name: c.provider(),
+                description: c.description(),
+                supported_formats: c.supported_formats().iter().map(ToString::to_string).collect(),
             })
             .collect();
+
+        if let Some(discovery) = &self.flight_discovery {
+            match discovery.get_all_flight_services().await {
+                Ok(services) => {
+                    if let Some(config) = &self.flight_discovery_client {
+                        let token = tokio::fs::read_to_string(&config.token_path).await.ok();
+                        let ca_cert = tokio::fs::read(&config.ca_cert_path).await.ok();
+                        let registered_services: Vec<FlightServiceResource> = services
+                            .items
+                            .into_iter()
+                            .filter(|service| {
+                                service.resource.status.ready
+                                    && !service
+                                        .resource
+                                        .supported_connectors
+                                        .iter()
+                                        .any(|name| local_names.contains(name))
+                            })
+                            .collect();
+                        let results = stream::iter(registered_services)
+                            .map(|service| {
+                                discover_registered_service(service, token.clone(), ca_cert.clone(), config.clone())
+                            })
+                            .buffer_unordered(config.concurrency.max(1))
+                            .collect::<Vec<_>>()
+                            .await;
+                        for result in results.into_iter().flatten() {
+                            for row in result {
+                                if !rows.iter().any(|existing| existing.name == row.name) {
+                                    rows.push(row);
+                                }
+                            }
+                        }
+                    } else {
+                        merge_registered_connectors(&mut rows, &local_names, &services.items);
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to aggregate registered Flight connectors");
+                },
+            }
+        }
+
+        let names: Vec<String> = rows.iter().map(|row| row.name.clone()).collect();
+        let descriptions: Vec<String> = rows.iter().map(|row| row.description.clone()).collect();
+        // Comma-separated within a single Utf8 column; the REST client splits on ',' when parsing.
+        let formats: Vec<String> = rows.iter().map(|row| row.supported_formats.join(",")).collect();
 
         let batch = RecordBatch::try_from_iter(vec![
             ("name", Arc::new(StringArray::from(names)) as _),
@@ -230,6 +280,99 @@ impl DataIngestionService {
     }
 }
 
+async fn discover_registered_service(
+    service: FlightServiceResource,
+    token: Option<String>,
+    ca_cert: Option<Vec<u8>>,
+    config: FlightDiscoveryClientConfig,
+) -> Option<Vec<SupportedConnectorRow>> {
+    let endpoint = Endpoint::from_shared(service.resource.internal_url.clone()).ok()?;
+    let ca_cert = Certificate::from_pem(ca_cert?);
+    let channel = endpoint
+        .tls_config(ClientTlsConfig::new().ca_certificate(ca_cert))
+        .ok()?
+        .connect_timeout(config.timeout)
+        .timeout(config.timeout)
+        .connect()
+        .await
+        .ok()?;
+
+    let mut request = tonic::Request::new(Action::new("GetSupportedConnectors", ""));
+    if let Some(token) = token.filter(|value| !value.trim().is_empty()) {
+        let value = MetadataValue::try_from(format!("Bearer {}", token.trim())).ok()?;
+        request.metadata_mut().insert("authorization", value);
+    }
+    let response = tokio::time::timeout(config.timeout, FlightServiceClient::new(channel).do_action(request))
+        .await
+        .ok()?
+        .ok()?;
+    let result = response.into_inner().message().await.ok()??;
+    let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(result.body), None).ok()?;
+    let batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>().ok()?;
+    let batch = arrow::compute::concat_batches(&batches.first()?.schema(), &batches).ok()?;
+    let names = batch.column_by_name("name")?.as_any().downcast_ref::<StringArray>()?;
+    let formats = batch
+        .column_by_name("supported_formats")
+        .and_then(|column| column.as_any().downcast_ref::<StringArray>());
+    Some(
+        (0..batch.num_rows())
+            .map(|index| SupportedConnectorRow {
+                name: names.value(index).to_string(),
+                description: String::new(),
+                supported_formats: formats
+                    .map(|values| {
+                        values
+                            .value(index)
+                            .split(',')
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect(),
+    )
+}
+
+struct SupportedConnectorRow {
+    name: String,
+    description: String,
+    supported_formats: Vec<String>,
+}
+
+fn merge_registered_connectors(
+    rows: &mut Vec<SupportedConnectorRow>,
+    local_names: &std::collections::HashSet<String>,
+    services: &[FlightServiceResource],
+) {
+    for service in services {
+        if !service.resource.status.ready
+            || service
+                .resource
+                .supported_connectors
+                .iter()
+                .any(|name| local_names.contains(name))
+        {
+            continue;
+        }
+        for name in &service.resource.supported_connectors {
+            if rows.iter().any(|row| row.name == *name) {
+                continue;
+            }
+            rows.push(SupportedConnectorRow {
+                name: name.clone(),
+                description: String::new(),
+                supported_formats: service
+                    .resource
+                    .connector_capabilities
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default(),
+            });
+        }
+    }
+}
+
 /// Parses an Arrow IPC stream containing credentials from the action body.
 ///
 /// Returns `None` if the body is empty. Otherwise expects a single `RecordBatch`
@@ -258,4 +401,62 @@ fn parse_kv_body(body: &[u8]) -> Result<HashMap<String, String>, Status> {
         .collect();
 
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commons::api::ResourceMetadata;
+    use commons::api::flight_discovery::{FlightService, FlightServiceStatus};
+    use std::collections::HashMap;
+
+    fn service(name: &str, ready: bool, connectors: &[&str]) -> FlightServiceResource {
+        FlightServiceResource {
+            metadata: ResourceMetadata {
+                id: name.to_string(),
+                tenant_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+            resource: FlightService {
+                name: name.to_string(),
+                namespace: "dch-services".to_string(),
+                external_url: format!("https://{name}:8443"),
+                internal_url: format!("https://{name}:8443"),
+                supported_connectors: connectors.iter().map(|v| (*v).to_string()).collect(),
+                connector_capabilities: HashMap::from([("sample".to_string(), vec!["tabular".to_string()])]),
+                status: FlightServiceStatus { ready },
+            },
+        }
+    }
+
+    #[test]
+    fn merges_ready_registered_custom_connectors_with_endpoint() {
+        let mut rows = vec![SupportedConnectorRow {
+            name: "postgres".to_string(),
+            description: "built-in".to_string(),
+            supported_formats: vec!["tabular".to_string()],
+        }];
+        let local = std::collections::HashSet::from(["postgres".to_string()]);
+
+        merge_registered_connectors(&mut rows, &local, &[service("custom", true, &["sample"])]);
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].name, "sample");
+        assert_eq!(rows[1].supported_formats, vec!["tabular"]);
+    }
+
+    #[test]
+    fn ignores_unready_services_and_local_connector_claims() {
+        let mut rows = Vec::new();
+        let local = std::collections::HashSet::from(["postgres".to_string()]);
+        let services = vec![
+            service("unready", false, &["sample"]),
+            service("other", true, &["postgres"]),
+        ];
+
+        merge_registered_connectors(&mut rows, &local, &services);
+
+        assert!(rows.is_empty());
+    }
 }

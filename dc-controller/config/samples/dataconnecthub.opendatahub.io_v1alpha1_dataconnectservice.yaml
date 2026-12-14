@@ -9,3 +9,19 @@ metadata:
 spec:
   restService: {}
   flightService: {}
+  # customConnectors deploys additional Flight services that serve connectors
+  # built outside the DCH release. Uncomment and adapt to try it out.
+  # customConnectors:
+  #   - name: my-connector
+  #     image: quay.io/example/my-connector:v1.0.0
+  #     connectionType:
+  #       name: my-connector
+  #       label: My Connector
+  #       description: Custom connector built on the flight-service library
+  #       credentialsFields:
+  #         - name: HOST
+  #           label: Host
+  #           required: true
+  #           type: string
+  #     serviceConfig:
+  #       replicas: 1

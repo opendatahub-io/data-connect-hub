@@ -1,0 +1,627 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	sigyaml "sigs.k8s.io/yaml"
+
+	platformtls "github.com/opendatahub-io/odh-platform-utilities/framework/tls"
+	configv1 "github.com/openshift/api/config/v1"
+
+	dchv1alpha1 "github.com/opendatahub-io/data-connect-hub/dc-controller/api/dataconnecthub/v1alpha1"
+)
+
+// labelCustomConnector marks resources belonging to a customConnectors entry.
+// Its value is the entry name, which lets cleanup find resources of entries
+// that were removed from the spec.
+const labelCustomConnector = "dataconnecthub.opendatahub.io/custom-connector"
+
+const (
+	// flightGRPCHealthPath and flightGRPCServicePath are the gRPC path
+	// prefixes the Gateway routes to Flight services.
+	flightGRPCHealthPath  = "/grpc.health.v1.Health"
+	flightGRPCServicePath = "/arrow.flight.protocol.FlightService"
+	connectorRouteHeader  = "x-dch-connector"
+
+	// flightServicePort is the TLS port the flight Service serves.
+	flightServicePort = 8443
+)
+
+// customConnectorResourceName returns the per-entry instance name embedded in
+// every resource of a custom connector deployment. The applied resource names
+// additionally carry the kustomize "dch-" name prefix, matching the default
+// flight service naming (dch-<crName>-flight).
+func customConnectorResourceName(crName, connectorName string) string {
+	return crName + "-" + connectorName
+}
+
+// customConnectorRouteName returns the HTTPRoute name for a customConnectors
+// entry. Like the main service's route (<crName>-route) it carries no
+// kustomize name prefix because the route is built in Go, not rendered from
+// the base manifests.
+func customConnectorRouteName(crName, connectorName string) string {
+	return customConnectorResourceName(crName, connectorName) + "-route"
+}
+
+// setCustomConnectorLabel marks a resource as belonging to a customConnectors
+// entry so the removal sweep can find it.
+func setCustomConnectorLabel(obj *unstructured.Unstructured, entryName string) {
+	labels := obj.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels[labelCustomConnector] = entryName
+	obj.SetLabels(labels)
+}
+
+// buildCustomConnectorRoutes builds the routing resource that exposes a
+// customConnectors entry's flight service through the shared cluster Gateway.
+// It is skipped when the Gateway API CRDs are not served. TLS origination from
+// the Gateway to the backend Service is owned by the platform, not by the
+// controller.
+func (r *DataConnectServiceReconciler) buildCustomConnectorRoutes(
+	ctx context.Context,
+	cr *dchv1alpha1.DataConnectService,
+	entry *dchv1alpha1.CustomConnector,
+	gw dchv1alpha1.Gateway,
+	serviceName string,
+) ([]*unstructured.Unstructured, error) {
+	log := logf.FromContext(ctx)
+	routes := make([]*unstructured.Unstructured, 0, 1)
+
+	if r.kindServed(ctx, gatewayAPIGroup, "v1", kindHTTPRoute) {
+		route, err := buildCustomConnectorHTTPRoute(
+			cr.Name,
+			entry.Name,
+			serviceName,
+			customConnectorRoutingKey(entry),
+			gw,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("building HTTPRoute for custom connector %s: %w", entry.Name, err)
+		}
+		setCustomConnectorLabel(route, entry.Name)
+		routes = append(routes, route)
+	} else {
+		log.Info("Gateway API CRDs not installed, skipping custom connector HTTPRoute creation", "entry", entry.Name)
+	}
+
+	return routes, nil
+}
+
+// buildCustomConnectorHTTPRoute builds an HTTPRoute that selects the entry by
+// connector header while sharing the Gateway's hostname scope with the REST
+// and default Flight routes.
+func buildCustomConnectorHTTPRoute(
+	crName, entryName, serviceName, routingKey string,
+	gw dchv1alpha1.Gateway,
+) (*unstructured.Unstructured, error) {
+	routeYAML := fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: %s
+  labels:
+    app.kubernetes.io/part-of: data-connect-hub
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: %s
+      namespace: %s
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: %s
+          headers: [{name: %s, value: %s}]
+        - path:
+            type: PathPrefix
+            value: %s
+          headers: [{name: %s, value: %s}]
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: %s
+          port: %d
+          weight: 1
+`,
+		customConnectorRouteName(crName, entryName),
+		gw.Name,
+		gw.Namespace,
+		flightGRPCHealthPath,
+		connectorRouteHeader,
+		routingKey,
+		flightGRPCServicePath,
+		connectorRouteHeader,
+		routingKey,
+		serviceName,
+		flightServicePort,
+	)
+
+	route := &unstructured.Unstructured{}
+	if err := sigyaml.Unmarshal([]byte(routeYAML), route); err != nil {
+		return nil, fmt.Errorf("unmarshalling HTTPRoute: %w", err)
+	}
+	return route, nil
+}
+
+// customConnectorRoutingKey returns the value used by the Gateway header match
+// and by Flight clients to select this connector's backend.
+func customConnectorRoutingKey(entry *dchv1alpha1.CustomConnector) string {
+	if entry.ConnectionType != nil && entry.ConnectionType.Provider != "" {
+		return entry.ConnectionType.Provider
+	}
+	return entry.Name
+}
+
+// customConnectorOverrides projects the slim per-entry service config onto the
+// ServiceOverrides shape the rendering helpers consume. The dropped pod-spec
+// fields are left nil, for which those helpers generate no patches.
+func customConnectorOverrides(entry *dchv1alpha1.CustomConnector) *dchv1alpha1.ServiceOverrides {
+	if entry.ServiceConfig == nil {
+		return nil
+	}
+	return &dchv1alpha1.ServiceOverrides{
+		Replicas:        entry.ServiceConfig.Replicas,
+		Resources:       entry.ServiceConfig.Resources,
+		ImagePullPolicy: entry.ServiceConfig.ImagePullPolicy,
+		Connectors:      entry.ServiceConfig.Connectors,
+	}
+}
+
+// reconcileCustomConnectors renders and applies a dedicated flight-service
+// instance for every customConnectors entry, then removes resources of entries
+// that are no longer in the spec.
+func (r *DataConnectServiceReconciler) reconcileCustomConnectors(
+	ctx context.Context,
+	cr *dchv1alpha1.DataConnectService,
+	platCfg *platformConfig,
+) error {
+	log := logf.FromContext(ctx)
+
+	manifestPath := filepath.Join(r.ManifestsPath, "base")
+	if r.openShiftMonitoringAvailable(ctx) {
+		manifestPath = filepath.Join(r.ManifestsPath, "overlays", "openshift")
+	}
+
+	tlsProfile, err := platformtls.LoadWithAdherence(ctx, r.Client)
+	if err != nil {
+		return fmt.Errorf("resolving cluster TLS profile: %w", err)
+	}
+
+	for i := range cr.Spec.CustomConnectors {
+		entry := &cr.Spec.CustomConnectors[i]
+
+		resources, err := r.renderCustomConnectorResources(ctx, cr, platCfg, entry, manifestPath, tlsProfile.Spec)
+		if err != nil {
+			return fmt.Errorf("rendering custom connector %s: %w", entry.Name, err)
+		}
+
+		if err := r.annotateDeploymentsWithContentHash(ctx, resources, cr.Namespace); err != nil {
+			return fmt.Errorf("annotating custom connector %s deployments with content hash: %w", entry.Name, err)
+		}
+
+		if err := r.applyResources(ctx, cr, cr.Namespace, resources); err != nil {
+			return fmt.Errorf("applying custom connector %s resources: %w", entry.Name, err)
+		}
+
+		log.Info("reconciled custom connector", "name", entry.Name, "namespace", cr.Namespace)
+	}
+
+	return r.deleteRemovedCustomConnectors(ctx, cr)
+}
+
+// renderCustomConnectorResources renders the standard manifests with the
+// entry's image and overrides, keeps only the flight-service resources, and
+// renames them to the per-entry instance name.
+func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
+	ctx context.Context,
+	cr *dchv1alpha1.DataConnectService,
+	platCfg *platformConfig,
+	entry *dchv1alpha1.CustomConnector,
+	manifestPath string,
+	tlsSpec configv1.TLSProfileSpec,
+) ([]*unstructured.Unstructured, error) {
+	patches := buildServicePatches(nameFlightService, nameFlightServiceContainer, customConnectorOverrides(entry))
+
+	gw := r.resolveGateway(cr, platCfg)
+	params := map[string]string{
+		RelatedImageRestService:   r.RestImage,
+		RelatedImageFlightService: entry.Image,
+		RelatedImageKubeRbacProxy: r.KubeRbacProxyImage,
+		paramsGatewayName:         gw.Name,
+		paramsGatewayNamespace:    gw.Namespace,
+		paramsOperandNamespace:    cr.Namespace,
+	}
+	if r.ControllerNamespace != "" {
+		params[paramsControllerNamespace] = r.ControllerNamespace
+	}
+
+	resources, err := renderKustomization(r.ManifestsPath, manifestPath, patches, params)
+	if err != nil {
+		return nil, fmt.Errorf("rendering manifests: %w", err)
+	}
+
+	instanceName := customConnectorResourceName(cr.Name, entry.Name)
+
+	// Resolve the REST service account before filtering: the custom
+	// connector's resource slice no longer contains the REST ServiceAccount.
+	restServiceAccount := findRestServiceAccount(resources)
+
+	filtered := make([]*unstructured.Unstructured, 0, 10)
+	for _, obj := range resources {
+		if !isFlightServiceResource(obj) {
+			continue
+		}
+		renameFlightServiceResource(obj, instanceName)
+		setCustomConnectorLabel(obj, entry.Name)
+		filtered = append(filtered, obj)
+	}
+
+	// The routing resources point the Gateway at the rendered Service.
+	serviceName := findFlightServiceName(filtered)
+	if serviceName == "" {
+		return nil, fmt.Errorf("flight Service not found in rendered resources")
+	}
+
+	if err := setConfigMapDiscoveryIdentity(filtered, cr.Namespace, restServiceAccount, instanceName); err != nil {
+		return nil, fmt.Errorf("setting discovery service account: %w", err)
+	}
+
+	if err := setConfigMapGlobalTenants(filtered, []string{cr.Namespace}); err != nil {
+		return nil, fmt.Errorf("setting config namespace: %w", err)
+	}
+	if err := setConfigMapFlightTLSProfile(ctx, filtered, instanceName, tlsSpec); err != nil {
+		return nil, fmt.Errorf("setting flight TLS profile: %w", err)
+	}
+	if err := setConfigMapFlightConnectorSettings(filtered, instanceName, customConnectorOverrides(entry)); err != nil {
+		return nil, fmt.Errorf("setting connector configuration: %w", err)
+	}
+
+	reconcileTraceEnv(filtered, cr.Spec.Trace, nameFlightServiceContainer)
+
+	audiences := r.resolveTokenReviewAudiences(cr, platCfg)
+	if len(audiences) > 0 {
+		if _, err := setConfigMapAudiences(filtered, audiences); err != nil {
+			return nil, fmt.Errorf("setting token review audiences: %w", err)
+		}
+	}
+
+	routes, err := r.buildCustomConnectorRoutes(ctx, cr, entry, gw, serviceName)
+	if err != nil {
+		return nil, fmt.Errorf("building custom connector %s routing resources: %w", entry.Name, err)
+	}
+	filtered = append(filtered, routes...)
+
+	return filtered, nil
+}
+
+// findFlightServiceName returns the name of the flight Service in the
+// rendered resource slice, or an empty string when there is none.
+func findFlightServiceName(resources []*unstructured.Unstructured) string {
+	for _, obj := range resources {
+		if obj.GetKind() == kindService {
+			return obj.GetName()
+		}
+	}
+	return ""
+}
+
+// ensureCustomConnectorIDCTs creates an InitDataConnectionType per entry that
+// declares a connectionType, so the type is registered under the global tenant
+// before the flight service registers and the connection-type audit runs.
+func (r *DataConnectServiceReconciler) ensureCustomConnectorIDCTs(ctx context.Context, cr *dchv1alpha1.DataConnectService) {
+	log := logf.FromContext(ctx)
+
+	for i := range cr.Spec.CustomConnectors {
+		entry := &cr.Spec.CustomConnectors[i]
+		if entry.ConnectionType == nil {
+			continue
+		}
+
+		name := customConnectorResourceName(cr.Name, entry.Name)
+		existing := &dchv1alpha1.InitDataConnectionType{}
+		key := types.NamespacedName{Name: name, Namespace: cr.Namespace}
+		if err := r.Get(ctx, key, existing); err == nil {
+			continue
+		}
+
+		idct := &dchv1alpha1.InitDataConnectionType{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: cr.Namespace,
+				Labels: map[string]string{
+					labelManagedBy:       managedByDCHService,
+					labelCustomConnector: entry.Name,
+				},
+			},
+			Spec: buildCustomConnectorIDCTSpec(entry),
+		}
+		if err := r.Create(ctx, idct); err != nil {
+			if !apierrors.IsAlreadyExists(err) {
+				log.Error(err, "failed to create InitDataConnectionType for custom connector", "name", name)
+			}
+		} else {
+			log.Info("created InitDataConnectionType for custom connector", "name", name, "namespace", cr.Namespace)
+		}
+	}
+}
+
+// buildCustomConnectorIDCTSpec maps a customConnectors entry onto an
+// InitDataConnectionType spec, defaulting name and provider to the entry name.
+// The IDCT controller is one-shot: updates to connectionType after the type is
+// registered are not re-synced, matching the built-in connection types.
+func buildCustomConnectorIDCTSpec(entry *dchv1alpha1.CustomConnector) dchv1alpha1.InitDataConnectionTypeSpec {
+	ct := entry.ConnectionType
+	spec := dchv1alpha1.InitDataConnectionTypeSpec{
+		Name:              entry.Name,
+		Provider:          entry.Name,
+		Label:             ct.Label,
+		Description:       ct.Description,
+		CredentialsFields: []dchv1alpha1.CredentialsField{},
+		Tags:              ct.Tags,
+	}
+	if ct.CredentialsFields != nil {
+		spec.CredentialsFields = ct.CredentialsFields
+	}
+	if ct.Name != "" {
+		spec.Name = ct.Name
+	}
+	if ct.Provider != "" {
+		spec.Provider = ct.Provider
+	}
+	return spec
+}
+
+// registerCustomFlightServices registers every custom connector deployment
+// with the REST service. A conflict is treated as idempotent success: the
+// registration (name, namespace) pair is deterministic, so a stale row from a
+// previous incarnation of the same entry points at the same URL. Note that the
+// REST API exposes no way to resolve a registration ID from a name, so
+// removing an entry from the spec cannot unregister it; the stale row only
+// blocks other services from claiming the same connectors.
+func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.Context, cr *dchv1alpha1.DataConnectService) error {
+	if r.FlightServiceClient == nil {
+		return nil
+	}
+	log := logf.FromContext(ctx)
+
+	for i := range cr.Spec.CustomConnectors {
+		entry := &cr.Spec.CustomConnectors[i]
+		instanceName := customConnectorResourceName(cr.Name, entry.Name)
+		flightFQDN := fmt.Sprintf("dch-%s.%s.svc", instanceName, cr.Namespace)
+		internalURL := fmt.Sprintf("https://%s:8443", flightFQDN)
+
+		fs := FlightServiceRegistration{
+			Name:        instanceName,
+			Namespace:   cr.Namespace,
+			ExternalURL: internalURL,
+			InternalURL: internalURL,
+			Status:      FlightServiceStatus{Ready: true},
+		}
+
+		if err := r.FlightServiceClient.RegisterFlightService(ctx, cr.Namespace, fs); err != nil {
+			if errors.Is(err, ErrConflict) {
+				log.V(1).Info("custom connector flight service already registered", "name", instanceName)
+				continue
+			}
+			if errors.Is(err, ErrServiceUnavailable) {
+				log.Info("REST service unavailable for custom connector registration, requeuing", "name", instanceName)
+				return err
+			}
+			return fmt.Errorf("registering custom connector flight service %s: %w", instanceName, err)
+		}
+		log.Info("registered custom connector flight service", "name", instanceName)
+	}
+	return nil
+}
+
+// deleteRemovedCustomConnectors deletes the resources and InitDataConnectionType
+// of entries that are no longer present in the spec. Server-side apply does not
+// delete resources that stop being rendered, so removal needs this explicit
+// pass. Resources are identified by the custom-connector label; the connection
+// type in the REST database is left in place (the REST API has no
+// delete-by-name), and re-adding the entry re-registers idempotently.
+func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectors(ctx context.Context, cr *dchv1alpha1.DataConnectService) error {
+	desired := make(map[string]bool, len(cr.Spec.CustomConnectors))
+	for i := range cr.Spec.CustomConnectors {
+		desired[cr.Spec.CustomConnectors[i].Name] = true
+	}
+
+	var idctList dchv1alpha1.InitDataConnectionTypeList
+	if err := r.List(ctx, &idctList, client.InNamespace(cr.Namespace), client.HasLabels{labelCustomConnector}); err != nil {
+		return fmt.Errorf("listing custom connector connection types: %w", err)
+	}
+	removed := make(map[string]bool)
+	for i := range idctList.Items {
+		entryName := idctList.Items[i].Labels[labelCustomConnector]
+		if entryName != "" && !desired[entryName] {
+			removed[entryName] = true
+		}
+	}
+	deployList := &appsv1.DeploymentList{}
+	if err := r.List(ctx, deployList, client.InNamespace(cr.Namespace), client.HasLabels{labelCustomConnector}); err != nil {
+		return fmt.Errorf("listing custom connector deployments: %w", err)
+	}
+	for i := range deployList.Items {
+		entryName := deployList.Items[i].Labels[labelCustomConnector]
+		if entryName != "" && !desired[entryName] {
+			removed[entryName] = true
+		}
+	}
+	if r.FlightServiceClient != nil {
+		for entryName := range removed {
+			instanceName := customConnectorResourceName(cr.Name, entryName)
+			if err := r.FlightServiceClient.DeleteFlightService(ctx, cr.Namespace, instanceName, cr.Namespace); err != nil {
+				return fmt.Errorf("unregistering custom connector flight service %s: %w", instanceName, err)
+			}
+		}
+	}
+
+	listOpts := []client.ListOption{
+		client.InNamespace(cr.Namespace),
+		client.HasLabels{labelCustomConnector},
+	}
+
+	if err := deleteRemovedCustomConnectorObjects(ctx, r.Client, asObjects(deployList.Items), desired); err != nil {
+		return err
+	}
+
+	svcList := &corev1.ServiceList{}
+	if err := r.List(ctx, svcList, listOpts...); err != nil {
+		return fmt.Errorf("listing custom connector services: %w", err)
+	}
+	if err := deleteRemovedCustomConnectorObjects(ctx, r.Client, asObjects(svcList.Items), desired); err != nil {
+		return err
+	}
+
+	cmList := &corev1.ConfigMapList{}
+	if err := r.List(ctx, cmList, listOpts...); err != nil {
+		return fmt.Errorf("listing custom connector configmaps: %w", err)
+	}
+	if err := deleteRemovedCustomConnectorObjects(ctx, r.Client, asObjects(cmList.Items), desired); err != nil {
+		return err
+	}
+
+	saList := &corev1.ServiceAccountList{}
+	if err := r.List(ctx, saList, listOpts...); err != nil {
+		return fmt.Errorf("listing custom connector service accounts: %w", err)
+	}
+	if err := deleteRemovedCustomConnectorObjects(ctx, r.Client, asObjects(saList.Items), desired); err != nil {
+		return err
+	}
+
+	npList := &networkingv1.NetworkPolicyList{}
+	if err := r.List(ctx, npList, listOpts...); err != nil {
+		return fmt.Errorf("listing custom connector network policies: %w", err)
+	}
+	if err := deleteRemovedCustomConnectorObjects(ctx, r.Client, asObjects(npList.Items), desired); err != nil {
+		return err
+	}
+
+	if err := r.deleteRemovedCustomConnectorRoutes(ctx, cr, desired); err != nil {
+		return err
+	}
+
+	crbList := &rbacv1.ClusterRoleBindingList{}
+	if err := r.List(ctx, crbList, client.HasLabels{labelCustomConnector}); err != nil {
+		return fmt.Errorf("listing custom connector cluster role bindings: %w", err)
+	}
+	ownedCRBs := make([]client.Object, 0, len(crbList.Items))
+	for i := range crbList.Items {
+		if isOwnedBy(&crbList.Items[i], cr.UID) {
+			ownedCRBs = append(ownedCRBs, &crbList.Items[i])
+		}
+	}
+	if err := deleteRemovedCustomConnectorObjects(ctx, r.Client, ownedCRBs, desired); err != nil {
+		return err
+	}
+
+	// Remove the InitDataConnectionType of removed entries. Deleting the CR
+	// does not delete the connection type in the REST database.
+	if err := deleteRemovedCustomConnectorObjects(ctx, r.Client, asObjects(idctList.Items), desired); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// deleteRemovedCustomConnectorRoutes deletes the HTTPRoute of removed custom
+// connector entries. The Gateway API is an optional cluster dependency, so
+// clusters that do not serve its CRDs are tolerated.
+func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectorRoutes(
+	ctx context.Context,
+	cr *dchv1alpha1.DataConnectService,
+	desired map[string]bool,
+) error {
+	listOpts := []client.ListOption{
+		client.InNamespace(cr.Namespace),
+		client.HasLabels{labelCustomConnector},
+	}
+
+	kinds := []schema.GroupVersionKind{
+		{Group: gatewayAPIGroup, Version: "v1", Kind: kindHTTPRoute},
+	}
+	for _, gvk := range kinds {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(schema.GroupVersionKind{
+			Group:   gvk.Group,
+			Version: gvk.Version,
+			Kind:    gvk.Kind + "List",
+		})
+		if err := r.List(ctx, list, listOpts...); err != nil {
+			if meta.IsNoMatchError(err) {
+				continue
+			}
+			return fmt.Errorf("listing custom connector %s resources: %w", gvk.Kind, err)
+		}
+		if err := deleteRemovedCustomConnectorObjects(ctx, r.Client, asObjects(list.Items), desired); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteRemovedCustomConnectorObjects deletes the listed objects whose
+// custom-connector label does not name an entry in the current spec.
+func deleteRemovedCustomConnectorObjects(
+	ctx context.Context,
+	c client.Client,
+	objs []client.Object,
+	desired map[string]bool,
+) error {
+	log := logf.FromContext(ctx)
+	for _, obj := range objs {
+		if desired[obj.GetLabels()[labelCustomConnector]] {
+			continue
+		}
+		if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("deleting %s %s: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
+		}
+		log.Info("deleted custom connector resource", "kind", obj.GetObjectKind().GroupVersionKind().Kind, "name", obj.GetName())
+	}
+	return nil
+}
+
+// asObjects converts a slice of API object values into client.Objects.
+func asObjects[T any, PT interface {
+	*T
+	client.Object
+}](items []T) []client.Object {
+	objs := make([]client.Object, 0, len(items))
+	for i := range items {
+		objs = append(objs, PT(&items[i]))
+	}
+	return objs
+}

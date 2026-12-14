@@ -1,6 +1,10 @@
+mod connector;
+
 use anyhow::Result;
 use clap::Parser;
+use commons::utils::audit::AuditConfig;
 use commons::utils::{TraceConfig, log_trace_exporter};
+use connector::SampleConnector;
 use flight_service::flight::DataIngestionService;
 use flight_service::flight::registry::ConnectorsRegistry;
 use flight_service::{CommandLineArgs, configure_metrics, configure_tls, load_config, start_server};
@@ -9,8 +13,7 @@ use pg_meta_store::store::PgMetaStore;
 use std::sync::Arc;
 
 fn build_connectors_registry() -> ConnectorsRegistry {
-    ConnectorsRegistry::new()
-    // .with_connector(Arc::new(MyCustomConnector::new()))
+    ConnectorsRegistry::new().with_connector(Arc::new(SampleConnector))
 }
 
 #[tokio::main]
@@ -24,10 +27,18 @@ async fn main() -> Result<()> {
     config.query.validate().map_err(|e| anyhow::anyhow!(e))?;
 
     let trace = TraceConfig::from_env();
+    let audit = AuditConfig::from_env();
     let tracer_provider = commons::utils::init_tracing_json("custom-connector", args.json_logs, &trace)?;
-    log_trace_exporter(&trace);
 
     tracing::info!("Starting custom connector Flight service");
+    tracing::info!(
+        audit_enabled = audit.enabled,
+        audit_log_queries = audit.log_queries,
+        "Audit logging is {}, query logging is {}",
+        if audit.enabled { "enabled" } else { "disabled" },
+        if audit.log_queries { "enabled" } else { "disabled" }
+    );
+    log_trace_exporter(&trace);
 
     let addr: std::net::SocketAddr = format!("{}:{}", config.server.address, config.server.port).parse()?;
     let builder = tonic::transport::Server::builder();
@@ -44,7 +55,8 @@ async fn main() -> Result<()> {
     let auth = config.auth;
     let meta_store = Arc::new(PgMetaStore::new(config.database, global_tenant_ids).await?);
 
-    let service = DataIngestionService::new(connectors_registry, meta_store, secret_store, query_options);
+    let service =
+        DataIngestionService::new(connectors_registry, meta_store, secret_store, query_options).with_audit(audit);
 
     let server_result = start_server(builder, tls_acceptor, &auth, service, addr).await;
     tracing::info!("Custom connector Flight service stopped");

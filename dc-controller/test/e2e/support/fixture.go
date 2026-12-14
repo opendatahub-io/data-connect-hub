@@ -68,6 +68,7 @@ type E2EFixture struct {
 	dcsKey                           types.NamespacedName
 	flightServiceName                string
 	originalFlightDeploymentStrategy *appsv1.DeploymentStrategy
+	postgresPassword                 string
 }
 
 // NewE2EFixture creates a fixture with the names and context used by the suite.
@@ -146,6 +147,7 @@ func (e *E2EFixture) Setup(managerImage, restImage, flightImage string) {
 	By("deploying the DCH PostgreSQL database")
 	postgresPassword, err := newTestPassword()
 	Expect(err).NotTo(HaveOccurred())
+	e.postgresPassword = postgresPassword
 	Expect(installTestPostgres(applicationNamespace, postgresPassword)).To(Succeed())
 
 	By("creating REST and Flight TLS secrets signed by the test CA")

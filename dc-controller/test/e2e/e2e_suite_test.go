@@ -36,6 +36,7 @@ var (
 	managerImage = "example.com/dc-controller:v0.0.1"
 	restImage    = "example.com/dch-rest-service:e2e"
 	flightImage  = "example.com/dch-flight-service:e2e"
+	sampleImage  = "example.com/dch-sample-connector:e2e"
 	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
 	shouldCleanupCertManager = false
 )
@@ -66,6 +67,13 @@ var _ = BeforeSuite(func() {
 
 	buildAndLoadImage(restImage, "../services/rest/Containerfile")
 	buildAndLoadImage(flightImage, "../services/flight/Containerfile")
+
+	By("building and loading the sample custom connector image")
+	cmd = exec.Command("make", "-C", "..", "container-sample", "IMAGE=example.com/dch", "VERSION=e2e")
+	_, err = utils.Run(cmd)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the sample connector image")
+	err = utils.LoadImageToKindClusterWithName(sampleImage)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the sample connector image into Kind")
 
 	configureKubectlKubeRC()
 	setupCertManager()

@@ -69,7 +69,7 @@ const (
 	testFlightImageParam              = "FLIGHT_IMAGE"
 	testSpecKey                       = "spec"
 	testNamespace                     = "test-ns"
-	testFlightServiceCA               = "flight-service-ca"
+	testServiceCABundle               = "service-ca-bundle"
 )
 
 func flightServiceConfigMap(configTOML string) *unstructured.Unstructured {
@@ -1409,6 +1409,71 @@ func TestRenderFlightServicePreservesContainerImages(t *testing.T) {
 	}
 }
 
+// TestRenderFlightServicePreservesCABundleReference verifies that the shared
+// service-CA bundle ConfigMap keeps its name and stays referenced by both the
+// REST and per-CR Flight Deployments after the flight-service rename. A
+// ConfigMap name containing the "flight-service" substring would be corrupted
+// into a nonexistent reference and leave the Flight pods stuck in
+// ContainerCreating.
+func TestRenderFlightServicePreservesCABundleReference(t *testing.T) {
+	manifestsPath := filepath.Join("..", "..", "..", "config")
+	resources, err := renderKustomization(manifestsPath, filepath.Join(manifestsPath, testBaseManifest), nil, nil)
+	if err != nil {
+		t.Fatalf("rendering base: %v", err)
+	}
+
+	crName := "e2e-dataconnectservice"
+	resources = renderFlightService(resources, crName)
+
+	bundleName := "dch-service-ca-bundle"
+	bundleFound := false
+	for _, obj := range resources {
+		if obj.GetKind() == kindConfigMap && obj.GetName() == bundleName {
+			bundleFound = true
+			break
+		}
+	}
+	if !bundleFound {
+		t.Errorf("ConfigMap %q not found in rendered resources", bundleName)
+	}
+
+	volumesByDeployment := map[string]map[string]any{}
+	for _, obj := range resources {
+		if obj.GetKind() != kindDeployment {
+			continue
+		}
+		volumes, found, _ := unstructured.NestedSlice(obj.Object, "spec", testTemplateKey, "spec", "volumes")
+		if !found {
+			continue
+		}
+		for _, raw := range volumes {
+			volume, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if cm, ok := volume["configMap"].(map[string]any); ok && cm[resourceNameField] == bundleName {
+				volumesByDeployment[obj.GetName()] = volume
+			}
+		}
+	}
+
+	flightVolume, ok := volumesByDeployment["dch-"+crName+"-flight"]
+	if !ok {
+		t.Fatalf("flight Deployment volume referencing ConfigMap %q not found after rename", bundleName)
+	}
+	if flightVolume[resourceNameField] != "service-ca" {
+		t.Errorf("flight Deployment CA volume name = %q, want %q", flightVolume[resourceNameField], "service-ca")
+	}
+
+	restVolume, ok := volumesByDeployment["dch-"+nameRestService]
+	if !ok {
+		t.Fatalf("REST Deployment volume referencing ConfigMap %q not found", bundleName)
+	}
+	if restVolume[resourceNameField] != "flight-ca" {
+		t.Errorf("REST Deployment CA volume name = %q, want %q", restVolume[resourceNameField], "flight-ca")
+	}
+}
+
 func renderedContainerImage(resources []*unstructured.Unstructured, containerName string) (string, bool) {
 	for _, obj := range resources {
 		if obj.GetKind() != kindDeployment {
@@ -1636,7 +1701,7 @@ func TestAnnotateDeploymentsWithContentHash_FallsBackToLiveConfigMap(t *testing.
 	_ = corev1.AddToScheme(s)
 
 	liveCA := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: testFlightServiceCA, Namespace: testNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: testServiceCABundle, Namespace: testNamespace},
 		Data:       map[string]string{"service-ca.crt": "-----BEGIN CERTIFICATE-----\nMIIC...\n-----END CERTIFICATE-----\n"},
 	}
 	fakeClient := fake.NewClientBuilder().WithScheme(s).WithObjects(liveCA).Build()
@@ -1645,7 +1710,7 @@ func TestAnnotateDeploymentsWithContentHash_FallsBackToLiveConfigMap(t *testing.
 	emptyCA := &unstructured.Unstructured{Object: map[string]any{
 		testKindKey: kindConfigMap,
 		testMetadataKey: map[string]any{
-			resourceNameField: testFlightServiceCA,
+			resourceNameField: testServiceCABundle,
 		},
 		testDataKey: map[string]any{},
 	}}
@@ -1663,7 +1728,7 @@ func TestAnnotateDeploymentsWithContentHash_FallsBackToLiveConfigMap(t *testing.
 					"volumes": []any{
 						map[string]any{
 							resourceNameField: "flight-ca",
-							"configMap":       map[string]any{resourceNameField: testFlightServiceCA},
+							"configMap":       map[string]any{resourceNameField: testServiceCABundle},
 						},
 					},
 				},

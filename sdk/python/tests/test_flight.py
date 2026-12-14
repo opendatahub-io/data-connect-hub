@@ -498,6 +498,23 @@ class TestHeaders:
         assert isinstance(opts, flight.FlightCallOptions)
         assert client.do_get.call_args.args[1] is opts
 
+    def test_custom_connector_header_sent_on_data_calls(self) -> None:
+        client = FlightClient(url=_URL, token="tok", tenant_id="t1", connector="sample")
+        fake = _fake_client(pa.table({"col": [1]}))
+        with _patched(fake) as (_, call_options):
+            client.read("SELECT 1", "my-conn")
+        assert sorted(call_options.call_args.kwargs["headers"]) == [
+            (b"authorization", b"Bearer tok"),
+            (b"x-data-connection-id", b"my-conn"),
+            (b"x-dch-connector", b"sample"),
+            (b"x-tenant-id", b"t1"),
+        ]
+
+    def test_custom_connector_header_sent_to_direct_flight_calls(self) -> None:
+        client = FlightClient(url=_URL, token="tok", tenant_id="t1", connector="sample")
+
+        assert (b"x-dch-connector", b"sample") in client._flight_headers()
+
 
 class TestGetTables:
     def test_returns_table_and_sends_command(self, flight_client: FlightClient) -> None:

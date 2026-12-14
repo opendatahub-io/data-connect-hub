@@ -150,7 +150,7 @@ spec:
             secretName: dch-database-config
         - name: flight-ca
           configMap:
-            name: flight-service-ca
+            name: service-ca-bundle
             items:
               - key: service-ca.crt
                 path: ca.crt

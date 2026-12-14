@@ -22,6 +22,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -53,7 +54,7 @@ func TestHTTPClientRejectsUnknownServiceCertificate(t *testing.T) {
 	defer server.Close()
 
 	client := newHTTPClientWithRootCAs(func() (string, error) { return server.URL, nil }, x509.NewCertPool())
-	if err := client.CreateConnectionType(context.Background(), "test-ns", testConnectionType()); err != ErrServiceUnavailable {
+	if err := client.CreateConnectionType(context.Background(), "test-ns", testConnectionType()); !errors.Is(err, ErrServiceUnavailable) {
 		t.Fatalf("CreateConnectionType() error = %v, want ErrServiceUnavailable", err)
 	}
 }

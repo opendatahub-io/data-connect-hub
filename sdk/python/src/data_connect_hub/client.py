@@ -122,6 +122,9 @@ class DataConnectClient:
         exclusive with *token*.
     tenant_id : str
         Tenant identifier sent via ``x-tenant-id`` header.
+    connector : str, optional
+        Custom connector provider sent via ``x-dch-connector`` for Flight
+        requests routed through the shared Gateway.
     api_base : str
         API path prefix (default ``/api/v1alpha1/data``).
     rest_timeout : float
@@ -157,6 +160,7 @@ class DataConnectClient:
         token: str = "",
         tenant_id: str = "",
         *,
+        connector: str | None = None,
         token_provider: Callable[[], str] | None = None,
         api_base: str = "/api/v1alpha1/data",
         rest_timeout: float = 30.0,
@@ -202,6 +206,7 @@ class DataConnectClient:
             "url": flight_url,
             "token": token,
             "tenant_id": tenant_id,
+            "connector": connector,
             "token_provider": token_provider,
             "timeout": flight_timeout,
             "ca_cert": ca_cert,

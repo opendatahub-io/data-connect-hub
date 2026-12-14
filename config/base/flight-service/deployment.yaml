@@ -61,6 +61,9 @@ spec:
             - name: tls
               mountPath: /etc/tls/private
               readOnly: true
+            - name: service-ca
+              mountPath: /etc/tls/ca
+              readOnly: true
             - name: tmp
               mountPath: /tmp
           lifecycle:
@@ -87,6 +90,9 @@ spec:
         - name: tls
           secret:
             secretName: flight-service-tls
+        - name: service-ca
+          configMap:
+            name: service-ca-bundle
         - name: tmp
           emptyDir:
             medium: Memory

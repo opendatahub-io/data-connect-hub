@@ -57,7 +57,7 @@ func (e *E2EFixture) CreateDataConnectService() {
 	Expect(dcs.UID).NotTo(BeEmpty())
 
 	By("providing the REST service CA to the REST pod")
-	flightCAKey := types.NamespacedName{Name: "dch-flight-service-ca", Namespace: applicationNamespace}
+	flightCAKey := types.NamespacedName{Name: "dch-service-ca-bundle", Namespace: applicationNamespace}
 	var flightCA *corev1.ConfigMap
 	Eventually(func(g Gomega) {
 		flightCA = &corev1.ConfigMap{}

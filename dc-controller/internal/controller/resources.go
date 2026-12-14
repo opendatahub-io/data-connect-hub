@@ -32,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	platformtls "github.com/opendatahub-io/odh-platform-utilities/framework/tls"
 	configv1 "github.com/openshift/api/config/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -64,6 +65,13 @@ const (
 	RelatedImageFlightService = "RELATED_IMAGE_ODH_DATA_CONNECT_HUB_FLIGHT_IMAGE"
 	// RelatedImageKubeRbacProxy is the env var and params.env key for the kube-rbac-proxy image.
 	RelatedImageKubeRbacProxy = "RELATED_IMAGE_ODH_KUBE_RBAC_PROXY_IMAGE"
+
+	// paramsGatewayName and friends are params.env keys shared by every
+	// Kustomize render.
+	paramsGatewayName         = "GATEWAY_NAME"
+	paramsGatewayNamespace    = "GATEWAY_NAMESPACE"
+	paramsOperandNamespace    = "OPERAND_NAMESPACE"
+	paramsControllerNamespace = "CONTROLLER_NAMESPACE"
 )
 
 // renderKustomization builds the kustomization at diskPath. The whole of
@@ -339,10 +347,10 @@ func isFlightServiceResource(obj *unstructured.Unstructured) bool {
 	name := obj.GetName()
 	switch obj.GetKind() {
 	case kindConfigMap:
-		// The REST service mounts the flight-service-ca ConfigMap, so its
-		// name contains "flight-service" even though it is not a Flight
-		// service resource. Use the app label to distinguish the Flight
-		// ConfigMap from the REST-owned CA ConfigMap.
+		// The shared service-ca-bundle ConfigMap is mounted by the Flight
+		// Deployment but is REST-owned, and other REST ConfigMaps must not be
+		// renamed either. Use the app label to distinguish the Flight-owned
+		// ConfigMap (flight-service-config) from every other ConfigMap.
 		return obj.GetLabels()[labelAppName] == nameFlightService
 	case kindDeployment, kindService, kindServiceAccount, kindNetworkPolicy:
 		return strings.Contains(name, nameFlightService)
@@ -801,13 +809,24 @@ func reconcileAuditEnv(resources []*unstructured.Unstructured, audit *dchv1alpha
 }
 
 func setConfigMapDiscoveryServiceAccount(resources []*unstructured.Unstructured, namespace, flightName string) error {
-	var restServiceAccount string
+	return setConfigMapDiscoveryIdentity(resources, namespace, findRestServiceAccount(resources), flightName)
+}
+
+// findRestServiceAccount returns the rendered REST service account name, or an
+// empty string when the render does not include it.
+func findRestServiceAccount(resources []*unstructured.Unstructured) string {
 	for _, obj := range resources {
 		if obj.GetKind() == kindServiceAccount && strings.HasSuffix(obj.GetName(), nameRestService+"-sa") {
-			restServiceAccount = obj.GetName()
-			break
+			return obj.GetName()
 		}
 	}
+	return ""
+}
+
+// setConfigMapDiscoveryIdentity writes the discovery identity of the REST
+// service account into the auth section of the flight ConfigMaps whose name
+// matches flightName.
+func setConfigMapDiscoveryIdentity(resources []*unstructured.Unstructured, namespace, restServiceAccount, flightName string) error {
 	if restServiceAccount == "" {
 		return nil
 	}
@@ -936,7 +955,7 @@ func (r *DataConnectServiceReconciler) applyResources(
 				}
 				return fmt.Errorf("creating %s %s: %w", obj.GetKind(), obj.GetName(), err)
 			}
-			log.V(1).Info("created resource", "kind", obj.GetKind(), "name", obj.GetName())
+			logResourceChange(log, obj, "created")
 			continue
 		}
 		if err != nil {
@@ -964,9 +983,20 @@ func (r *DataConnectServiceReconciler) applyResources(
 		if err := r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller"), client.ForceOwnership); err != nil { //nolint:staticcheck // client.Apply is the standard SSA approach for unstructured objects
 			return fmt.Errorf("updating %s %s: %w", obj.GetKind(), obj.GetName(), err)
 		}
-		log.V(1).Info("updated resource", "kind", obj.GetKind(), "name", obj.GetName())
+		logResourceChange(log, obj, "updated")
 	}
 	return nil
+}
+
+// logResourceChange logs a resource lifecycle change at debug verbosity,
+// naming the custom connector entry when the resource belongs to one so
+// custom connector activity stays greppable in the controller log.
+func logResourceChange(log logr.Logger, obj *unstructured.Unstructured, action string) {
+	if connector := obj.GetLabels()[labelCustomConnector]; connector != "" {
+		log.V(1).Info(action+" custom connector resource", "connector", connector, "kind", obj.GetKind(), "name", obj.GetName())
+		return
+	}
+	log.V(1).Info(action+" resource", "kind", obj.GetKind(), "name", obj.GetName())
 }
 
 func hasControllerOwner(obj *unstructured.Unstructured, uid apimachtypes.UID) bool {

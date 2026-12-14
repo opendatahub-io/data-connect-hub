@@ -468,6 +468,28 @@ pub async fn delete_flight_service(
     Ok(HttpResponse::NoContent().finish())
 }
 
+#[derive(Deserialize)]
+pub struct DeleteFlightServiceQuery {
+    pub name: String,
+    pub namespace: String,
+}
+
+pub async fn delete_flight_service_by_name(
+    service: web::Data<ApiService>,
+    query: web::Query<DeleteFlightServiceQuery>,
+) -> Result<HttpResponse, RestErrorResponse> {
+    let flights = service.meta_store.get_all_flight_services().await?;
+    if let Some(flight) = flights
+        .items
+        .into_iter()
+        .find(|flight| flight.resource.name == query.name && flight.resource.namespace == query.namespace)
+    {
+        service.meta_store.delete_flight_service(&flight.metadata.id).await?;
+        audit_data_connection_types(service.as_ref()).await?;
+    }
+    Ok(HttpResponse::NoContent().finish())
+}
+
 pub async fn patch_flight_service(
     service: web::Data<ApiService>,
     id: web::Path<String>,

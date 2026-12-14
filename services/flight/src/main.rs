@@ -6,6 +6,7 @@ use commons::utils::{TraceConfig, init_tracing_json, log_trace_exporter};
 use elasticsearch_connector::ElasticsearchConnector;
 use flight_service::flight::DataIngestionService;
 use flight_service::flight::registry::ConnectorsRegistry;
+use flight_service::flight::service::FlightDiscoveryClientConfig;
 use flight_service::utils::ServerConfig;
 use flight_service::{CommandLineArgs, configure_metrics, configure_tls, load_config, start_server};
 use kube_utils::secrets::KubeSecretStore;
@@ -139,8 +140,15 @@ async fn main() -> Result<()> {
     let auth = config.auth;
     let meta_store = Arc::new(PgMetaStore::new(config.database, global_tenant_ids).await?);
 
-    let service =
-        DataIngestionService::new(connectors_registry, meta_store, secret_store, query_options).with_audit(audit);
+    let service = DataIngestionService::new(connectors_registry, meta_store.clone(), secret_store, query_options)
+        .with_flight_discovery(meta_store)
+        .with_flight_discovery_client(FlightDiscoveryClientConfig {
+            ca_cert_path: "/etc/tls/ca/service-ca.crt".to_string(),
+            token_path: "/var/run/secrets/kubernetes.io/serviceaccount/token".to_string(),
+            timeout: std::time::Duration::from_secs(5),
+            concurrency: 8,
+        })
+        .with_audit(audit);
 
     let server_result = start_server(builder, tls_acceptor, &auth, service, addr).await;
     tracing::info!("DataConnectorHub Flight service stopped");

@@ -58,3 +58,18 @@ jobs:
         run: |
           make generate-openapi-docs
           git diff --exit-code -- docs/api/ || (echo "API documentation is out of date. Run 'make generate-openapi-docs' locally." && exit 1)
+
+  sample-container:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # Replicates the custom-connector user guide (copy skeleton, switch to
+      # git dependencies, derive the Containerfile from
+      # services/flight/Containerfile, build the image) so the documented
+      # transformation cannot drift from the maintained flight Containerfile.
+      - name: Build sample connector image
+        run: make container-sample

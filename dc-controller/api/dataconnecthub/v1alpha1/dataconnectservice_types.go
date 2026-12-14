@@ -203,6 +203,112 @@ type Audit struct {
 	LogQueries *bool `json:"logQueries,omitempty"`
 }
 
+// CustomConnectionType describes the connection type registered for a custom
+// connector so users can create connections against it.
+type CustomConnectionType struct {
+	// name is the connection type name visible to users. Defaults to the
+	// connector entry name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	Name string `json:"name,omitempty"`
+
+	// label is the display label rendered by the UI instead of name
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`\S`
+	// +optional
+	Label *string `json:"label,omitempty"`
+
+	// provider identifies the backing data provider. It must match the
+	// provider string the connector implementation reports during Flight
+	// discovery. Defaults to the connector entry name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	Provider string `json:"provider,omitempty"`
+
+	// description is an optional human-readable description
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Description *string `json:"description,omitempty"`
+
+	// credentialsFields defines the fields required to configure credentials
+	// for this connection type
+	// +optional
+	CredentialsFields []CredentialsField `json:"credentialsFields,omitempty"`
+
+	// tags are optional free-form labels for categorising the connection type
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:items:Pattern=`\S`
+	// +optional
+	Tags []string `json:"tags,omitempty"`
+}
+
+// CustomConnectorServiceConfig configures the deployment of a custom
+// connector. Unlike ServiceOverrides it does not allow arbitrary pod spec
+// injection (env, volumes): the custom connector runs the standard Flight
+// service pod shape, and inlining those schemas here would push the CRD past
+// the size the API server accepts.
+type CustomConnectorServiceConfig struct {
+	// replicas overrides the number of pods
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:default=1
+	// +optional
+	Replicas *int32 `json:"replicas,omitempty"`
+
+	// resources overrides the container resource requirements
+	// +optional
+	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
+
+	// imagePullPolicy overrides the container's image pull policy
+	// +kubebuilder:validation:Enum=Always;IfNotPresent;Never
+	// +optional
+	ImagePullPolicy *corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
+
+	// connectors configures individual data connectors compiled into the
+	// image. Use it to disable built-in connectors when the image is based
+	// on the standard Flight service image.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Connectors []ConnectorConfig `json:"connectors,omitempty"`
+}
+
+// CustomConnector deploys an additional Flight service built outside the DCH
+// release. The image must embed a Flight server (built on the flight-service
+// library with default features disabled) that serves the custom connector.
+// The controller renders the standard Flight service manifests under the
+// instance name <DataConnectService name>-<name>, registers the deployment
+// with the REST service, and creates an InitDataConnectionType for the
+// connection type so users can create connections against the connector.
+type CustomConnector struct {
+	// name identifies the connector instance. It is embedded in the names of
+	// the deployed resources (<DataConnectService name>-<name>) and defaults
+	// the connection type name and provider.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// image is the container image for the custom Flight service deployment
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1000
+	Image string `json:"image"`
+
+	// connectionType describes the connection type registered for this
+	// connector. When omitted, no connection type is created; the connector
+	// is only usable if a matching connection type already exists.
+	// +optional
+	ConnectionType *CustomConnectionType `json:"connectionType,omitempty"`
+
+	// serviceConfig configures the custom connector deployment
+	// +optional
+	ServiceConfig *CustomConnectorServiceConfig `json:"serviceConfig,omitempty"`
+}
+
 // DataConnectServiceSpec defines the desired state of DataConnectService
 type DataConnectServiceSpec struct {
 	// restService configures the REST API deployment
@@ -212,6 +318,16 @@ type DataConnectServiceSpec struct {
 	// flightService configures the Flight gRPC API deployment or deployments.
 	// +optional
 	FlightService *FlightServiceConfig `json:"flightService,omitempty"`
+
+	// customConnectors deploys additional Flight services that serve
+	// connectors built outside the DCH release (Bring Your Own Connector).
+	// Each entry renders its own Flight deployment, is registered with the
+	// REST service, and gets a connection type created from
+	// connectionType (when set).
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	CustomConnectors []CustomConnector `json:"customConnectors,omitempty"`
 
 	// tokenReviewAudiences sets the audiences for Kubernetes TokenReview
 	// authentication on both the flight service and the kube-rbac-proxy
