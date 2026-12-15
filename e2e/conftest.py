@@ -100,7 +100,7 @@ def jaeger_query_url() -> str | None:
 
 @pytest.fixture(scope="session")
 def audit_enabled() -> bool:
-    return os.environ.get("DCH_AUDIT_ENABLED", "false").lower() in ("true", "1", "yes")
+    return os.environ.get("DCH_AUDIT_ENABLED", "true").lower() in ("true", "1", "yes")
 
 
 @pytest.fixture(scope="session")

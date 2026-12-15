@@ -188,8 +188,9 @@ type Trace struct {
 type Audit struct {
 	// enabled turns on audit logging (who accessed what, and whether it
 	// succeeded or failed) in the REST and Flight service logs.
+	// Audit logging is on by default; set to false to turn it off.
 	// Sets AUDIT_ENABLED on the rest-server and flight-server containers.
-	// +kubebuilder:default=false
+	// +kubebuilder:default=true
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
@@ -235,7 +236,7 @@ type DataConnectServiceSpec struct {
 	Trace *Trace `json:"trace,omitempty"`
 
 	// audit configures audit logging for the services.
-	// Audit logging is disabled by default.
+	// Audit logging is enabled by default.
 	// +optional
 	Audit *Audit `json:"audit,omitempty"`
 }

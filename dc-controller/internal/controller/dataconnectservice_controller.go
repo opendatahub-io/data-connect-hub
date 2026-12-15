@@ -316,7 +316,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	if err != nil {
 		if cr.DeletionTimestamp.IsZero() {
 			cfg := r.readPlatformConfig(ctx, cr.Namespace)
-			return r.rejectApplication(ctx, req, &cfg, "ApplicationSelectionFailed", err.Error())
+			return r.rejectApplication(ctx, req, &cfg, cr.Generation, "ApplicationSelectionFailed", err.Error())
 		}
 		return ctrl.Result{}, err
 	}
@@ -332,7 +332,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	// namespace constraint.
 	platCfg := r.readPlatformConfig(ctx, cr.Namespace)
 	if selection.Namespace != "" && cr.Namespace != selection.Namespace {
-		return r.rejectApplication(ctx, req, &platCfg, "UnsupportedNamespace",
+		return r.rejectApplication(ctx, req, &platCfg, cr.Generation, "UnsupportedNamespace",
 			fmt.Sprintf("DataConnectService must be created in the platform-configured namespace %q", selection.Namespace))
 	}
 	if !selected {
@@ -340,7 +340,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		if selection.Service != nil {
 			message += fmt.Sprintf("; active instance is %s/%s", selection.Service.Namespace, selection.Service.Name)
 		}
-		return r.rejectApplication(ctx, req, &platCfg, "MultipleInstancesNotSupported", message)
+		return r.rejectApplication(ctx, req, &platCfg, cr.Generation, "MultipleInstancesNotSupported", message)
 	}
 
 	// Ensure finalizer is present
@@ -355,7 +355,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		return ctrl.Result{}, err
 	}
 	if !claimed {
-		return r.rejectApplication(ctx, req, &platCfg, "MultipleInstancesNotSupported", "Another DataConnectService holds the cluster singleton claim")
+		return r.rejectApplication(ctx, req, &platCfg, cr.Generation, "MultipleInstancesNotSupported", "Another DataConnectService holds the cluster singleton claim")
 	}
 
 	log.Info("reconciling DataConnectService", "name", cr.Name, "namespace", cr.Namespace)
@@ -368,7 +368,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	// Phase 1: Validate database secret exists
 	if err := r.validateDatabaseSecret(ctx, cr.Namespace); err != nil {
 		log.Error(err, "database secret validation failed")
-		return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "DatabaseSecretMissing", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "DatabaseSecretMissing", err.Error())
 			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionFalse, "DatabaseSecretMissing",
@@ -382,7 +382,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	globalNamespaces, err := labeledGlobalNamespaces(ctx, r, r.GlobalNamespaceConfig)
 	if err != nil {
 		log.Error(err, "failed to resolve global namespaces")
-		return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "GlobalNamespaceError", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "GlobalNamespaceError", err.Error())
 			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionFalse, "GlobalNamespaceError", "Failed to resolve global namespaces")
@@ -395,7 +395,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 			log.Info("Gateway API CRDs not installed, skipping HTTPRoute creation")
 		} else {
 			log.Error(err, "failed to reconcile manifests")
-			return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+			return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 				r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "ManifestError", err.Error())
 				r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "ManifestError", err.Error())
 				r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionFalse, "ManifestError", "Failed to apply manifests")
@@ -409,7 +409,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	pendingDeployments, failedDeployments, err := r.pendingDeployments(ctx, &cr)
 	if err != nil {
 		log.Error(err, "failed to check deployment readiness")
-		return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setGlobalTenants(cr, globalNamespaces)
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "DeploymentCheckError", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "DeploymentCheckError", err.Error())
@@ -425,7 +425,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		if degraded {
 			phase = "Error"
 		}
-		result, err := r.updateStatus(ctx, req, &platCfg, phase, func(cr *dchv1alpha1.DataConnectService) {
+		result, err := r.updateStatus(ctx, req, &platCfg, phase, cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setGlobalTenants(cr, globalNamespaces)
 			gatewayErr = r.gatewayStatus(ctx, cr, &platCfg)
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "WaitingForDeployments", msg)
@@ -450,7 +450,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	// Phase 5: Register flight service instances
 	if err := r.registerFlightService(ctx, &cr); err != nil {
 		log.Error(err, "failed to register flight service")
-		return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setGlobalTenants(cr, globalNamespaces)
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "FlightRegistrationError", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "FlightRegistrationError", err.Error())
@@ -460,7 +460,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 
 	// All ready
 	var gatewayErr error
-	result, err := r.updateStatus(ctx, req, &platCfg, "Ready", func(cr *dchv1alpha1.DataConnectService) {
+	result, err := r.updateStatus(ctx, req, &platCfg, "Ready", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 		r.setGlobalTenants(cr, globalNamespaces)
 		gatewayErr = r.gatewayStatus(ctx, cr, &platCfg)
 		r.setCondition(cr, conditionTypeReady, metav1.ConditionTrue, "Ready", "All resources reconciled and ready")
@@ -528,20 +528,28 @@ func (r *DataConnectServiceReconciler) finalizeApplication(ctx context.Context, 
 }
 
 func (r *DataConnectServiceReconciler) rejectApplication(
-	ctx context.Context, req ctrl.Request, cfg *platformConfig, reason, message string,
+	ctx context.Context, req ctrl.Request, cfg *platformConfig, observedGeneration int64, reason, message string,
 ) (ctrl.Result, error) {
-	return r.updateStatus(ctx, req, cfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+	return r.updateStatus(ctx, req, cfg, "Error", observedGeneration, func(cr *dchv1alpha1.DataConnectService) {
 		r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, reason, message)
 		r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionFalse, reason, message)
 		r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, reason, message)
 	})
 }
 
+// updateStatus writes the status built from the reconcile of the generation
+// passed as observedGeneration. The object is re-read for the write, and that
+// read may already carry a newer generation than the snapshot the reconcile
+// materialized; observedGeneration must never claim a spec the deployed
+// resources were not reconciled from, so the in-memory copy is pinned to the
+// reconciled generation for the status and its conditions. The stored
+// metadata is not affected by a status subresource update.
 func (r *DataConnectServiceReconciler) updateStatus(
 	ctx context.Context,
 	req ctrl.Request,
 	platCfg *platformConfig,
 	phase string,
+	observedGeneration int64,
 	mutate func(*dchv1alpha1.DataConnectService),
 ) (ctrl.Result, error) {
 	var cr dchv1alpha1.DataConnectService
@@ -549,8 +557,10 @@ func (r *DataConnectServiceReconciler) updateStatus(
 		return ctrl.Result{}, err
 	}
 
+	cr.Generation = observedGeneration
+
 	cr.Status.Phase = phase
-	cr.Status.ObservedGeneration = cr.Generation
+	cr.Status.ObservedGeneration = observedGeneration
 	cr.Status.Distribution = platCfg.Distribution
 	mutate(&cr)
 	// Final checks (for example gateway HTTP/2 support) can override Ready.
