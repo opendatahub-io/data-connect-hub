@@ -11,34 +11,45 @@ from data_connect_hub import (
 )
 
 
-def _make_client(gateway_endpoint: str, *, token: str, tenant_id: str, insecure: bool) -> DataConnectClient:
+def _make_client(
+    gateway_endpoint: str, *, token: str, tenant_id: str, insecure: bool, ca_cert: str | None
+) -> DataConnectClient:
     return DataConnectClient(
         gateway_endpoint,
         token=token,
         tenant_id=tenant_id,
         insecure=insecure,
+        ca_cert=ca_cert,
         max_retries=0,
         rest_timeout=10.0,
     )
 
 
 class TestRestAuth:
-    def test_no_token_returns_401(self, gateway_endpoint: str, tenant_id: str, insecure: bool) -> None:
-        client = _make_client(gateway_endpoint, token="", tenant_id=tenant_id, insecure=insecure)
+    def test_no_token_returns_401(
+        self, gateway_endpoint: str, tenant_id: str, insecure: bool, ca_cert: str | None
+    ) -> None:
+        client = _make_client(gateway_endpoint, token="", tenant_id=tenant_id, insecure=insecure, ca_cert=ca_cert)
         with pytest.raises(DCHAuthenticationError):
             client.list_connections()
 
-    def test_invalid_token_returns_401(self, gateway_endpoint: str, tenant_id: str, insecure: bool) -> None:
-        client = _make_client(gateway_endpoint, token="invalid-token", tenant_id=tenant_id, insecure=insecure)
+    def test_invalid_token_returns_401(
+        self, gateway_endpoint: str, tenant_id: str, insecure: bool, ca_cert: str | None
+    ) -> None:
+        client = _make_client(
+            gateway_endpoint, token="invalid-token", tenant_id=tenant_id, insecure=insecure, ca_cert=ca_cert
+        )
         with pytest.raises(DCHAuthenticationError):
             client.list_connections()
 
     def test_denied_user_returns_403(
-        self, gateway_endpoint: str, persona_denied_auth_token: str, tenant_id: str, insecure: bool
+        self, gateway_endpoint: str, persona_denied_auth_token: str, tenant_id: str, insecure: bool, ca_cert: str | None
     ) -> None:
         if not persona_denied_auth_token:
             pytest.skip("DCH_PERSONA_DENIED_AUTH_TOKEN not set")
-        client = _make_client(gateway_endpoint, token=persona_denied_auth_token, tenant_id=tenant_id, insecure=insecure)
+        client = _make_client(
+            gateway_endpoint, token=persona_denied_auth_token, tenant_id=tenant_id, insecure=insecure, ca_cert=ca_cert
+        )
         with pytest.raises(DCHForbiddenError):
             client.list_connections()
 

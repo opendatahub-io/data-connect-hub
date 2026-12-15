@@ -23,12 +23,15 @@ def metrics_body(
     auth_token: str,
     tenant_id: str,
     insecure: bool,
+    ca_cert: str | None,
     metrics_from_pod: Callable[[str], str] | None,
 ) -> str:
     if not flight_metrics_url and metrics_from_pod is None:
         pytest.skip("DCH_FLIGHT_METRICS_URL not set")
 
-    client = DataConnectClient(gateway_endpoint, token=auth_token, tenant_id=tenant_id, insecure=insecure)
+    client = DataConnectClient(
+        gateway_endpoint, token=auth_token, tenant_id=tenant_id, insecure=insecure, ca_cert=ca_cert
+    )
     client.server_info()
 
     if metrics_from_pod is not None:

@@ -93,6 +93,7 @@ def flight_traces(
     auth_token: str,
     tenant_id: str,
     insecure: bool,
+    ca_cert: str | None,
     jaeger_query_url: str | None,
 ) -> list[dict]:
     if not jaeger_query_url:
@@ -103,6 +104,7 @@ def flight_traces(
         token=auth_token,
         tenant_id=tenant_id,
         insecure=insecure,
+        ca_cert=ca_cert,
     )
     try:
         client.server_info()
