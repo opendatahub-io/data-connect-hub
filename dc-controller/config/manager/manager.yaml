@@ -15,7 +15,6 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: manager
-  namespace: system
   labels:
     control-plane: manager
     app.kubernetes.io/name: dc-controller

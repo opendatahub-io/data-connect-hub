@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod config;
+pub mod http;
 #[cfg(feature = "reqwest")]
 pub mod tls;
 

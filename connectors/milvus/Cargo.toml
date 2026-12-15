@@ -18,7 +18,6 @@ async-stream = { workspace = true }
 moka = { workspace = true, features = ["future"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-url = { workspace = true }
 reqwest = { workspace = true }
 tracing = { workspace = true }
 

@@ -16,7 +16,104 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-const kindDeployment = "Deployment"
+const (
+	controllerNamespace = "dc-controller-system"
+	defaultOverlay      = "default"
+	openshiftOverlay    = "overlays/openshift"
+	kindDeployment      = "Deployment"
+)
+
+func TestControllerManifestNamespaces(t *testing.T) {
+	_, filename, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("could not locate manifest test")
+	}
+	controllerRoot := filepath.Clean(filepath.Join(filepath.Dir(filename), "..", ".."))
+	clusterScopedKinds := map[string]bool{
+		"ClusterRole":              true,
+		"ClusterRoleBinding":       true,
+		"CustomResourceDefinition": true,
+		"Namespace":                true,
+	}
+
+	for _, overlay := range []string{defaultOverlay, openshiftOverlay} {
+		t.Run(overlay, func(t *testing.T) {
+			kustomizer := krusty.MakeKustomizer(krusty.MakeDefaultOptions())
+			resMap, err := kustomizer.Run(filesys.MakeFsOnDisk(), filepath.Join(controllerRoot, "config", overlay))
+			if err != nil {
+				t.Fatalf("rendering controller manifests: %v", err)
+			}
+
+			found := map[string]bool{}
+			for _, res := range resMap.Resources() {
+				kind, name, namespace := res.GetKind(), res.GetName(), res.GetNamespace()
+				key := kind + "/" + name
+				found[key] = true
+				if clusterScopedKinds[kind] {
+					if namespace != "" {
+						t.Errorf("cluster-scoped %s has namespace %q", key, namespace)
+					}
+				} else if namespace != controllerNamespace {
+					t.Errorf("namespaced %s has namespace %q, want %q", key, namespace, controllerNamespace)
+				}
+
+				if kind != "RoleBinding" && kind != "ClusterRoleBinding" {
+					continue
+				}
+				rendered, err := res.AsYAML()
+				if err != nil {
+					t.Fatalf("serializing %s: %v", key, err)
+				}
+				var binding struct {
+					Subjects []struct {
+						Kind      string `yaml:"kind"`
+						Name      string `yaml:"name"`
+						Namespace string `yaml:"namespace"`
+					} `yaml:"subjects"`
+				}
+				if err := yaml.Unmarshal(rendered, &binding); err != nil {
+					t.Fatalf("parsing %s: %v", key, err)
+				}
+				for _, subject := range binding.Subjects {
+					if subject.Kind != "ServiceAccount" {
+						continue
+					}
+					if subject.Name != "dc-controller-manager" || subject.Namespace != controllerNamespace {
+						t.Errorf(
+							"%s ServiceAccount subject = %s/%s, want %s/dc-controller-manager",
+							key, subject.Namespace, subject.Name, controllerNamespace,
+						)
+					}
+				}
+			}
+
+			for _, key := range []string{
+				"Namespace/dc-controller-system",
+				"Deployment/dc-controller-manager",
+				"Service/dc-controller-metrics-service",
+				"RoleBinding/dc-controller-leader-election-rolebinding",
+				"ClusterRoleBinding/dc-controller-manager-rolebinding",
+				"ClusterRoleBinding/dc-controller-metrics-auth-rolebinding",
+			} {
+				if !found[key] {
+					t.Errorf("rendered manifests do not contain %s", key)
+				}
+			}
+			if overlay == openshiftOverlay {
+				for _, key := range []string{
+					"ConfigMap/dc-controller-service-ca",
+					"ServiceMonitor/metrics-monitor",
+					"ClusterRole/tls-profile-reader",
+					"ClusterRoleBinding/tls-profile-reader",
+				} {
+					if !found[key] {
+						t.Errorf("OpenShift overlay does not contain %s", key)
+					}
+				}
+			}
+		})
+	}
+}
 
 func TestControllerRunsAsNonRoot(t *testing.T) {
 	_, filename, _, ok := runtime.Caller(0)
@@ -24,7 +121,7 @@ func TestControllerRunsAsNonRoot(t *testing.T) {
 		t.Fatal("could not locate manifest test")
 	}
 	controllerRoot := filepath.Clean(filepath.Join(filepath.Dir(filename), "..", ".."))
-	for _, overlay := range []string{"default", "overlays/openshift", "overlays/xks"} {
+	for _, overlay := range []string{defaultOverlay, openshiftOverlay, "overlays/xks"} {
 		t.Run(overlay, func(t *testing.T) {
 			kustomizer := krusty.MakeKustomizer(krusty.MakeDefaultOptions())
 			resMap, err := kustomizer.Run(filesys.MakeFsOnDisk(), filepath.Join(controllerRoot, "config", overlay))
@@ -69,7 +166,7 @@ func TestControllerMemoryLimit(t *testing.T) {
 		t.Fatal("could not locate manifest test")
 	}
 	controllerRoot := filepath.Clean(filepath.Join(filepath.Dir(filename), "..", ".."))
-	for _, overlay := range []string{"default", "overlays/openshift", "overlays/xks"} {
+	for _, overlay := range []string{defaultOverlay, openshiftOverlay, "overlays/xks"} {
 		t.Run(overlay, func(t *testing.T) {
 			kustomizer := krusty.MakeKustomizer(krusty.MakeDefaultOptions())
 			resMap, err := kustomizer.Run(filesys.MakeFsOnDisk(), filepath.Join(controllerRoot, "config", overlay))

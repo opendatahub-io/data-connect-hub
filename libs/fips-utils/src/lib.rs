@@ -1,6 +1,7 @@
 //! Shared FIPS policy and OpenSSL-backed Rustls provider initialization.
 
 pub mod hash;
+pub mod keyex;
 
 use anyhow::Result;
 
@@ -15,34 +16,6 @@ fn load_default_openssl_config() -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Preference order for the approved curves. rustls speculates a key share
-/// for the first group only, so this decides what every ClientHello carries:
-/// P-256 is the one every peer supports and the cheapest to generate, and
-/// leading with it avoids a HelloRetryRequest against servers that prefer it.
-fn fips_kx_group_rank(group: rustls::NamedGroup) -> Option<u8> {
-    match group {
-        rustls::NamedGroup::secp256r1 => Some(0),
-        rustls::NamedGroup::secp384r1 => Some(1),
-        rustls::NamedGroup::secp521r1 => Some(2),
-        _ => None,
-    }
-}
-
-/// Drops key exchange groups that are not FIPS approved, X25519 among them,
-/// and orders what remains by preference.
-///
-/// The selection is by group identity rather than by `group.fips()`, which
-/// reports whether the OpenSSL context can supply the curve at all: off a
-/// FIPS host that answers true for X25519 too.
-fn retain_fips_kx_groups(provider: &mut rustls::crypto::CryptoProvider) {
-    provider
-        .kx_groups
-        .retain(|group| fips_kx_group_rank(group.name()).is_some());
-    provider
-        .kx_groups
-        .sort_by_key(|group| fips_kx_group_rank(group.name()).unwrap_or(u8::MAX));
 }
 
 /// Key exchange groups are restricted to the NIST curves first. `rustls`
@@ -126,13 +99,12 @@ pub fn install_crypto_provider() -> Result<CryptoStatus> {
 
     load_default_openssl_config()?;
 
-    let mut provider = rustls_ossl::try_default_provider()
-        .map_err(|e| anyhow::anyhow!("the OpenSSL crypto provider is unusable: {e}"))?;
+    let mut provider = rustls_ossl::default_provider();
+    provider.kx_groups = keyex::supported_fips_kx_groups();
 
-    retain_fips_kx_groups(&mut provider);
     let kx_groups: Vec<_> = provider.kx_groups.iter().map(|group| group.name()).collect();
-    // try_default_provider vouches for what the OpenSSL context supplied;
-    // this guards what the policy applied here leaves behind. Every FIPS flag
+    // default_provider reflects what the OpenSSL context supplied; this
+    // guards what the policy applied here leaves behind. Every FIPS flag
     // below is an `all()`, which is true over an empty list, so a provider
     // filtered down to nothing would report flawless compliance while being
     // unable to complete a handshake.
