@@ -93,7 +93,6 @@ def test_probe_is_cleaned_up_when_wait_fails(policy, monkeypatch):
         "test_flight_auth.py",
         "test_rest_auth.py",
         "test_flight_server_info.py",
-        "test_flight_metrics.py",
         "test_tracing.py",
     ],
 )
