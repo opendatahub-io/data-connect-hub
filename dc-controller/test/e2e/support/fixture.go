@@ -59,6 +59,8 @@ const (
 	managerDeployment    = "dc-controller-manager"
 	serviceCAConfigMap   = "dch-rest-service-ca"
 	serviceCAPath        = "/var/run/secrets/openshift-service-ca"
+
+	envFromAuditOverrideName = "dch-e2e-envfrom-audit-override"
 )
 
 // E2EFixture provisions and owns the shared Kubernetes resources for the E2E suite.
