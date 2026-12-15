@@ -102,8 +102,10 @@ fn map_sqlx_error(e: sqlx::Error) -> MetaStoreError {
 
 impl PgMetaStore {
     pub async fn new(config: DatabaseConfig, global_tenant_ids: Vec<String>) -> Result<Self, MetaStoreError> {
-        let mut options = PgConnectOptions::from_str(config.url.expose()).map_err(|e| {
-            error!("invalid database URL: {e}");
+        let mut options = PgConnectOptions::from_str(config.url.expose()).map_err(|_| {
+            // Driver parsing errors can echo connection-string values. Do not
+            // log the error or the URL, even when configuration is invalid.
+            error!("invalid database URL");
             MetaStoreError::Connection("invalid database URL".to_string())
         })?;
 
@@ -1224,6 +1226,47 @@ impl FlightDiscoveryStore for PgMetaStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_invalid_database_url_does_not_log_credentials() {
+        use tracing::instrument::WithSubscriber;
+
+        let captured = CaptureWriter::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        // SQLx includes the invalid sslmode value in its parsing error. A
+        // misplaced credential must not be echoed into service or test logs.
+        let config = DatabaseConfig {
+            url: DatabaseUrl::from("postgresql://user@localhost/db?sslmode=dummy-credential-sentinel"),
+        };
+        let result = PgMetaStore::new(config, vec![]).with_subscriber(subscriber).await;
+        assert!(matches!(result, Err(MetaStoreError::Connection(_))));
+
+        let output = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("invalid database URL"));
+        assert!(
+            !output.contains("dummy-credential-sentinel"),
+            "database URL parsing leaked a credential"
+        );
+    }
 
     #[test]
     fn test_database_config_deserialize_json() {
