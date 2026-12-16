@@ -34,20 +34,25 @@ impl FlightConnector for SampleConnector {
     async fn get_reader(
         &self,
         data_connection: &DataConnectionResource,
-        _credentials_resolver: &dyn CredentialsResolver,
+        credentials_resolver: &dyn CredentialsResolver,
     ) -> Result<Arc<dyn DataReader>, ConnectorError> {
-        // The sample needs no credentials. A real connector resolves them
-        // from the Kubernetes Secret attached to the connection, e.g.:
-        //
-        //     let credentials = credentials_resolver.resolve(data_connection).await?;
-        //     let dsn = credentials.get("URI").ok_or_else(|| {
-        //         ConnectorError::ConnectionError("'URI' credential is required".to_string())
-        //     })?;
-        tracing::info!(
-            connection.id = %data_connection.metadata.id,
-            connection.name = %data_connection.resource.name,
-            "Creating sample connector reader"
-        );
+        // The sample resolves credentials the way a real connector would but
+        // does not connect anywhere; it logs only the URI's length, never its
+        // value.
+        let credentials = credentials_resolver.resolve(data_connection).await?;
+        match credentials.get("URI") {
+            Some(uri) => tracing::info!(
+                connection.id = %data_connection.metadata.id,
+                connection.name = %data_connection.resource.name,
+                uri_length = uri.len(),
+                "URI credential found in connection credentials; value not logged"
+            ),
+            None => tracing::info!(
+                connection.id = %data_connection.metadata.id,
+                connection.name = %data_connection.resource.name,
+                "URI credential not found in connection credentials"
+            ),
+        }
         Ok(Arc::new(SampleReader::new(data_connection.resource.name.clone())))
     }
 }
@@ -137,12 +142,87 @@ impl DataReader for SampleReader {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use commons::api::ResourceMetadata;
+    use commons::api::connections::{CredentialsRef, DataConnection, DataConnectionStatus};
     use futures::StreamExt;
 
     use super::*;
 
     fn reader() -> SampleReader {
         SampleReader::new("my-connection".to_string())
+    }
+
+    struct StaticResolver {
+        credentials: HashMap<String, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialsResolver for StaticResolver {
+        async fn resolve(
+            &self,
+            _connection: &DataConnectionResource,
+        ) -> Result<HashMap<String, String>, ConnectorError> {
+            Ok(self.credentials.clone())
+        }
+    }
+
+    fn resolver_with(pairs: &[(&str, &str)]) -> StaticResolver {
+        StaticResolver {
+            credentials: pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
+        }
+    }
+
+    fn connection_resource() -> DataConnectionResource {
+        DataConnectionResource {
+            metadata: ResourceMetadata {
+                id: "conn-1".to_string(),
+                tenant_id: Some("tenant-1".to_string()),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            resource: DataConnection {
+                name: "my-connection".to_string(),
+                description: None,
+                data_connection_type_id: "type-1".to_string(),
+                format: DataFormat::Tabular,
+                credentials_ref: CredentialsRef {
+                    secret: "my-secret".to_string(),
+                },
+                properties: HashMap::new(),
+            },
+            status: DataConnectionStatus::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_reader_serves_the_connection_when_uri_is_present() {
+        let resolver = resolver_with(&[("URI", "sample://user@sample-host:1234/db")]);
+
+        let reader = SampleConnector
+            .get_reader(&connection_resource(), &resolver)
+            .await
+            .unwrap();
+
+        assert_eq!(reader.provider(), PROVIDER);
+        let tables = reader.list_tables(None, false).await.unwrap();
+        assert_eq!(tables[0].catalog, "my-connection");
+    }
+
+    #[tokio::test]
+    async fn get_reader_serves_the_connection_when_uri_is_absent() {
+        let resolver = resolver_with(&[]);
+
+        let reader = SampleConnector
+            .get_reader(&connection_resource(), &resolver)
+            .await
+            .unwrap();
+
+        assert_eq!(reader.provider(), PROVIDER);
     }
 
     #[tokio::test]
