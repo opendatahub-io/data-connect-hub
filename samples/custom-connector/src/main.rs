@@ -18,9 +18,7 @@ fn build_connectors_registry(audit: AuditConfig) -> ConnectorsRegistry {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("Failed to install rustls CryptoProvider");
+    let crypto_status = fips_utils::install_crypto_provider()?;
 
     let args = CommandLineArgs::parse();
     let config = load_config(args.config, args.secret_config)?;
@@ -29,6 +27,7 @@ async fn main() -> Result<()> {
     let trace = TraceConfig::from_env();
     let audit = AuditConfig::from_env();
     let tracer_provider = commons::utils::init_tracing_json("custom-connector", args.json_logs, &trace)?;
+    crypto_status.log();
 
     tracing::info!("Starting custom connector Flight service");
     tracing::info!(

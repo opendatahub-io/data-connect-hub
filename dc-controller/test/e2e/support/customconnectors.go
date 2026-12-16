@@ -104,6 +104,7 @@ func (e *E2EFixture) RunSampleCustomConnector(image string) {
 	e.addCustomConnectorEntries(entry)
 
 	e.assertCustomConnectorDeployment(customConnectorEntry, image)
+	e.assertSampleConnectorCryptoBootstrapped(customConnectorEntry)
 	e.assertSampleCustomConnectorConfig(customConnectorEntry)
 	e.waitForSampleCustomConnectorIDCTCompleted(customConnectorEntry)
 	e.assertCustomConnectorRegistered(customConnectorEntry)
@@ -476,6 +477,23 @@ func (e *E2EFixture) assertCustomConnectorDeployment(entryName, image string) {
 	Expect(deployment.Spec.Template.Spec.Containers[0].Image).To(Equal(image))
 	Expect(deployment.Spec.Template.Spec.Containers[0].Name).To(Equal("flight-server"))
 	Expect(deployment.Labels).To(HaveKeyWithValue(labelCustomConnectorKey, entryName))
+}
+
+// assertSampleConnectorCryptoBootstrapped verifies the deployed sample image
+// installs the OpenSSL-backed rustls provider. The sample image is built from
+// the container-sample derivation (path dependencies rewritten to git), so
+// this proves end to end that the derived binary bootstraps the same FIPS
+// crypto provider as the default flight service: the startup log records the
+// provider the process installed.
+func (e *E2EFixture) assertSampleConnectorCryptoBootstrapped(entryName string) {
+	By("verifying the sample flight service bootstraps the OpenSSL-backed crypto provider")
+	deployment := "deployment/dch-" + customConnectorInstanceName(entryName)
+	Eventually(func(g Gomega) {
+		cmd := exec.Command("kubectl", "logs", deployment, "-n", applicationNamespace, "--tail=200")
+		logs, err := utils.Run(cmd)
+		g.Expect(err).NotTo(HaveOccurred(), "failed to fetch the sample flight service logs")
+		g.Expect(logs).To(ContainSubstring("installed OpenSSL-backed rustls crypto provider"))
+	}, 2*time.Minute, 5*time.Second).Should(Succeed())
 }
 
 // deploymentReady reports whether the deployment's ready replicas match its

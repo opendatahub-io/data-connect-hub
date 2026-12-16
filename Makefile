@@ -254,6 +254,12 @@ doc:
 audit:
 	cargo audit
 	cargo deny check
+	# The sample is a standalone workspace with its own lock; advisories are
+	# not re-checked because its graph is a subset of the root workspace's
+	# (scanned above) and the shared ignore list would trip
+	# unused-ignored-advisory. bans+sources enforce the FIPS crypto-crate
+	# boundary and the git-source allowlist for it.
+	cargo deny --manifest-path samples/custom-connector/Cargo.toml check bans licenses sources
 
 check-dco:
 	@bash hack/check-dco.sh
@@ -343,6 +349,7 @@ container-sample: | require-container-engine
 		-e 's|name = "custom-connector"|name = "sample-flight-service"|' \
 		-e 's|{ path = "../../libs/commons" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
 		-e 's|{ path = "../../services/flight", default-features = false }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git", default-features = false }|' \
+		-e 's|{ path = "../../libs/fips-utils" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
 		-e 's|{ path = "../../libs/kube-utils" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
 		-e 's|{ path = "../../libs/pg-meta-store" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
 		"$(SAMPLE_BUILD_DIR)/Cargo.toml"

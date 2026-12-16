@@ -84,3 +84,9 @@ jobs:
 
       - name: Run cargo deny
         run: cargo deny check
+
+      - name: Run cargo deny on the custom-connector sample
+        # bans+sources only: the sample's advisory graph is a subset of the
+        # root workspace's and the shared ignore list would trip
+        # unused-ignored-advisory.
+        run: cargo deny --manifest-path samples/custom-connector/Cargo.toml check bans licenses sources

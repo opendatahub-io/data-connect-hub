@@ -311,7 +311,9 @@ mod tests {
                 data_connection_type_id: "type-1".to_string(),
                 format: DataFormat::Tabular,
                 credentials_ref: CredentialsRef {
-                    secret: "my-secret".to_string(),
+                    // The name of a fake Kubernetes Secret object in a test
+                    // fixture, not a credential value.
+                    secret: "my-secret".to_string(), // nosemgrep: generic-hardcoded-secret
                 },
                 properties: HashMap::new(),
             },
