@@ -505,15 +505,15 @@ class TestHeaders:
             client.read("SELECT 1", "my-conn")
         assert sorted(call_options.call_args.kwargs["headers"]) == [
             (b"authorization", b"Bearer tok"),
+            (b"x-custom-provider", b"sample"),
             (b"x-data-connection-id", b"my-conn"),
-            (b"x-dch-connector", b"sample"),
             (b"x-tenant-id", b"t1"),
         ]
 
     def test_custom_connector_header_sent_to_direct_flight_calls(self) -> None:
         client = FlightClient(url=_URL, token="tok", tenant_id="t1", connector="sample")
 
-        assert (b"x-dch-connector", b"sample") in client._flight_headers()
+        assert (b"x-custom-provider", b"sample") in client._flight_headers()
 
 
 class TestGetTables:

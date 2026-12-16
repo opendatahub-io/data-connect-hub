@@ -53,7 +53,7 @@ const (
 	// prefixes the Gateway routes to Flight services.
 	flightGRPCHealthPath  = "/grpc.health.v1.Health"
 	flightGRPCServicePath = "/arrow.flight.protocol.FlightService"
-	connectorRouteHeader  = "x-dch-connector"
+	connectorRouteHeader  = "x-custom-provider"
 
 	// flightServicePort is the TLS port the flight Service serves.
 	flightServicePort = 8443

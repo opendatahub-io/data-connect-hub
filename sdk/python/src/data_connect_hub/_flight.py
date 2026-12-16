@@ -310,7 +310,7 @@ class FlightClient:
         else:
             headers = dict(self._static_headers)
         if self._connector:
-            headers["x-dch-connector"] = self._connector
+            headers["x-custom-provider"] = self._connector
         return headers
 
     def _flight_headers(self, connection_id: str | None = None) -> list[tuple[bytes, bytes]]:

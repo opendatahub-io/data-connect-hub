@@ -123,7 +123,7 @@ class DataConnectClient:
     tenant_id : str
         Tenant identifier sent via ``x-tenant-id`` header.
     connector : str, optional
-        Custom connector provider sent via ``x-dch-connector`` for Flight
+        Custom connector provider sent via ``x-custom-provider`` for Flight
         requests routed through the shared Gateway.
     api_base : str
         API path prefix (default ``/api/v1alpha1/data``).
