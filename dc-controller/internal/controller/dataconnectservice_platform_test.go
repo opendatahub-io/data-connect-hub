@@ -66,7 +66,7 @@ func TestDataModulePlatformVersionHandshake(t *testing.T) {
 			r := &DataConnectServiceReconciler{Client: cli}
 			key := client.ObjectKeyFromObject(service)
 			result, err := r.updateStatus(ctx, reconcile.Request{NamespacedName: key},
-				&platformConfig{PlatformVersion: targetVersion}, conditionTypeReady,
+				&platformConfig{PlatformVersion: targetVersion}, conditionTypeReady, service.Generation,
 				func(cr *dchv1alpha1.DataConnectService) {
 					// Simulate the final advisory check overriding nominal readiness.
 					r.setCondition(cr, conditionTypeReady, tc.ready, "FinalCheck", "Final readiness check")

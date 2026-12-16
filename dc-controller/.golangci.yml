@@ -11,6 +11,7 @@ linters:
     - ginkgolinter
     - goconst
     - gocyclo
+    - gosec
     - govet
     - ineffassign
     - lll
@@ -53,6 +54,9 @@ linters:
           - dupl
           - lll
         path: internal/*
+      - linters:
+          - gosec
+        path: (_test\.go|test/utils|hack/)
     paths:
       - third_party$
       - builtin$
