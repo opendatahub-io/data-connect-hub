@@ -254,10 +254,10 @@ class TestEmptyUpdateGuards:
 
 
 class TestFlightDelegation:
-    def test_custom_connector_is_passed_to_flight_client(self) -> None:
-        client = DataConnectClient("localhost", connector="sample")
+    def test_custom_provider_is_passed_to_flight_client(self) -> None:
+        client = DataConnectClient("localhost", custom_provider="sample")
 
-        assert client._flight_kwargs["connector"] == "sample"
+        assert client._flight_kwargs["custom_provider"] == "sample"
 
     @pytest.mark.parametrize("method_name", ["read", "read_batches", "read_pandas"])
     def test_query_methods_do_not_expose_parameters(self, method_name: str) -> None:

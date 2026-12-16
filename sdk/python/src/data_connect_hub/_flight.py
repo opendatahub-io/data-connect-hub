@@ -251,7 +251,7 @@ class FlightClient:
         Static Bearer token value.
     tenant_id : str
         Tenant identifier.
-    connector : str, optional
+    custom_provider : str, optional
         Custom connector provider used by the shared Gateway to route Flight
         requests to a custom connector instance.
     token_provider : Callable[[], str], optional
@@ -273,7 +273,7 @@ class FlightClient:
         token: str = "",
         tenant_id: str = "",
         *,
-        connector: str | None = None,
+        custom_provider: str | None = None,
         token_provider: Callable[[], str] | None = None,
         timeout: float | None = None,
         ca_cert: str | None = None,
@@ -286,7 +286,7 @@ class FlightClient:
             )
         self._url = url
         self._tenant_id = tenant_id
-        self._connector = connector
+        self._custom_provider = custom_provider
         self._timeout = timeout
         self._token_cache: TokenCache | None = TokenCache(token_provider) if token_provider else None
         self._insecure = insecure
@@ -309,8 +309,8 @@ class FlightClient:
             headers = build_headers(token=self._token_cache.get(), tenant_id=self._tenant_id)
         else:
             headers = dict(self._static_headers)
-        if self._connector:
-            headers["x-custom-provider"] = self._connector
+        if self._custom_provider:
+            headers["x-custom-provider"] = self._custom_provider
         return headers
 
     def _flight_headers(self, connection_id: str | None = None) -> list[tuple[bytes, bytes]]:
