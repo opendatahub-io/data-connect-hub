@@ -92,6 +92,7 @@ def flight_traces(
     gateway_endpoint: str,
     auth_token: str,
     tenant_id: str,
+    ca_cert: str | None,
     insecure: bool,
     jaeger_query_url: str | None,
 ) -> list[dict]:
@@ -102,6 +103,7 @@ def flight_traces(
         gateway_endpoint,
         token=auth_token,
         tenant_id=tenant_id,
+        ca_cert=ca_cert,
         insecure=insecure,
     )
     try:
