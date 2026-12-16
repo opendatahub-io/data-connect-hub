@@ -89,6 +89,18 @@ def unauthorized_metrics_targets(
             ],
         },
     }
+    namespace_result = subprocess.run(
+        ["kubectl", "get", "namespace", no_access_namespace, "--output=json"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    annotations = json.loads(namespace_result.stdout).get("metadata", {}).get("annotations", {})
+    if not annotations.get("openshift.io/sa.scc.uid-range"):
+        # Kind cannot verify runAsNonRoot against the image's named curl_user.
+        # OpenShift assigns an allowed numeric UID through SCC admission.
+        manifest["spec"]["securityContext"]["runAsUser"] = 1000
     # A unique name and create (not apply) avoid adopting another run's pod.
     subprocess.run(
         ["kubectl", "create", "-f", "-"],
