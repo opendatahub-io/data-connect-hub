@@ -341,6 +341,44 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			Expect(postgres["enabled"]).To(BeFalse())
 		})
 
+		It("should apply the audit env to the custom connector deployment", func() {
+			auditEnvOn := func(envName string) (string, bool) {
+				deploy := &appsv1.Deployment{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, deploy)).To(Succeed())
+				Expect(deploy.Spec.Template.Spec.Containers).NotTo(BeEmpty())
+				Expect(deploy.Spec.Template.Spec.Containers[0].Name).To(Equal(nameFlightServiceContainer))
+				for _, env := range deploy.Spec.Template.Spec.Containers[0].Env {
+					if env.Name == envName {
+						return env.Value, true
+					}
+				}
+				return "", false
+			}
+
+			reconcileUntilReady(newReconciler(nil))
+
+			value, found := auditEnvOn(envAuditEnabled)
+			Expect(found).To(BeTrue(), "expected default-on %s on the custom connector deployment", envAuditEnabled)
+			Expect(value).To(Equal("true"))
+			value, found = auditEnvOn(envAuditLogQueries)
+			Expect(found).To(BeTrue(), "expected default-off %s on the custom connector deployment", envAuditLogQueries)
+			Expect(value).To(Equal("false"))
+
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			base := cr.DeepCopy()
+			cr.Spec.Audit = &dchv1alpha1.Audit{Enabled: ptr.To(false), LogQueries: ptr.To(true)}
+			Expect(k8sClient.Patch(ctx, cr, client.MergeFrom(base))).To(Succeed())
+
+			reconcileUntilReady(newReconciler(nil))
+
+			for _, envName := range []string{envAuditEnabled, envAuditLogQueries} {
+				value, found := auditEnvOn(envName)
+				Expect(found).To(BeTrue(), "expected explicit %s on the custom connector deployment", envName)
+				Expect(value).To(Equal("false"), "unexpected %s on the custom connector deployment", envName)
+			}
+		})
+
 		It("should apply replicas overrides to the custom connector deployment", func() {
 			replicas := int32(2)
 			entry := customEntry()

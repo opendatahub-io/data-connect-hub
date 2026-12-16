@@ -12,8 +12,8 @@ use kube_utils::secrets::KubeSecretStore;
 use pg_meta_store::store::PgMetaStore;
 use std::sync::Arc;
 
-fn build_connectors_registry() -> ConnectorsRegistry {
-    ConnectorsRegistry::new().with_connector(Arc::new(SampleConnector))
+fn build_connectors_registry(audit: AuditConfig) -> ConnectorsRegistry {
+    ConnectorsRegistry::new().with_connector(Arc::new(SampleConnector::new(audit)))
 }
 
 #[tokio::main]
@@ -45,7 +45,7 @@ async fn main() -> Result<()> {
     let (builder, tls_acceptor) = configure_tls(builder, &config.tls).await?;
     configure_metrics(&config)?;
 
-    let connectors_registry = Arc::new(build_connectors_registry());
+    let connectors_registry = Arc::new(build_connectors_registry(audit));
     let secret_store = Arc::new(KubeSecretStore::try_default().await?);
     let query_options = commons::api::connector::QueryOptions {
         batch_size: config.query.batch_size,

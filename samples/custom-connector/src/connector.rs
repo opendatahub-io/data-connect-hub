@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow::array::{ArrayRef, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -8,13 +9,46 @@ use commons::api::connector::{
     CredentialsResolver, DataReader, FlightConnector, Query, QueryOptions, QueryOutput, TableInfo,
 };
 use commons::api::errors::ConnectorError;
+use commons::utils::audit::AuditConfig;
 
 const PROVIDER: &str = "sample";
 const TABLE_NAME: &str = "sample_data";
 
+/// MAX_AUDIT_QUERY_LEN bounds the query in the sample's audit records,
+/// mirroring the flight service's own bound so a large statement cannot
+/// flood the audit stream.
+const MAX_AUDIT_QUERY_LEN: usize = 4096;
+
+/// audit_query returns the query text for an audit record when query
+/// logging is enabled, truncated to MAX_AUDIT_QUERY_LEN.
+fn audit_query(audit: AuditConfig, query: &str) -> Option<String> {
+    if !audit.log_queries {
+        return None;
+    }
+    if query.chars().count() <= MAX_AUDIT_QUERY_LEN {
+        return Some(query.to_string());
+    }
+    Some(format!(
+        "{}...[truncated]",
+        query.chars().take(MAX_AUDIT_QUERY_LEN).collect::<String>()
+    ))
+}
+
 /// The factory half of a connector: given a connection (with its
 /// credentials), produce a [`DataReader`] that talks to that data source.
-pub struct SampleConnector;
+/// It carries the process audit configuration read from AUDIT_ENABLED and
+/// AUDIT_LOG_QUERIES so the sample can emit its own records with the same
+/// `audit` target the flight service uses for its RPC-level records.
+pub struct SampleConnector {
+    audit: AuditConfig,
+}
+
+impl SampleConnector {
+    /// Creates a connector that emits audit records when `audit` enables them.
+    pub fn new(audit: AuditConfig) -> Self {
+        Self { audit }
+    }
+}
 
 #[async_trait::async_trait]
 impl FlightConnector for SampleConnector {
@@ -39,6 +73,7 @@ impl FlightConnector for SampleConnector {
         // The sample resolves credentials the way a real connector would but
         // does not connect anywhere; it logs only the URI's length, never its
         // value.
+        let started = Instant::now();
         let credentials = credentials_resolver.resolve(data_connection).await?;
         match credentials.get("URI") {
             Some(uri) => tracing::info!(
@@ -53,20 +88,50 @@ impl FlightConnector for SampleConnector {
                 "URI credential not found in connection credentials"
             ),
         }
-        Ok(Arc::new(SampleReader::new(data_connection.resource.name.clone())))
+        // The flight service already audits every RPC; this connector-level
+        // record shows a custom connector emitting its own records with the
+        // same audit target and field names, gated on the same AUDIT_ENABLED
+        // flag the controller sets from spec.audit.
+        if self.audit.enabled {
+            tracing::info!(
+                target: "audit",
+                resource_id = %data_connection.metadata.id,
+                audit.tenant_id = %data_connection.metadata.tenant_id.as_deref().unwrap_or_default(),
+                audit.resource = "connection",
+                audit.action = "get_reader",
+                duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "Sample connector resolved connection credentials"
+            );
+        }
+        Ok(Arc::new(SampleReader::new(
+            data_connection.resource.name.clone(),
+            data_connection.metadata.id.clone(),
+            data_connection.metadata.tenant_id.clone().unwrap_or_default(),
+            self.audit,
+        )))
     }
 }
 
 /// The data-access half of a connector: describe queries and stream their
-/// results as Arrow `RecordBatch`es.
+/// results as Arrow `RecordBatch`es. It carries the connection's tenant and
+/// id plus the audit configuration so its records can identify what was
+/// accessed, the same way the flight service's records do.
 pub struct SampleReader {
     connection_name: String,
+    connection_id: String,
+    tenant_id: String,
+    audit: AuditConfig,
 }
 
 impl SampleReader {
     /// Creates a reader bound to one connection.
-    pub fn new(connection_name: String) -> Self {
-        Self { connection_name }
+    pub fn new(connection_name: String, connection_id: String, tenant_id: String, audit: AuditConfig) -> Self {
+        Self {
+            connection_name,
+            connection_id,
+            tenant_id,
+            audit,
+        }
     }
 
     fn table_schema() -> SchemaRef {
@@ -108,12 +173,33 @@ impl DataReader for SampleReader {
         // rows instead of collecting the whole result in memory. The
         // sample yields a single batch built from static data.
         let batch = self.record_batch(Arc::clone(&query.schema))?;
+        if self.audit.enabled {
+            tracing::info!(
+                target: "audit",
+                resource_id = %self.connection_id,
+                audit.tenant_id = %self.tenant_id,
+                audit.resource = "connection",
+                audit.action = "query",
+                audit.query = audit_query(self.audit, &query.query).as_deref(),
+                "Sample connector read data"
+            );
+        }
         tracing::debug!(rows = batch.num_rows(), "Reading sample connector data");
         Ok(Box::pin(futures::stream::iter(vec![Ok(batch)])))
     }
 
     async fn check_connection(&self) -> Result<(), ConnectorError> {
         // A real connector runs a cheap round-trip here, e.g. SELECT 1.
+        if self.audit.enabled {
+            tracing::info!(
+                target: "audit",
+                resource_id = %self.connection_id,
+                audit.tenant_id = %self.tenant_id,
+                audit.resource = "connection",
+                audit.action = "check_connection",
+                "Sample connector checked connection readiness"
+            );
+        }
         tracing::debug!("Checking sample connector connection");
         Ok(())
     }
@@ -123,6 +209,16 @@ impl DataReader for SampleReader {
         _table_name_filter: Option<&str>,
         include_schema: bool,
     ) -> Result<Vec<TableInfo>, ConnectorError> {
+        if self.audit.enabled {
+            tracing::info!(
+                target: "audit",
+                resource_id = %self.connection_id,
+                audit.tenant_id = %self.tenant_id,
+                audit.resource = "connection",
+                audit.action = "list_tables",
+                "Sample connector listed tables"
+            );
+        }
         tracing::debug!(include_schema, "Listing sample connector tables");
         let table_schema = if include_schema {
             Self::table_schema().as_ref().clone()
@@ -151,7 +247,31 @@ mod tests {
     use super::*;
 
     fn reader() -> SampleReader {
-        SampleReader::new("my-connection".to_string())
+        SampleReader::new(
+            "my-connection".to_string(),
+            "conn-1".to_string(),
+            "tenant-1".to_string(),
+            AuditConfig::default(),
+        )
+    }
+
+    fn audited_reader() -> SampleReader {
+        SampleReader::new(
+            "my-connection".to_string(),
+            "conn-1".to_string(),
+            "tenant-1".to_string(),
+            AuditConfig {
+                enabled: true,
+                log_queries: true,
+            },
+        )
+    }
+
+    fn sample_connector() -> SampleConnector {
+        SampleConnector::new(AuditConfig {
+            enabled: true,
+            log_queries: true,
+        })
     }
 
     struct StaticResolver {
@@ -203,7 +323,7 @@ mod tests {
     async fn get_reader_serves_the_connection_when_uri_is_present() {
         let resolver = resolver_with(&[("URI", "sample://user@sample-host:1234/db")]);
 
-        let reader = SampleConnector
+        let reader = sample_connector()
             .get_reader(&connection_resource(), &resolver)
             .await
             .unwrap();
@@ -217,7 +337,7 @@ mod tests {
     async fn get_reader_serves_the_connection_when_uri_is_absent() {
         let resolver = resolver_with(&[]);
 
-        let reader = SampleConnector
+        let reader = sample_connector()
             .get_reader(&connection_resource(), &resolver)
             .await
             .unwrap();
@@ -263,5 +383,51 @@ mod tests {
     #[tokio::test]
     async fn check_connection_succeeds() {
         reader().check_connection().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_records_do_not_change_reader_behavior() {
+        let reader = audited_reader();
+
+        let query = reader.schema("SELECT * FROM sample_data").await.unwrap();
+        let mut stream = reader.read_tabular(query, &QueryOptions::default()).await.unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 3);
+
+        let tables = reader.list_tables(None, true).await.unwrap();
+        assert_eq!(tables.len(), 1);
+
+        reader.check_connection().await.unwrap();
+    }
+
+    #[test]
+    fn audit_query_honors_the_log_queries_flag() {
+        let disabled = AuditConfig {
+            enabled: true,
+            log_queries: false,
+        };
+        let enabled = AuditConfig {
+            enabled: true,
+            log_queries: true,
+        };
+
+        assert_eq!(audit_query(disabled, "SELECT 1"), None);
+        assert_eq!(audit_query(enabled, "SELECT 1").as_deref(), Some("SELECT 1"));
+    }
+
+    #[test]
+    fn audit_query_truncates_long_queries() {
+        let enabled = AuditConfig {
+            enabled: true,
+            log_queries: true,
+        };
+        let query = "x".repeat(MAX_AUDIT_QUERY_LEN + 10);
+
+        let bounded = audit_query(enabled, &query).unwrap();
+
+        assert!(bounded.ends_with("...[truncated]"));
+        let kept = bounded.strip_suffix("...[truncated]").unwrap();
+        assert_eq!(kept.chars().count(), MAX_AUDIT_QUERY_LEN);
+        assert!(kept.chars().all(|c| c == 'x'));
     }
 }

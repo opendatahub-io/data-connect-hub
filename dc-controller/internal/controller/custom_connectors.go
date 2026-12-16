@@ -326,6 +326,7 @@ func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 	}
 
 	reconcileTraceEnv(filtered, cr.Spec.Trace, nameFlightServiceContainer)
+	reconcileAuditEnv(filtered, cr.Spec.Audit, nameFlightServiceContainer)
 
 	audiences := r.resolveTokenReviewAudiences(cr, platCfg)
 	if len(audiences) > 0 {
