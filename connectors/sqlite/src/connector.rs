@@ -156,8 +156,10 @@ fn monotonic_nanos(instant: Instant) -> u64 {
 }
 
 /// VM opcodes between progress-handler invocations. Each invocation is a
-/// single monotonic-clock comparison, so frequent checks stay cheap while the
-/// interrupt latency stays far below any useful budget.
+/// single monotonic-clock comparison, so frequent checks stay cheap. The
+/// check runs only between VM opcodes: a single built-in function call,
+/// such as `hex(zeroblob(N))`, runs to completion before the handler can
+/// abort it.
 const PROGRESS_HANDLER_PERIOD: c_int = 1000;
 
 /// Aborts the running statement once it exceeds the deadline encoded in the
