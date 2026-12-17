@@ -477,8 +477,11 @@ func applyFlightConnectorSettings(section map[string]any, connector dchv1alpha1.
 			continue
 		}
 		duration := setting.value.Duration
-		if duration <= 0 || duration%time.Second != 0 {
+		if duration < 0 || duration%time.Second != 0 {
 			return fmt.Errorf("connector %s %s must be a positive whole number of seconds", connector.Name, setting.field)
+		}
+		if duration == 0 && !zeroRequestTimeoutAllowed(connector.Name, setting.field) {
+			return fmt.Errorf("connector %s %s must be a positive whole number of seconds; 0s is only supported for requestTimeout on the postgres and sqlite connectors to disable the statement cap", connector.Name, setting.field)
 		}
 		section[setting.key] = int64(duration / time.Second)
 	}
@@ -508,6 +511,15 @@ func applyFlightConnectorSettings(section map[string]any, connector dchv1alpha1.
 	return nil
 }
 
+// zeroRequestTimeoutAllowed reports whether a zero requestTimeout may be
+// rendered for this connector. Only the postgres and sqlite connectors treat
+// request_timeout_secs = 0 as a disabled statement cap; for the HTTP-based
+// connectors a zero duration makes every request time out immediately, so it
+// stays rejected there and for the other timeout fields.
+func zeroRequestTimeoutAllowed(connectorName, field string) bool {
+	return field == "requestTimeout" && (connectorName == "postgres" || connectorName == "sqlite")
+}
+
 func validateRestServiceConnectorSettings(overrides *dchv1alpha1.ServiceOverrides) error {
 	if overrides == nil {
 		return nil
@@ -516,6 +528,12 @@ func validateRestServiceConnectorSettings(overrides *dchv1alpha1.ServiceOverride
 		if connector.AllowedOrigins != nil || connector.AllowAllOrigins != nil {
 			return fmt.Errorf(
 				"restService connector %s does not support URI destination policy; configure allowedOrigins or allowAllOrigins under flightService",
+				connector.Name,
+			)
+		}
+		if connector.ConnectionTimeout != nil || connector.RequestTimeout != nil || connector.ReadTimeout != nil {
+			return fmt.Errorf(
+				"restService connector %s does not support timeout settings; configure connectionTimeout, requestTimeout, or readTimeout under flightService",
 				connector.Name,
 			)
 		}
