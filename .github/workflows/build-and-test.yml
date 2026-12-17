@@ -45,6 +45,9 @@ jobs:
       - name: Lint samples
         run: make lint-samples
 
+      - name: Test samples
+        run: make test-samples
+
       - name: Unit tests
         run: make test-unit
 

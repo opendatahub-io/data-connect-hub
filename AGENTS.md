@@ -28,6 +28,7 @@ make check-sast     # semgrep SAST (new findings vs origin/main)
 make container-all  # build all container images
 make build-samples  # build the custom-connector sample
 make lint-samples   # clippy + fmt check the custom-connector sample
+make test-samples   # run the custom-connector sample unit tests
 make container-sample # build the sample connector image (user-guide flow, run in CI)
 ```
 

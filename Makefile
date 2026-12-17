@@ -58,7 +58,7 @@ endif
 	oc-setup-flight oc-setup-rest oc-setup-all \
 	oc-build-flight oc-build-rest oc-build-all \
 	sdk-install sdk-test sdk-test-min sdk-lint sdk-fmt sdk-typecheck sdk-build sdk-package-check sdk-all \
-	e2e-venv e2e-lint e2e-fmt build-samples lint-samples container-sample \
+	e2e-venv e2e-lint e2e-fmt build-samples lint-samples test-samples container-sample \
 	setup-hooks help
 
 # -------------------------------------------------------------------
@@ -330,6 +330,9 @@ lint-samples:
 	cargo clippy --manifest-path $(SAMPLES_DIR)/Cargo.toml --all-targets -- -D warnings
 	cargo fmt --manifest-path $(SAMPLES_DIR)/Cargo.toml -- --check
 
+test-samples:
+	cargo test --manifest-path $(SAMPLES_DIR)/Cargo.toml $(_NOCAPTURE)
+
 # Replicates the user-guide flow: copy the skeleton out of the repo, point
 # the DCH dependencies at git, rename the crate, derive the Containerfile
 # from services/flight/Containerfile (the maintained source of truth), and
@@ -586,6 +589,7 @@ help:
 	@echo "Samples:"
 	@echo "  build-samples       build the custom-connector sample"
 	@echo "  lint-samples        clippy + rustfmt check the custom-connector sample"
+	@echo "  test-samples        run the custom-connector sample unit tests"
 	@echo "  container-sample    build the custom-connector sample image (user-guide flow)"
 	@echo ""
 	@echo "Python SDK:"
