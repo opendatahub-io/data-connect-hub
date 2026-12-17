@@ -343,6 +343,8 @@ func newCustomConnectorEntry(name, image string) dchv1alpha1.CustomConnector {
 }
 
 func sampleCustomConnectorEntry(image string) dchv1alpha1.CustomConnector {
+	// Mirrors the connectionType documented in docs/user-guide/custom-connector.md
+	// so the suite exercises the same CR shape end users deploy.
 	return dchv1alpha1.CustomConnector{
 		Name:  customConnectorEntry,
 		Image: image,
@@ -350,9 +352,13 @@ func sampleCustomConnectorEntry(image string) dchv1alpha1.CustomConnector {
 			ImagePullPolicy: ptr.To(corev1.PullIfNotPresent),
 		},
 		ConnectionType: &dchv1alpha1.CustomConnectionType{
-			Name:              customConnectorEntry,
-			Provider:          "sample",
-			CredentialsFields: []dchv1alpha1.CredentialsField{},
+			Name:        customConnectorEntry,
+			Provider:    "sample",
+			Label:       ptr.To("Sample"),
+			Description: ptr.To("Sample custom connector"),
+			CredentialsFields: []dchv1alpha1.CredentialsField{
+				{Name: "URI", Label: "Connection URI", Required: true, Type: "string"},
+			},
 		},
 	}
 }
@@ -591,7 +597,14 @@ func (e *E2EFixture) waitForSampleCustomConnectorIDCTCompleted(entryName string)
 
 	Expect(idct.Spec.Name).To(Equal(entryName))
 	Expect(idct.Spec.Provider).To(Equal("sample"))
-	Expect(idct.Spec.CredentialsFields).To(BeEmpty())
+	Expect(idct.Spec.Label).To(Equal(ptr.To("Sample")))
+	Expect(idct.Spec.Description).To(Equal(ptr.To("Sample custom connector")))
+	Expect(idct.Spec.CredentialsFields).To(HaveLen(1))
+	uri := idct.Spec.CredentialsFields[0]
+	Expect(uri.Name).To(Equal("URI"))
+	Expect(uri.Label).To(Equal("Connection URI"))
+	Expect(uri.Required).To(BeTrue())
+	Expect(uri.Type).To(Equal("string"))
 }
 
 // assertCustomConnectorRegistered verifies the entry's flight service

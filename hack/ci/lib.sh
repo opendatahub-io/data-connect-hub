@@ -47,6 +47,15 @@ CI_REST_IMAGE="${CI_REST_IMAGE:-dch-rest:e2e}"
 CI_CONTROLLER_IMAGE="${CI_CONTROLLER_IMAGE:-dch-controller:e2e}"
 CI_KUBE_RBAC_PROXY_IMAGE="${CI_KUBE_RBAC_PROXY_IMAGE:-quay.io/opendatahub/odh-kube-rbac-proxy:odh-stable}"
 
+# Sample custom connector (user-guide flow). Built with make container-sample
+# from samples/custom-connector and loaded into kind under a fake tag, so the
+# deployed entry mirrors docs/user-guide/custom-connector.md.
+CI_SAMPLE_CONNECTOR_ENABLED="${CI_SAMPLE_CONNECTOR_ENABLED:-true}"
+CI_SAMPLE_CONNECTOR_ENTRY="${CI_SAMPLE_CONNECTOR_ENTRY:-sample}"
+CI_SAMPLE_CONNECTOR_IMAGE_BASE="${CI_SAMPLE_CONNECTOR_IMAGE_BASE:-dch-sample}"
+CI_SAMPLE_CONNECTOR_IMAGE_VERSION="${CI_SAMPLE_CONNECTOR_IMAGE_VERSION:-e2e}"
+CI_SAMPLE_CONNECTOR_IMAGE="${CI_SAMPLE_CONNECTOR_IMAGE_BASE}-sample-connector:${CI_SAMPLE_CONNECTOR_IMAGE_VERSION}"
+
 # Metrics
 CI_FLIGHT_METRICS_LOCAL_PORT="${CI_FLIGHT_METRICS_LOCAL_PORT:-19090}"
 CI_REST_METRICS_LOCAL_PORT="${CI_REST_METRICS_LOCAL_PORT:-19091}"

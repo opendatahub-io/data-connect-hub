@@ -144,16 +144,46 @@ for svc in "$CI_REST_SERVICE_NAME" "$CI_FLIGHT_SERVICE_NAME"; do
         --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 done
 
+# The sample connector's Flight deployment mounts its own TLS secret
+# (<instance>-tls). Its certificate must be in the shared service-CA bundle
+# before the REST service starts: REST verifies every Flight endpoint
+# (registration, readiness) against that bundle, and its HTTP client loads
+# the roots at startup.
+sample_instance="${CI_DCS_CR_NAME}-${CI_SAMPLE_CONNECTOR_ENTRY}"
+sample_service="dch-${sample_instance}"
+sample_tls_secret="${sample_instance}-tls"
+if [[ "${CI_SAMPLE_CONNECTOR_ENABLED}" == "true" ]]; then
+    openssl req -x509 -nodes -newkey rsa:2048 \
+        -keyout "${CI_TEMP_DIR}/${sample_tls_secret}.key" \
+        -out "${CI_TEMP_DIR}/${sample_tls_secret}.crt" \
+        -subj "/CN=${sample_service}.${CI_SVC_NAMESPACE}.svc" \
+        -addext "basicConstraints=critical,CA:FALSE" \
+        -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+        -addext "extendedKeyUsage=serverAuth" \
+        -addext "subjectAltName=DNS:${sample_service}.${CI_SVC_NAMESPACE}.svc,DNS:${sample_service}.${CI_SVC_NAMESPACE}.svc.cluster.local,DNS:${sample_service}" \
+        -days 365 2>/dev/null
+    kubectl create secret tls "$sample_tls_secret" -n "$CI_SVC_NAMESPACE" \
+        --cert="${CI_TEMP_DIR}/${sample_tls_secret}.crt" \
+        --key="${CI_TEMP_DIR}/${sample_tls_secret}.key" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+fi
+
 kubectl create configmap dch-rest-service-ca -n "$CI_CONTROLLER_NAMESPACE" \
     --from-file=service-ca.crt="${CI_TEMP_DIR}/${CI_REST_SERVICE_NAME}-tls.crt" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-# Shared service-CA bundle ConfigMap (rest-to-flight and flight-to-rest TLS)
+# Shared service-CA bundle ConfigMap (rest-to-flight and flight-to-rest TLS):
+# the default Flight certificate plus the sample connector's when enabled.
+service_ca_bundle="${CI_TEMP_DIR}/service-ca-bundle.crt"
+cat "${CI_TEMP_DIR}/${CI_FLIGHT_SERVICE_NAME}-tls.crt" > "$service_ca_bundle"
+if [[ "${CI_SAMPLE_CONNECTOR_ENABLED}" == "true" ]]; then
+    cat "${CI_TEMP_DIR}/${sample_tls_secret}.crt" >> "$service_ca_bundle"
+fi
 kubectl create configmap dch-service-ca-bundle -n "$CI_SVC_NAMESPACE" \
-    --from-file=service-ca.crt="${CI_TEMP_DIR}/${CI_FLIGHT_SERVICE_NAME}-tls.crt" \
+    --from-file=service-ca.crt="$service_ca_bundle" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-rm -f "${CI_TEMP_DIR}"/*-tls.key "${CI_TEMP_DIR}"/*-tls.crt
+rm -f "${CI_TEMP_DIR}"/*-tls.key "${CI_TEMP_DIR}"/*-tls.crt "$service_ca_bundle"
 
 # ===================================================================
 # Tracing: OTEL Collector + Jaeger
@@ -383,6 +413,122 @@ assert_deployment_image \
     "$CI_SVC_NAMESPACE" \
     "rest-server" \
     "$CI_REST_IMAGE"
+
+# ===================================================================
+# Sample custom connector (user-guide flow)
+# ===================================================================
+
+# Mirrors docs/user-guide/custom-connector.md: build the sample image with
+# make container-sample (skeleton copy, git-dependency rewrite, Containerfile
+# derived from services/flight/Containerfile), then register it on the
+# DataConnectService with the connection type documented in the user guide.
+if [[ "${CI_SAMPLE_CONNECTOR_ENABLED}" == "true" ]]; then
+    echo "=== Deploying sample custom connector ==="
+
+    echo "--- Building sample connector image (make container-sample) ---"
+    make -C "$CI_REPO_ROOT" container-sample \
+        IMAGE="$CI_SAMPLE_CONNECTOR_IMAGE_BASE" \
+        VERSION="$CI_SAMPLE_CONNECTOR_IMAGE_VERSION" \
+        CONTAINER_ENGINE=docker
+
+    echo "--- Loading sample connector image into kind ---"
+    kind load docker-image "$CI_SAMPLE_CONNECTOR_IMAGE" --name "$CI_KIND_CLUSTER_NAME"
+
+    # TLS origination from the Gateway to the backend Service is owned by
+    # the platform: the kind environment uses Istio, so mirror the
+    # DestinationRules created for the built-in services.
+    echo "--- Creating sample connector DestinationRule ---"
+    kubectl apply -n "$CI_SVC_NAMESPACE" -f - <<EOF
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: ${sample_service}-tls
+spec:
+  host: ${sample_service}.${CI_SVC_NAMESPACE}.svc.cluster.local
+  trafficPolicy:
+    portLevelSettings:
+      - port:
+          number: 8443
+        tls:
+          mode: SIMPLE
+          insecureSkipVerify: true
+EOF
+
+    echo "--- Patching DataConnectService with the sample custom connector ---"
+    sample_generation=$(kubectl patch \
+        "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
+        -n "$CI_SVC_NAMESPACE" --type=merge -p '{
+            "spec": {
+                "customConnectors": [
+                    {
+                        "name": "'"${CI_SAMPLE_CONNECTOR_ENTRY}"'",
+                        "image": "'"${CI_SAMPLE_CONNECTOR_IMAGE}"'",
+                        "connectionType": {
+                            "name": "sample",
+                            "provider": "sample",
+                            "label": "Sample",
+                            "description": "Sample custom connector",
+                            "credentialsFields": [
+                                {
+                                    "name": "URI",
+                                    "label": "Connection URI",
+                                    "required": true,
+                                    "type": "string",
+                                    "sensitive": false
+                                }
+                            ]
+                        },
+                        "serviceConfig": {
+                            "replicas": 1,
+                            "imagePullPolicy": "IfNotPresent"
+                        }
+                    }
+                ]
+            }
+        }' -o jsonpath='{.metadata.generation}')
+
+    echo "--- Waiting for the sample custom connector to reconcile ---"
+    sample_deadline=$((SECONDS + 300))
+    until kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
+            -n "$CI_SVC_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null | grep -q '^Ready$' && \
+          [[ "$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
+            -n "$CI_SVC_NAMESPACE" -o jsonpath='{.status.observedGeneration}' 2>/dev/null)" \
+            -ge "$sample_generation" ]]; do
+        if (( SECONDS >= sample_deadline )); then
+            kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
+                -n "$CI_SVC_NAMESPACE" -o yaml || true
+            kubectl get "initdataconnectiontypes.dataconnecthub.opendatahub.io/${sample_instance}" \
+                -n "$CI_SVC_NAMESPACE" -o yaml || true
+            echo "ERROR: sample custom connector did not reconcile to Ready" >&2
+            exit 1
+        fi
+        sleep 2
+    done
+
+    kubectl rollout status "deployment/${sample_service}" -n "$CI_SVC_NAMESPACE" --timeout=180s
+
+    # Completed = registered; AlreadyExists = the type name is one-shot
+    # (REST is append-only), which is equally terminal.
+    echo "--- Waiting for the sample connection type to register ---"
+    sample_idct_deadline=$((SECONDS + 180))
+    until kubectl get "initdataconnectiontypes.dataconnecthub.opendatahub.io/${sample_instance}" \
+            -n "$CI_SVC_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null | \
+            grep -Eq '^(Completed|AlreadyExists)$'; do
+        if (( SECONDS >= sample_idct_deadline )); then
+            kubectl get "initdataconnectiontypes.dataconnecthub.opendatahub.io/${sample_instance}" \
+                -n "$CI_SVC_NAMESPACE" -o yaml || true
+            echo "ERROR: sample connection type did not register" >&2
+            exit 1
+        fi
+        sleep 2
+    done
+
+    assert_deployment_image \
+        "$sample_service" \
+        "$CI_SVC_NAMESPACE" \
+        "flight-server" \
+        "$CI_SAMPLE_CONNECTOR_IMAGE"
+fi
 
 # ===================================================================
 # Flight metrics NodePort (mapped to localhost via kind extraPortMappings)
