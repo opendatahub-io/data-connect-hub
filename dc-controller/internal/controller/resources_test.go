@@ -62,6 +62,7 @@ const (
 	testTOMLReadTimeoutSecsKey        = "read_timeout_secs"
 	testTOMLMaxBinaryResponseBytesKey = "max_binary_response_bytes"
 	testZeroRequestTimeoutHint        = "0s is only supported for requestTimeout on the postgres and sqlite connectors"
+	testRestTimeoutRejectionHint      = "does not support timeout settings"
 	testKindKey                       = "kind"
 	testMetadataKey                   = "metadata"
 	testDataKey                       = "data"
@@ -366,6 +367,46 @@ func TestValidateRestServiceConnectorSettingsRejectsURIOriginPolicy(t *testing.T
 	})
 	if err == nil || !strings.Contains(err.Error(), "does not support URI destination policy") {
 		t.Fatalf("expected rest-service URI policy error, got: %v", err)
+	}
+}
+
+func TestValidateRestServiceConnectorSettingsRejectsTimeouts(t *testing.T) {
+	enabled := true
+	tests := []struct {
+		name      string
+		connector dchv1alpha1.ConnectorConfig
+	}{
+		{
+			name:      "connectionTimeout",
+			connector: dchv1alpha1.ConnectorConfig{Name: testPostgresConnector, Enabled: &enabled, ConnectionTimeout: &metav1.Duration{Duration: 30 * time.Second}},
+		},
+		{
+			name:      "requestTimeout",
+			connector: dchv1alpha1.ConnectorConfig{Name: testPostgresConnector, Enabled: &enabled, RequestTimeout: &metav1.Duration{Duration: 45 * time.Second}},
+		},
+		{
+			name:      "readTimeout",
+			connector: dchv1alpha1.ConnectorConfig{Name: testPostgresConnector, Enabled: &enabled, ReadTimeout: &metav1.Duration{Duration: 15 * time.Second}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRestServiceConnectorSettings(&dchv1alpha1.ServiceOverrides{
+				Connectors: []dchv1alpha1.ConnectorConfig{tt.connector},
+			})
+			if err == nil || !strings.Contains(err.Error(), testRestTimeoutRejectionHint) {
+				t.Fatalf("expected rest-service timeout rejection, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRestServiceConnectorSettingsAcceptsConnectorWithoutTimeouts(t *testing.T) {
+	enabled := true
+	if err := validateRestServiceConnectorSettings(&dchv1alpha1.ServiceOverrides{
+		Connectors: []dchv1alpha1.ConnectorConfig{{Name: testPostgresConnector, Enabled: &enabled}},
+	}); err != nil {
+		t.Fatalf("expected no error for a rest connector without timeout settings, got: %v", err)
 	}
 }
 

@@ -531,6 +531,12 @@ func validateRestServiceConnectorSettings(overrides *dchv1alpha1.ServiceOverride
 				connector.Name,
 			)
 		}
+		if connector.ConnectionTimeout != nil || connector.RequestTimeout != nil || connector.ReadTimeout != nil {
+			return fmt.Errorf(
+				"restService connector %s does not support timeout settings; configure connectionTimeout, requestTimeout, or readTimeout under flightService",
+				connector.Name,
+			)
+		}
 	}
 	return nil
 }

@@ -121,7 +121,9 @@ type ConnectorConfig struct {
 	Enabled *bool `json:"enabled,omitempty"`
 
 	// connectionTimeout is the maximum duration to wait when establishing
-	// a connection to the data source (e.g. "5s", "30s", "1m").
+	// a connection to the data source (e.g. "5s", "30s", "1m"). Must be a
+	// positive whole number of seconds. Only supported under
+	// flightService.connectors; rejected for restService connectors.
 	// Defaults to the connector's built-in default when not set.
 	// +optional
 	ConnectionTimeout *metav1.Duration `json:"connectionTimeout,omitempty"`
@@ -130,13 +132,16 @@ type ConnectorConfig struct {
 	// reading the response body (e.g. "30s", "5m"). Must be a positive whole
 	// number of seconds. For the postgres and sqlite connectors, "0s" disables
 	// the statement execution cap; "0s" is not valid for other connectors.
-	// Defaults to the connector's built-in default when not set.
+	// Only supported under flightService.connectors; rejected for restService
+	// connectors. Defaults to the connector's built-in default when not set.
 	// +optional
 	RequestTimeout *metav1.Duration `json:"requestTimeout,omitempty"`
 
 	// readTimeout is the maximum duration allowed between successful reads from
-	// the response (e.g. "30s", "1m").
-	// Defaults to the connector's built-in default when not set.
+	// the response (e.g. "30s", "1m"). Must be a positive whole number of
+	// seconds. Only supported under flightService.connectors; rejected for
+	// restService connectors. Defaults to the connector's built-in default
+	// when not set.
 	// +optional
 	ReadTimeout *metav1.Duration `json:"readTimeout,omitempty"`
 
