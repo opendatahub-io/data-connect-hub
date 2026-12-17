@@ -189,7 +189,7 @@ The `postgres` and `sqlite` connectors bound every SQL statement so that a singl
 | `requestTimeout` (postgres) | Applied as PostgreSQL's `statement_timeout`. Any single SQL statement that runs longer is cancelled; the client receives a `query exceeded the statement timeout` error. |
 | `requestTimeout` (sqlite) | Applied by the connector as a per-statement execution-time cap. A statement that runs longer is interrupted with the same `query exceeded the statement timeout` error. SQLite has no server-side timeout, so the cap is enforced by the connector itself. |
 
-`requestTimeout` defaults to 30 seconds; set `0` to disable the cap for either connector. On a streamed `sqlite` read the cap is wall-clock time per statement, so the time the client spends consuming rows counts toward it — a client that consumes a large result more slowly than `requestTimeout` gets the statement interrupted.
+`requestTimeout` defaults to 30 seconds; set `requestTimeout: 0s` to disable the cap for the `postgres` and `sqlite` connectors. All timeout values must be whole numbers of seconds, and `0s` is only accepted for `requestTimeout` on those two connectors — the controller rejects it for other connectors and for `connectionTimeout`/`readTimeout`. On a streamed `sqlite` read the cap is wall-clock time per statement, so the time the client spends consuming rows counts toward it — a client that consumes a large result more slowly than `requestTimeout` gets the statement interrupted.
 
 `readTimeout` consumer-progress enforcement is not currently implemented for `postgres`; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
 

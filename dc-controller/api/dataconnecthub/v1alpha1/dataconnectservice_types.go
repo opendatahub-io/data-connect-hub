@@ -127,7 +127,9 @@ type ConnectorConfig struct {
 	ConnectionTimeout *metav1.Duration `json:"connectionTimeout,omitempty"`
 
 	// requestTimeout is the maximum duration for a complete request, including
-	// reading the response body (e.g. "30s", "5m").
+	// reading the response body (e.g. "30s", "5m"). Must be a positive whole
+	// number of seconds. For the postgres and sqlite connectors, "0s" disables
+	// the statement execution cap; "0s" is not valid for other connectors.
 	// Defaults to the connector's built-in default when not set.
 	// +optional
 	RequestTimeout *metav1.Duration `json:"requestTimeout,omitempty"`
