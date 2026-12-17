@@ -182,7 +182,7 @@ Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the con
 
 # 4. Query timeouts
 
-The `postgres` and `sqlite` connectors bound every SQL statement so that a single runaway query cannot exhaust the data source:
+The `postgres` and `sqlite` connectors cap the execution time of each SQL statement to guard against a single runaway query exhausting the data source:
 
 | | |
 |---|---|
@@ -190,6 +190,8 @@ The `postgres` and `sqlite` connectors bound every SQL statement so that a singl
 | `requestTimeout` (sqlite) | Applied by the connector as a per-statement execution-time cap. A statement that runs longer is interrupted with the same `query exceeded the statement timeout` error. SQLite has no server-side timeout, so the cap is enforced by the connector itself. |
 
 `requestTimeout` defaults to 30 seconds; set `requestTimeout: 0s` to disable the cap for the `postgres` and `sqlite` connectors. All timeout values must be whole numbers of seconds, and `0s` is only accepted for `requestTimeout` on those two connectors — the controller rejects it for other connectors and for `connectionTimeout`/`readTimeout`. On a streamed `sqlite` read the cap is wall-clock time per statement, so the time the client spends consuming rows counts toward it — a client that consumes a large result more slowly than `requestTimeout` gets the statement interrupted.
+
+> **Note**: the `sqlite` cap is not a hard time limit. The connector can check the clock only between the internal steps of a running statement, so a single long-running operation — for example a large `randomblob` allocation — always runs to completion. The statement is stopped only afterwards, and can hold its connection and its resources well past the timeout; a statement with few remaining steps may even complete and return results despite exceeding the cap. Treat the cap as a guardrail against runaway queries.
 
 `readTimeout` consumer-progress enforcement is not currently implemented for `postgres`; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
 
