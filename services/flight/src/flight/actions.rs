@@ -318,25 +318,27 @@ async fn discover_registered_service(
             Err(error) => return warn_none(&url, "invalid bearer token", error),
         }
     }
-    let do_action =
-        match tokio::time::timeout(config.timeout, FlightServiceClient::new(channel).do_action(request)).await {
-            Ok(result) => result,
-            Err(_) => {
-                return warn_none(
-                    &url,
-                    "GetSupportedConnectors timed out",
-                    format!("{:?}", config.timeout),
-                );
-            },
-        };
-    let mut stream = match do_action {
-        Ok(stream) => stream.into_inner(),
-        Err(error) => return warn_none(&url, "GetSupportedConnectors call failed", error),
-    };
-    let result = match stream.message().await {
-        Ok(Some(result)) => result,
-        Ok(None) => return warn_none(&url, "GetSupportedConnectors returned no result", "empty stream"),
-        Err(error) => return warn_none(&url, "GetSupportedConnectors stream failed", error),
+    // The deadline must cover the first body message, not just the call: a
+    // registered service that returns headers and then stalls would pin this
+    // probe (and the aggregate waiting on it) forever. tonic's per-request
+    // timeout only bounds the response future, which resolves once headers
+    // arrive.
+    let result = match tokio::time::timeout(config.timeout, async {
+        let mut stream = FlightServiceClient::new(channel).do_action(request).await?.into_inner();
+        stream.message().await
+    })
+    .await
+    {
+        Err(_) => {
+            return warn_none(
+                &url,
+                "GetSupportedConnectors timed out",
+                format!("{:?}", config.timeout),
+            );
+        },
+        Ok(Err(error)) => return warn_none(&url, "GetSupportedConnectors call failed", error),
+        Ok(Ok(None)) => return warn_none(&url, "GetSupportedConnectors returned no result", "empty stream"),
+        Ok(Ok(Some(result))) => result,
     };
     let reader = match arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(result.body), None) {
         Ok(reader) => reader,
