@@ -447,7 +447,10 @@ func (c *httpConnectionTypeClient) DeleteFlightService(ctx context.Context, tena
 	defer resp.Body.Close() //nolint:errcheck
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
-	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
+	// Only 204 is success. The by-name endpoint answers 204 whether or not a
+	// row matched, so a 404 means the route is absent (e.g. an older REST
+	// service during a rolling upgrade), not "already unregistered".
+	if resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
 	if resp.StatusCode >= 500 {
