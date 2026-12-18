@@ -138,7 +138,7 @@ ES_APIKEY_SECRET="dch-e2e-es-apikey-creds"
 NEO4J_SECRET="dch-e2e-neo4j-creds"
 URI_SECRET="dch-e2e-uri-creds"
 URI_SERVER_NAME="dch-e2e-uri-server"
-SAMPLE_SECRET="dch-e2e-sample-creds"
+SAMPLE_SECRET="dch-e2e-sample-creds" # nosemgrep: generic-hardcoded-secret
 ENV_FILE="$SCRIPT_DIR/.env"
 
 # -------------------------------------------------------------------

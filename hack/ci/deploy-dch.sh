@@ -151,7 +151,7 @@ done
 # the roots at startup.
 sample_instance="${CI_DCS_CR_NAME}-${CI_SAMPLE_CONNECTOR_ENTRY}"
 sample_service="dch-${sample_instance}"
-sample_tls_secret="${sample_instance}-tls"
+sample_tls_secret="${sample_instance}-tls" # nosemgrep: generic-hardcoded-secret
 if [[ "${CI_SAMPLE_CONNECTOR_ENABLED}" == "true" ]]; then
     openssl req -x509 -nodes -newkey rsa:2048 \
         -keyout "${CI_TEMP_DIR}/${sample_tls_secret}.key" \
