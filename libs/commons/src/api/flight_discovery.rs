@@ -24,9 +24,9 @@ pub struct FlightService {
 
 impl FlightService {
     /// validate_internal_url checks that internal_url points at the
-    /// in-cluster Service this registration claims:
-    /// https://dch-<name>.<namespace>.svc[:port], with or without the
-    /// .cluster.local suffix. Any other host is rejected because the URL
+    /// in-cluster Service this registration claims: https with the host
+    /// `dch-{name}.{namespace}.svc` (the `.cluster.local` suffix and any
+    /// port are allowed). Any other host is rejected because the URL
     /// receives the caller's service-account token, so it must be the
     /// deterministic controller-derived Service name rather than a
     /// registrant-selected host.
