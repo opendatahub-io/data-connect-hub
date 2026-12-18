@@ -233,6 +233,10 @@ grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 | POST   | `/api/v1alpha1/data/test/credentials`                             | Test credentials without persisting            |
 | POST   | `/api/v1alpha1/audit/data-connection-types`                       | Audit all connection types via flight service  |
 
+## FIPS readiness
+
+Data Connect Hub is FIPS ready. The service images include the RHEL OpenSSL FIPS provider and set `OPENSSL_CONF` to a bundled configuration that activates it by default. All crypto is routed through the RHEL OpenSSL FIPS provider, independently of host OpenSSL configuration.
+
 ## Container Images
 
 Each service has its own `Containerfile` with multi-stage builds and dependency caching.
