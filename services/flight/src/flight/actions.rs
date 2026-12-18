@@ -280,6 +280,13 @@ async fn discover_registered_service(
     config: FlightDiscoveryClientConfig,
 ) -> Option<Vec<SupportedConnectorRow>> {
     let url = service.resource.internal_url.clone();
+    // The probe below sends this pod's service-account token to the URL, so
+    // only the Service host derived from the registration's own name and
+    // namespace is acceptable (CWE-522). Rows registered before this check
+    // existed are skipped rather than probed.
+    if let Err(reason) = service.resource.validate_internal_url() {
+        return warn_none(&url, "internal URL rejected", reason);
+    }
     let endpoint = match Endpoint::from_shared(url.clone()) {
         Ok(endpoint) => endpoint,
         Err(error) => return warn_none(&url, "invalid internal URL", error),

@@ -59,6 +59,8 @@ pub enum ValidationError {
     CannotGetDataConnectionTypes,
     #[error("Connectors already exists: {0}")]
     ConnectorsAlreadyExists(String),
+    #[error("Invalid flight service URL: {0}")]
+    InvalidFlightServiceUrl(String),
     #[error("Invalid binary path: {0}")]
     InvalidBinaryPath(String),
 }
@@ -394,6 +396,11 @@ impl From<ValidationError> for RestErrorResponse {
             },
             ValidationError::ConnectorsAlreadyExists(error) => RestErrorResponse {
                 code: "connectors_already_exists".to_string(),
+                message: error,
+                status: 400,
+            },
+            ValidationError::InvalidFlightServiceUrl(error) => RestErrorResponse {
+                code: "invalid_flight_service_url".to_string(),
                 message: error,
                 status: 400,
             },
