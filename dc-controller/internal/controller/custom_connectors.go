@@ -199,6 +199,26 @@ func validateCustomConnectorRoutingKeys(cr *dchv1alpha1.DataConnectService) erro
 	return nil
 }
 
+// validateCustomConnectorNameLengths rejects entries whose derived resource
+// names would exceed the Kubernetes Service name limit. The rendered Service
+// is <dch-><crName>-<entry>; the CRD cannot bound the combined length because
+// it does not know the DataConnectService name, so an oversized combination
+// must fail reconciliation with an actionable error rather than an API
+// server apply error that stops the whole custom connector loop.
+func validateCustomConnectorNameLengths(cr *dchv1alpha1.DataConnectService) error {
+	const maxServiceNameLength = 63
+	available := maxServiceNameLength - len(kustomizeNamePrefix) - len("-")
+	for i := range cr.Spec.CustomConnectors {
+		entry := &cr.Spec.CustomConnectors[i]
+		if used := len(cr.Name) + len(entry.Name); used > available {
+			return fmt.Errorf(
+				"customConnectors entry %s: the DataConnectService name and the connector name together use %d of the %d characters available for the derived Service name; shorten either name",
+				entry.Name, used, available)
+		}
+	}
+	return nil
+}
+
 // customConnectorOverrides projects the slim per-entry service config onto the
 // ServiceOverrides shape the rendering helpers consume. The dropped pod-spec
 // fields are left nil, for which those helpers generate no patches.
@@ -223,6 +243,9 @@ func (r *DataConnectServiceReconciler) reconcileCustomConnectors(
 	platCfg *platformConfig,
 ) error {
 	if err := validateCustomConnectorRoutingKeys(cr); err != nil {
+		return err
+	}
+	if err := validateCustomConnectorNameLengths(cr); err != nil {
 		return err
 	}
 

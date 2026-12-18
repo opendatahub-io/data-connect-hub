@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"path/filepath"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -586,6 +587,51 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 		})
 	})
 
+	Context("When a custom connector name overflows the derived Service name", func() {
+		longEntryName := strings.Repeat("e", 33) // dch- (4) + crName (26) + "-" (1) + 33 = 64 > 63.
+
+		BeforeEach(func() {
+			longEntry := customEntry()
+			longEntry.Name = longEntryName
+			createCR(longEntry)
+		})
+
+		AfterEach(func() {
+			cleanupCustomConnectorResources()
+			deleteCR()
+		})
+
+		It("should reject the spec before any custom connector resources are created", func() {
+			r := newReconciler(nil)
+			var degraded *metav1.Condition
+			for range 10 {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
+				Expect(err).NotTo(HaveOccurred())
+
+				updated := &dchv1alpha1.DataConnectService{}
+				Expect(k8sClient.Get(ctx, crKey, updated)).To(Succeed())
+				if meta.IsStatusConditionTrue(updated.Status.Conditions, conditionTypeDegraded) {
+					degraded = meta.FindStatusCondition(updated.Status.Conditions, conditionTypeDegraded)
+					break
+				}
+				for _, name := range []string{np + nameRestService, np + crName + "-flight"} {
+					if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, &appsv1.Deployment{}); err == nil {
+						simulateDeploymentReady(name)
+					}
+				}
+			}
+			Expect(degraded).NotTo(BeNil(), "expected a degraded condition for the oversized connector name")
+			Expect(degraded.Reason).To(Equal("CustomConnectorError"))
+			Expect(degraded.Message).To(ContainSubstring("shorten either name"))
+
+			err := k8sClient.Get(ctx, types.NamespacedName{
+				Name:      np + crName + "-" + longEntryName,
+				Namespace: testNamespace,
+			}, &appsv1.Deployment{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected no deployment for the rejected entry")
+		})
+	})
+
 	Context("When two custom connectors share an effective routing key", func() {
 		BeforeEach(func() {
 			second := customEntry()
@@ -738,6 +784,33 @@ var _ = Describe("validateCustomConnectorRoutingKeys", func() {
 
 		err := validateCustomConnectorRoutingKeys(crWith(defaulted, explicit))
 		Expect(err).To(MatchError(ContainSubstring("share the effective provider")))
+	})
+})
+
+var _ = Describe("validateCustomConnectorNameLengths", func() {
+	entry := func(name string) dchv1alpha1.CustomConnector {
+		return dchv1alpha1.CustomConnector{Name: name}
+	}
+	crNamed := func(crName string, entries ...dchv1alpha1.CustomConnector) *dchv1alpha1.DataConnectService {
+		return &dchv1alpha1.DataConnectService{
+			ObjectMeta: metav1.ObjectMeta{Name: crName},
+			Spec:       dchv1alpha1.DataConnectServiceSpec{CustomConnectors: entries},
+		}
+	}
+
+	It("accepts a combination that exactly fills the derived Service name", func() {
+		// dch- (4) + crName (26) + "-" (1) + entry (32) = 63.
+		Expect(validateCustomConnectorNameLengths(
+			crNamed(strings.Repeat("d", 26), entry(strings.Repeat("e", 32))),
+		)).To(Succeed())
+	})
+
+	It("rejects a combination that overflows the derived Service name", func() {
+		err := validateCustomConnectorNameLengths(
+			crNamed(strings.Repeat("d", 26), entry(strings.Repeat("e", 33))),
+		)
+		Expect(err).To(MatchError(ContainSubstring("customConnectors entry")))
+		Expect(err).To(MatchError(ContainSubstring("shorten either name")))
 	})
 })
 
