@@ -87,6 +87,10 @@ var _ = Describe("dc-controller", Ordered, func() {
 				fixture.OverrideFlightConnectorDefaults("postgres")
 			})
 
+			It("disables the statement timeout cap", func() {
+				fixture.DisableFlightConnectorRequestTimeout("sqlite")
+			})
+
 			It("renders the URI exact-origin allowlist", func() {
 				fixture.ConfigureURIOriginPolicy(
 					[]string{"https://data.example.com:443", "http://10.20.30.40:8080"},

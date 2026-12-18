@@ -15,7 +15,7 @@ A connector is a data-source integration that enables Data Connect Hub to connec
 | `uri` | User provides a base URI with `http://`. Example: `http://host/` | User provides a base URI with `https://` and may set a custom CA via `CA_CERT`. Example: `https://host/` | Binary or tabular | • **Input:** JSON with `path` (required). Optional: `data_path` (nested-array selector for JSON responses), `format` (override auto-detection).<br>• **Tabular formats:** Parquet, CSV, JSON, JSONL — inferred from response `Content-Type` header, then file extension, unless `format` is set.<br>• **Example:** `{"path":"/api/data"}` | Supported — TLS uses the system OpenSSL module; the connector signs no requests | Supported — same connector behavior; OpenSSL is not required to report FIPS |
 
 > **Note**: Binary downloads from the `s3` and `uri` connectors are subject to a configurable per-download size limit — see [Binary download size limit](#4-binary-download-size-limit).
-> **Note**: Queries through the `postgres` connector are bounded by configurable statement timeouts and run with the connection's database privileges — see [Query timeouts](#4-query-timeouts) and [Credential least privilege](#5-credential-least-privilege).
+> **Note**: Queries through the `postgres` and `sqlite` connectors are bounded by configurable statement timeouts — see [Query timeouts](#4-query-timeouts). Queries through the `postgres` connector run with the connection's database privileges — see [Credential least privilege](#5-credential-least-privilege).
 
 > **Security note**: Unencrypted transport is supported for compatibility and is not itself a FIPS 140-3 concern. It exposes credentials, queries, and data in transit, so use it only on trusted networks. FIPS mode governs the cryptographic modules and algorithms used when TLS or request signing is required; it does not imply that every configured connector endpoint is encrypted.
 
@@ -182,13 +182,18 @@ Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the con
 
 # 4. Query timeouts
 
-The `postgres` connector sets a server-side limit on every pooled connection so that a single runaway query cannot exhaust the database:
+The `postgres` and `sqlite` connectors cap the execution time of each SQL statement to guard against a single runaway query exhausting the data source:
 
 | | |
 |---|---|
-| `requestTimeout` | Applied as PostgreSQL's `statement_timeout`. Any single SQL statement that runs longer is cancelled; the client receives a `query exceeded the statement timeout` error. |
+| `requestTimeout` (postgres) | Applied as PostgreSQL's `statement_timeout`. Any single SQL statement that runs longer is cancelled; the client receives a `query exceeded the statement timeout` error. |
+| `requestTimeout` (sqlite) | Applied by the connector as a per-statement execution-time cap. A statement that runs longer is interrupted with the same `query exceeded the statement timeout` error (checked between the statement's internal steps — see the note below). SQLite has no server-side timeout, so the cap is enforced by the connector itself. |
 
-`requestTimeout` defaults to 30 seconds. PostgreSQL `readTimeout` consumer-progress enforcement is not currently implemented; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
+`requestTimeout` defaults to 30 seconds; set `requestTimeout: 0s` to disable the cap for the `postgres` and `sqlite` connectors. All timeout values must be whole numbers of seconds, and `0s` is only accepted for `requestTimeout` on those two connectors — the controller rejects it for other connectors and for `connectionTimeout`/`readTimeout`. On a streamed `sqlite` read the cap is wall-clock time per statement, so the time the client spends consuming rows counts toward it — a client that consumes a large result more slowly than `requestTimeout` gets the statement interrupted.
+
+> **Note**: the `sqlite` cap is not a hard time limit. The connector can check the clock only between the internal steps of a running statement, so a single long-running operation — for example a large `zeroblob` allocation — always runs to completion. The statement is stopped only afterwards, and can hold its connection and its resources well past the timeout; a statement with few remaining steps may even complete and return results despite exceeding the cap. Treat the cap as a guardrail against runaway queries.
+
+`readTimeout` consumer-progress enforcement is not currently implemented for `postgres`; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
 
 ## Configure the limits
 
@@ -201,6 +206,9 @@ spec:
       - name: postgres
         enabled: true
         requestTimeout: 5m
+      - name: sqlite
+        enabled: true
+        requestTimeout: 1m
 ```
 
 Omitting `requestTimeout` leaves the connector on the 30-second default.

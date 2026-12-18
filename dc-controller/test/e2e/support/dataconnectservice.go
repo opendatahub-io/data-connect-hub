@@ -136,6 +136,27 @@ func (e *E2EFixture) OverrideFlightConnectorDefaults(name string) {
 	)
 }
 
+// DisableFlightConnectorRequestTimeout disables the named connector's statement
+// execution cap via requestTimeout: 0s (supported for the postgres and sqlite
+// connectors) and verifies the rendered config.
+func (e *E2EFixture) DisableFlightConnectorRequestTimeout(name string) {
+	enabled := true
+	e.ReconcileFlightConnectorConfig(
+		[]dchv1alpha1.ConnectorConfig{{
+			Name:           name,
+			Enabled:        &enabled,
+			RequestTimeout: &metav1.Duration{Duration: 0},
+		}},
+		map[string]map[string]any{
+			name: {
+				"enabled":              true,
+				"request_timeout_secs": int64(0),
+			},
+			"default": defaultFlightConnectorSettings(),
+		},
+	)
+}
+
 // ConfigureURIOriginPolicy applies an administrator URI destination policy and
 // verifies that it is rendered into the Flight configuration.
 func (e *E2EFixture) ConfigureURIOriginPolicy(allowedOrigins []string, allowAllOrigins bool) {
