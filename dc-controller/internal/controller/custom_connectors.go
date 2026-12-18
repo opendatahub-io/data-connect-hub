@@ -186,6 +186,27 @@ func customConnectorRoutingKey(entry *dchv1alpha1.CustomConnector) string {
 	return entry.Name
 }
 
+// validateCustomConnectorRoutingKeys rejects customConnectors entries whose
+// effective Gateway routing keys collide. The Gateway matches the
+// x-custom-provider header against the effective provider
+// (connectionType.provider, or the entry name when absent), so two entries
+// sharing a key would produce routes with identical matches and requests for
+// one instance could reach the other instance's backend (CWE-441).
+func validateCustomConnectorRoutingKeys(cr *dchv1alpha1.DataConnectService) error {
+	seen := make(map[string]string, len(cr.Spec.CustomConnectors))
+	for i := range cr.Spec.CustomConnectors {
+		entry := &cr.Spec.CustomConnectors[i]
+		key := customConnectorRoutingKey(entry)
+		if previous, ok := seen[key]; ok {
+			return fmt.Errorf(
+				"customConnectors entries %s and %s share the effective provider %q used for Gateway routing: each entry needs a unique connectionType.provider that collides with no other entry name or provider",
+				previous, entry.Name, key)
+		}
+		seen[key] = entry.Name
+	}
+	return nil
+}
+
 // customConnectorOverrides projects the slim per-entry service config onto the
 // ServiceOverrides shape the rendering helpers consume. The dropped pod-spec
 // fields are left nil, for which those helpers generate no patches.
@@ -209,6 +230,10 @@ func (r *DataConnectServiceReconciler) reconcileCustomConnectors(
 	cr *dchv1alpha1.DataConnectService,
 	platCfg *platformConfig,
 ) error {
+	if err := validateCustomConnectorRoutingKeys(cr); err != nil {
+		return err
+	}
+
 	log := logf.FromContext(ctx)
 
 	manifestPath := filepath.Join(r.ManifestsPath, "base")

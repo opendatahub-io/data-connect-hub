@@ -28,6 +28,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	meta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -584,6 +585,51 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, deploy)).To(Succeed())
 		})
 	})
+
+	Context("When two custom connectors share an effective routing key", func() {
+		BeforeEach(func() {
+			second := customEntry()
+			second.Name = "my-connector-2"
+			second.ConnectionType = &dchv1alpha1.CustomConnectionType{
+				Provider: testCustomConnectorEntryName,
+			}
+			createCR(customEntry(), second)
+		})
+
+		AfterEach(func() {
+			cleanupCustomConnectorResources()
+			deleteCR()
+		})
+
+		It("should reject the spec before any custom connector resources are created", func() {
+			r := newReconciler(nil)
+			var degraded *metav1.Condition
+			for range 10 {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
+				Expect(err).NotTo(HaveOccurred())
+
+				updated := &dchv1alpha1.DataConnectService{}
+				Expect(k8sClient.Get(ctx, crKey, updated)).To(Succeed())
+				if meta.IsStatusConditionTrue(updated.Status.Conditions, conditionTypeDegraded) {
+					degraded = meta.FindStatusCondition(updated.Status.Conditions, conditionTypeDegraded)
+					break
+				}
+				for _, name := range []string{np + nameRestService, np + crName + "-flight"} {
+					if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, &appsv1.Deployment{}); err == nil {
+						simulateDeploymentReady(name)
+					}
+				}
+			}
+			Expect(degraded).NotTo(BeNil(), "expected a degraded condition for the duplicate routing key")
+			Expect(degraded.Reason).To(Equal("CustomConnectorError"))
+			Expect(degraded.Message).To(ContainSubstring("share the effective provider"))
+
+			for _, name := range []string{np + instanceName, np + crName + "-my-connector-2"} {
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, &appsv1.Deployment{})
+				Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected no deployment for %s", name)
+			}
+		})
+	})
 })
 
 var _ = Describe("buildCustomConnectorIDCTSpec", func() {
@@ -647,6 +693,51 @@ var _ = Describe("customConnectorRoutingKey", func() {
 		entry := &dchv1alpha1.CustomConnector{Name: testCustomConnectorEntryName}
 
 		Expect(customConnectorRoutingKey(entry)).To(Equal(testCustomConnectorEntryName))
+	})
+})
+
+var _ = Describe("validateCustomConnectorRoutingKeys", func() {
+	crWith := func(entries ...dchv1alpha1.CustomConnector) *dchv1alpha1.DataConnectService {
+		return &dchv1alpha1.DataConnectService{
+			Spec: dchv1alpha1.DataConnectServiceSpec{CustomConnectors: entries},
+		}
+	}
+
+	It("accepts entries with distinct routing keys", func() {
+		explicit := dchv1alpha1.CustomConnector{
+			Name:           testCustomConnectorEntryName,
+			ConnectionType: &dchv1alpha1.CustomConnectionType{Provider: testCustomConnectorProvider},
+		}
+		defaulted := dchv1alpha1.CustomConnector{Name: "other-connector"}
+
+		Expect(validateCustomConnectorRoutingKeys(crWith(explicit, defaulted))).To(Succeed())
+	})
+
+	It("rejects two entries with the same explicit provider", func() {
+		first := dchv1alpha1.CustomConnector{
+			Name:           testCustomConnectorEntryName,
+			ConnectionType: &dchv1alpha1.CustomConnectionType{Provider: testCustomConnectorProvider},
+		}
+		second := dchv1alpha1.CustomConnector{
+			Name:           testCustomConnectorEntryName + "-2",
+			ConnectionType: &dchv1alpha1.CustomConnectionType{Provider: testCustomConnectorProvider},
+		}
+
+		err := validateCustomConnectorRoutingKeys(crWith(first, second))
+		Expect(err).To(MatchError(ContainSubstring(testCustomConnectorEntryName + "-2")))
+		Expect(err).To(MatchError(ContainSubstring(testCustomConnectorProvider)))
+		Expect(err).To(MatchError(ContainSubstring("share the effective provider")))
+	})
+
+	It("rejects a provider colliding with another entry's defaulted key", func() {
+		defaulted := dchv1alpha1.CustomConnector{Name: testCustomConnectorEntryName}
+		explicit := dchv1alpha1.CustomConnector{
+			Name:           testCustomConnectorEntryName + "-2",
+			ConnectionType: &dchv1alpha1.CustomConnectionType{Provider: testCustomConnectorEntryName},
+		}
+
+		err := validateCustomConnectorRoutingKeys(crWith(defaulted, explicit))
+		Expect(err).To(MatchError(ContainSubstring("share the effective provider")))
 	})
 })
 
