@@ -43,7 +43,6 @@ const (
 	placementGatewayNamespace = "openshift-ingress"
 	placementCRUID            = "test-cr-uid"
 
-	apiVersionField        = "apiVersion"
 	kindDataConnectService = "DataConnectService"
 )
 
@@ -122,12 +121,11 @@ var _ = Describe("reconcileRoutePlacement", func() {
 	crossNamespaceGateway := dchv1alpha1.Gateway{Name: placementGatewayName, Namespace: placementGatewayNamespace, RouteNamespace: placementRouteNamespace}
 
 	customConnectorRoute := func() *unstructured.Unstructured {
-		route, err := buildCustomConnectorHTTPRoute(
+		route := buildCustomConnectorHTTPRoute(
 			placementCRName, testCustomConnectorEntryName,
 			"dch-"+placementCRName+"-"+testCustomConnectorEntryName,
 			testCustomConnectorEntryName, gateway,
 		)
-		Expect(err).NotTo(HaveOccurred())
 		setCustomConnectorLabel(route, testCustomConnectorEntryName)
 		return route
 	}

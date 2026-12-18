@@ -35,6 +35,9 @@ const (
 	labelGatewayOwnerUID = "dataconnecthub.opendatahub.io/owner-uid"
 	gatewaySpecField     = "spec"
 	gatewayKindField     = "kind"
+	apiVersionField      = "apiVersion"
+	groupField           = "group"
+	namespaceField       = "namespace"
 )
 
 var httpRouteGVK = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: kindHTTPRoute}

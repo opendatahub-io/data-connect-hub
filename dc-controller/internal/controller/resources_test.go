@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
+	sigyaml "sigs.k8s.io/yaml"
 )
 
 const (
@@ -1877,5 +1878,69 @@ func TestAnnotateDeploymentsWithContentHash_FallsBackToLiveConfigMap(t *testing.
 	)
 	if !found || annotations[annotationConfigHash] == "" {
 		t.Fatal("expected hash annotation from live-fetched CA ConfigMap")
+	}
+}
+
+func TestBuildGatewayPatchesEscapesHostileValues(t *testing.T) {
+	hostile := &dchv1alpha1.Gateway{
+		Name:      "gw # comment\nrules: []",
+		Namespace: "ns: ns",
+	}
+
+	patches, err := buildGatewayPatches(hostile)
+	if err != nil {
+		t.Fatalf("buildGatewayPatches failed: %v", err)
+	}
+	if len(patches) != 1 {
+		t.Fatalf("expected one patch, got %d", len(patches))
+	}
+
+	var parsed map[string]any
+	if err := sigyaml.Unmarshal([]byte(patches[0].Patch), &parsed); err != nil {
+		t.Fatalf("the marshalled patch must stay parseable YAML: %v", err)
+	}
+
+	if parsed["apiVersion"] != gatewayAPIGroup+"/v1" || parsed["kind"] != kindHTTPRoute {
+		t.Fatalf("unexpected patch GVK: %v / %v", parsed["apiVersion"], parsed["kind"])
+	}
+	metadata, ok := parsed["metadata"].(map[string]any)
+	if !ok || metadata["name"] != nameDataConnectHub {
+		t.Fatalf("expected patch to target the %s HTTPRoute, got %v", nameDataConnectHub, parsed["metadata"])
+	}
+	spec, ok := parsed["spec"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected a spec in the patch, got %v", parsed["spec"])
+	}
+	parentRefs, ok := spec["parentRefs"].([]any)
+	if !ok || len(parentRefs) != 1 {
+		t.Fatalf("expected one parentRef in the patch, got %v", spec["parentRefs"])
+	}
+	ref, ok := parentRefs[0].(map[string]any)
+	if !ok {
+		t.Fatalf("expected a parentRef mapping, got %v", parentRefs[0])
+	}
+	if ref["name"] != hostile.Name {
+		t.Errorf("parentRef name must be the literal spec value, got %q", ref["name"])
+	}
+	if ref["namespace"] != hostile.Namespace {
+		t.Errorf("parentRef namespace must be the literal spec value, got %q", ref["namespace"])
+	}
+
+	// The hostile values must not have injected any keys into the patch.
+	if _, ok := spec["rules"]; ok {
+		t.Error("hostile Gateway name must not inject a rules key into the patch")
+	}
+	if _, ok := spec["backendRefs"]; ok {
+		t.Error("hostile Gateway name must not inject a backendRefs key into the patch")
+	}
+}
+
+func TestBuildGatewayPatchesNilGateway(t *testing.T) {
+	patches, err := buildGatewayPatches(nil)
+	if err != nil {
+		t.Fatalf("buildGatewayPatches failed: %v", err)
+	}
+	if len(patches) != 0 {
+		t.Fatalf("expected no patches for a nil Gateway, got %d", len(patches))
 	}
 }

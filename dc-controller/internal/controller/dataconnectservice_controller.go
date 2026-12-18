@@ -676,7 +676,10 @@ func (r *DataConnectServiceReconciler) reconcileManifests(
 	if cr.Spec.FlightService != nil {
 		flightPatches = buildServicePatches(nameFlightService, nameFlightServiceContainer, &cr.Spec.FlightService.ServiceOverrides)
 	}
-	gwPatches := buildGatewayPatches(&gw)
+	gwPatches, err := buildGatewayPatches(&gw)
+	if err != nil {
+		return err
+	}
 
 	patches := make([]kustypes.Patch, 0, len(restPatches)+len(flightPatches)+len(gwPatches))
 	patches = append(patches, restPatches...)

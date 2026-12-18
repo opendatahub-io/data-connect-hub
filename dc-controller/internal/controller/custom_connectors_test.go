@@ -759,8 +759,7 @@ var _ = Describe("buildCustomConnectorHTTPRoute", func() {
 	gateway := dchv1alpha1.Gateway{Name: "dch-gateway", Namespace: "dch-gateway-ns"}
 
 	It("builds a header-routed HTTPRoute to the entry flight service", func() {
-		obj, err := buildCustomConnectorHTTPRoute(crName, entryName, serviceName, routingKey, gateway)
-		Expect(err).NotTo(HaveOccurred())
+		obj := buildCustomConnectorHTTPRoute(crName, entryName, serviceName, routingKey, gateway)
 
 		Expect(obj.GetAPIVersion()).To(Equal("gateway.networking.k8s.io/v1"))
 		Expect(obj.GetKind()).To(Equal(kindHTTPRoute))
@@ -793,5 +792,28 @@ var _ = Describe("buildCustomConnectorHTTPRoute", func() {
 		Expect(rule.BackendRefs).To(HaveLen(1))
 		Expect(string(rule.BackendRefs[0].Name)).To(Equal(serviceName))
 		Expect(int(*rule.BackendRefs[0].Port)).To(Equal(flightServicePort))
+	})
+
+	It("keeps hostile values from altering the route structure", func() {
+		hostileKey := "x}, {name: injected, value: pwned"
+		hostileGateway := dchv1alpha1.Gateway{Name: "gw # comment\nrules: []", Namespace: "ns: ns"}
+		obj := buildCustomConnectorHTTPRoute(crName, entryName, serviceName, hostileKey, hostileGateway)
+
+		route := &gatewayv1.HTTPRoute{}
+		Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, route)).To(Succeed())
+
+		Expect(string(route.Spec.ParentRefs[0].Name)).To(Equal(hostileGateway.Name))
+		Expect(string(*route.Spec.ParentRefs[0].Namespace)).To(Equal(hostileGateway.Namespace))
+
+		Expect(route.Spec.Rules).To(HaveLen(1))
+		rule := route.Spec.Rules[0]
+		Expect(rule.Matches).To(HaveLen(2))
+		for i := range rule.Matches {
+			Expect(rule.Matches[i].Headers).To(HaveLen(1))
+			Expect(rule.Matches[i].Headers[0].Name).To(Equal(gatewayv1.HTTPHeaderName(connectorRouteHeader)))
+			Expect(rule.Matches[i].Headers[0].Value).To(Equal(hostileKey))
+		}
+		Expect(rule.BackendRefs).To(HaveLen(1))
+		Expect(string(rule.BackendRefs[0].Name)).To(Equal(serviceName))
 	})
 })

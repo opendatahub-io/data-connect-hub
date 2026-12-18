@@ -924,25 +924,39 @@ func allowDiscoveryIngress(resources []*unstructured.Unstructured, namespace, cr
 	return nil
 }
 
-func buildGatewayPatches(gw *dchv1alpha1.Gateway) []kustypes.Patch {
+// buildGatewayPatches grafts the CR's Gateway reference onto the main
+// HTTPRoute. The patch is marshalled from structured data so the spec's
+// Gateway name and namespace can only ever be values, never YAML structure
+// (CWE-74); a malformed value surfaces as a kustomize or API server error
+// instead of altering the route.
+func buildGatewayPatches(gw *dchv1alpha1.Gateway) ([]kustypes.Patch, error) {
 	if gw == nil {
-		return nil
+		return nil, nil
 	}
 
-	patchYAML := fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: data-connect-hub
-spec:
-  parentRefs:
-    - name: %s
-      namespace: %s`, gw.Name, gw.Namespace)
+	patch := map[string]any{
+		apiVersionField:  gatewayAPIGroup + "/v1",
+		gatewayKindField: kindHTTPRoute,
+		"metadata": map[string]any{
+			resourceNameField: nameDataConnectHub,
+		},
+		gatewaySpecField: map[string]any{
+			"parentRefs": []any{map[string]any{
+				resourceNameField: gw.Name,
+				namespaceField:    gw.Namespace,
+			}},
+		},
+	}
+	patchYAML, err := sigyaml.Marshal(patch)
+	if err != nil {
+		return nil, fmt.Errorf("marshalling the gateway HTTPRoute patch: %w", err)
+	}
 
 	return []kustypes.Patch{
 		{
-			Patch: patchYAML,
+			Patch: string(patchYAML),
 		},
-	}
+	}, nil
 }
 
 // --- Apply resources with SSA and owner references ---

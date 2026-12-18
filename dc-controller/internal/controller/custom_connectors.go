@@ -35,7 +35,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	sigyaml "sigs.k8s.io/yaml"
 
 	platformtls "github.com/opendatahub-io/odh-platform-utilities/framework/tls"
 	configv1 "github.com/openshift/api/config/v1"
@@ -97,84 +96,77 @@ func (r *DataConnectServiceReconciler) buildCustomConnectorRoutes(
 	entry *dchv1alpha1.CustomConnector,
 	gw dchv1alpha1.Gateway,
 	serviceName string,
-) ([]*unstructured.Unstructured, error) {
+) []*unstructured.Unstructured {
 	log := logf.FromContext(ctx)
 	routes := make([]*unstructured.Unstructured, 0, 1)
 
 	if r.kindServed(ctx, gatewayAPIGroup, "v1", kindHTTPRoute) {
-		route, err := buildCustomConnectorHTTPRoute(
+		route := buildCustomConnectorHTTPRoute(
 			cr.Name,
 			entry.Name,
 			serviceName,
 			customConnectorRoutingKey(entry),
 			gw,
 		)
-		if err != nil {
-			return nil, fmt.Errorf("building HTTPRoute for custom connector %s: %w", entry.Name, err)
-		}
 		setCustomConnectorLabel(route, entry.Name)
 		routes = append(routes, route)
 	} else {
 		log.Info("Gateway API CRDs not installed, skipping custom connector HTTPRoute creation", "entry", entry.Name)
 	}
 
-	return routes, nil
+	return routes
 }
 
 // buildCustomConnectorHTTPRoute builds an HTTPRoute that selects the entry by
 // connector header while sharing the Gateway's hostname scope with the REST
-// and default Flight routes.
+// and default Flight routes. The route is assembled as structured data, never
+// as a YAML string: routingKey and the Gateway reference come from the CR
+// spec, and a value must never be able to alter the route's structure
+// (CWE-74); a malformed value surfaces as an API server validation error on
+// the HTTPRoute instead.
 func buildCustomConnectorHTTPRoute(
 	crName, entryName, serviceName, routingKey string,
 	gw dchv1alpha1.Gateway,
-) (*unstructured.Unstructured, error) {
-	routeYAML := fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: %s
-  labels:
-    app.kubernetes.io/part-of: data-connect-hub
-spec:
-  parentRefs:
-    - group: gateway.networking.k8s.io
-      kind: Gateway
-      name: %s
-      namespace: %s
-  rules:
-    - matches:
-        - path:
-            type: PathPrefix
-            value: %s
-          headers: [{name: %s, value: %s}]
-        - path:
-            type: PathPrefix
-            value: %s
-          headers: [{name: %s, value: %s}]
-      backendRefs:
-        - group: ""
-          kind: Service
-          name: %s
-          port: %d
-          weight: 1
-`,
-		customConnectorRouteName(crName, entryName),
-		gw.Name,
-		gw.Namespace,
-		flightGRPCHealthPath,
-		connectorRouteHeader,
-		routingKey,
-		flightGRPCServicePath,
-		connectorRouteHeader,
-		routingKey,
-		serviceName,
-		flightServicePort,
-	)
-
-	route := &unstructured.Unstructured{}
-	if err := sigyaml.Unmarshal([]byte(routeYAML), route); err != nil {
-		return nil, fmt.Errorf("unmarshalling HTTPRoute: %w", err)
+) *unstructured.Unstructured {
+	match := func(path string) map[string]any {
+		return map[string]any{
+			"path": map[string]any{
+				"type":        "PathPrefix",
+				envValueField: path,
+			},
+			"headers": []any{map[string]any{
+				resourceNameField: connectorRouteHeader,
+				envValueField:     routingKey,
+			}},
+		}
 	}
-	return route, nil
+	route := &unstructured.Unstructured{Object: map[string]any{
+		apiVersionField:  gatewayAPIGroup + "/v1",
+		gatewayKindField: kindHTTPRoute,
+		"metadata": map[string]any{
+			resourceNameField: customConnectorRouteName(crName, entryName),
+			"labels":          map[string]any{"app.kubernetes.io/part-of": "data-connect-hub"},
+		},
+		gatewaySpecField: map[string]any{
+			"parentRefs": []any{map[string]any{
+				groupField:        gatewayAPIGroup,
+				gatewayKindField:  "Gateway",
+				resourceNameField: gw.Name,
+				namespaceField:    gw.Namespace,
+			}},
+			"rules": []any{map[string]any{
+				"matches": []any{match(flightGRPCHealthPath), match(flightGRPCServicePath)},
+				"backendRefs": []any{map[string]any{
+					groupField:        "",
+					gatewayKindField:  "Service",
+					resourceNameField: serviceName,
+					"port":            int64(flightServicePort),
+					"weight":          int64(1),
+				}},
+			}},
+		},
+	}}
+	return route
 }
 
 // customConnectorRoutingKey returns the value used by the Gateway header match
@@ -365,10 +357,7 @@ func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 		}
 	}
 
-	routes, err := r.buildCustomConnectorRoutes(ctx, cr, entry, gw, serviceName)
-	if err != nil {
-		return nil, nil, fmt.Errorf("building custom connector %s routing resources: %w", entry.Name, err)
-	}
+	routes := r.buildCustomConnectorRoutes(ctx, cr, entry, gw, serviceName)
 	return filtered, routes, nil
 }
 
