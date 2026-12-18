@@ -107,6 +107,13 @@ DCH_TENANT_NEO4J_PASSWORD="${DCH_TENANT_NEO4J_PASSWORD:-dch_readonly}"
 DCH_TENANT_URI_DEPLOY_SERVER="${DCH_TENANT_URI_DEPLOY_SERVER:-true}"
 DCH_E2E_ROLLOUT_RECREATE="${DCH_E2E_ROLLOUT_RECREATE:-false}"
 
+# Sample custom connector (deployed by hack/ci/deploy-dch.sh; the connector
+# deployment and its registered connection type already exist — the runner
+# only prepares the credentials secret and SA access).
+DCH_DCS_CR_NAME="${DCH_DCS_CR_NAME:-default-dcs}"
+DCH_SAMPLE_CONNECTOR_ENABLED="${DCH_SAMPLE_CONNECTOR_ENABLED:-false}"
+SAMPLE_ENTRY_NAME="${SAMPLE_ENTRY_NAME:-sample}"
+
 # The e2e user runs most tests and holds dch-read-write and dch-secret-export.
 E2E_SA_NAME="dch-e2e-user"
 # Personas: ServiceAccounts holding a fixed slice of permissions, used by the
@@ -131,6 +138,7 @@ ES_APIKEY_SECRET="dch-e2e-es-apikey-creds"
 NEO4J_SECRET="dch-e2e-neo4j-creds"
 URI_SECRET="dch-e2e-uri-creds"
 URI_SERVER_NAME="dch-e2e-uri-server"
+SAMPLE_SECRET="dch-e2e-sample-creds" # nosemgrep: generic-hardcoded-secret
 ENV_FILE="$SCRIPT_DIR/.env"
 
 # -------------------------------------------------------------------
@@ -407,6 +415,24 @@ setup_service_rbac() {
             -n "$DCH_TENANT_ID" \
             --role=dch-e2e-flight-service-secret-read \
             --serviceaccount="${DCH_SERVICE_NAMESPACE}:${DCH_FLIGHT_SA}" >/dev/null
+    fi
+
+    # Sample custom connector: grant its Flight service SA read access to the
+    # sample credentials secret in the tenant namespace, mirroring the
+    # user-guide RoleBinding step for custom connectors.
+    if [[ "$E2E_SAMPLE_ENABLED" == "true" ]]; then
+        local sample_sa="dch-${DCH_DCS_CR_NAME}-${SAMPLE_ENTRY_NAME}-sa"
+        kubectl create role dch-e2e-sample-secret-read \
+            -n "$DCH_TENANT_ID" \
+            --verb=get --resource=secrets \
+            --resource-name="$SAMPLE_SECRET" \
+            --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+        kubectl delete rolebinding dch-e2e-sample-secret-read -n "$DCH_TENANT_ID" --ignore-not-found >/dev/null
+        kubectl create rolebinding dch-e2e-sample-secret-read \
+            -n "$DCH_TENANT_ID" \
+            --role=dch-e2e-sample-secret-read \
+            --serviceaccount="${DCH_SERVICE_NAMESPACE}:${sample_sa}" >/dev/null
     fi
 
     # REST tenant secret access (inline credentials, rollback, readiness,
@@ -860,6 +886,26 @@ generate_tokens() {
 }
 
 # -------------------------------------------------------------------
+# Setup: sample custom connector secret
+# -------------------------------------------------------------------
+
+# The sample connector deployment and its connection type are created by
+# hack/ci/deploy-dch.sh through the DataConnectService CR. The runner only
+# prepares the tenant credentials secret the connection references
+# (mirroring the user-guide connection creation step).
+setup_sample_secret() {
+    E2E_SAMPLE_ENABLED="false"
+    if [[ "$DCH_SAMPLE_CONNECTOR_ENABLED" != "true" ]]; then
+        return 0
+    fi
+    kubectl create secret generic "$SAMPLE_SECRET" \
+        -n "$DCH_TENANT_ID" \
+        --from-literal="URI=sample://static-data" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    E2E_SAMPLE_ENABLED="true"
+}
+
+# -------------------------------------------------------------------
 # Setup: write .env for pytest
 # -------------------------------------------------------------------
 
@@ -956,6 +1002,15 @@ NEO4J_EOF
 DCH_URI_SECRET=dch-e2e-uri-creds
 URI_EOF
     fi
+
+    if [[ "$E2E_SAMPLE_ENABLED" == "true" ]]; then
+        cat >> "$ENV_FILE" <<EOF
+DCH_SAMPLE_CONNECTOR_ENABLED=true
+DCH_SAMPLE_TYPE_NAME=sample
+DCH_SAMPLE_PROVIDER=sample
+DCH_SAMPLE_SECRET=${SAMPLE_SECRET}
+EOF
+    fi
 }
 
 # ===================================================================
@@ -1035,6 +1090,7 @@ setup_es_apikey_secret
 setup_neo4j_secret
 setup_uri_server_and_secret
 configure_uri_policy
+setup_sample_secret
 setup_service_rbac
 
 SECRETS_MSG=""
@@ -1044,6 +1100,7 @@ SECRETS_MSG=""
 [[ "$E2E_ES_BASIC_ENABLED" == "true" ]] && SECRETS_MSG="${SECRETS_MSG:+$SECRETS_MSG + }Elasticsearch"
 [[ "$E2E_NEO4J_ENABLED" == "true" ]] && SECRETS_MSG="${SECRETS_MSG:+$SECRETS_MSG + }Neo4j"
 [[ "$E2E_URI_ENABLED" == "true" ]] && SECRETS_MSG="${SECRETS_MSG:+$SECRETS_MSG + }URI"
+[[ "$E2E_SAMPLE_ENABLED" == "true" ]] && SECRETS_MSG="${SECRETS_MSG:+$SECRETS_MSG + }Sample"
 echo "[5/11] ${SECRETS_MSG:-none} secrets + service RBAC ready"
 
 # 5. Seed test data

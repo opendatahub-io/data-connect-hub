@@ -23,12 +23,13 @@ use commons::api::connector::BinaryQuery;
 use commons::api::connector::{CredentialsResolver, FlightConnector, QueryOptions};
 use commons::api::errors::ConnectorError;
 use commons::api::storage::MetaStoreReader;
-use commons::api::storage::{MetaStore, SecretStore};
+use commons::api::storage::{FlightDiscoveryStore, MetaStore, SecretStore};
 use futures::TryStreamExt;
 use prost::Message;
 use prost::bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info};
@@ -68,6 +69,8 @@ fn grpc_status_label(status: &Status) -> &'static str {
 pub struct DataIngestionService {
     pub(crate) connectors_registry: Arc<ConnectorsRegistry>,
     meta_store: Arc<dyn MetaStoreReader + Send + Sync>,
+    pub(crate) flight_discovery: Option<Arc<dyn FlightDiscoveryStore + Send + Sync>>,
+    pub(crate) flight_discovery_client: Option<FlightDiscoveryClientConfig>,
     secret_store: Arc<dyn SecretStore + Send + Sync>,
     sql_info: arrow_flight::sql::metadata::SqlInfoData,
     query_options: QueryOptions,
@@ -92,11 +95,25 @@ impl DataIngestionService {
         Self {
             connectors_registry,
             meta_store,
+            flight_discovery: None,
+            flight_discovery_client: None,
             secret_store,
             sql_info: builder.build().expect("valid sql info"),
             query_options,
             audit: AuditConfig::default(),
         }
+    }
+
+    /// Enables aggregation of connectors discovered from registered Flight services.
+    pub fn with_flight_discovery(mut self, discovery: Arc<dyn FlightDiscoveryStore + Send + Sync>) -> Self {
+        self.flight_discovery = Some(discovery);
+        self
+    }
+
+    /// Enables bounded, authenticated discovery calls to registered Flight services.
+    pub fn with_flight_discovery_client(mut self, config: FlightDiscoveryClientConfig) -> Self {
+        self.flight_discovery_client = Some(config);
+        self
     }
 
     /// with_audit applies the process-level audit logging configuration.
@@ -553,6 +570,14 @@ impl DataIngestionService {
             started,
         )) as <Self as FlightService>::DoGetStream))
     }
+}
+
+#[derive(Clone)]
+pub struct FlightDiscoveryClientConfig {
+    pub ca_cert_path: String,
+    pub token_path: String,
+    pub timeout: Duration,
+    pub concurrency: usize,
 }
 
 #[tonic::async_trait]

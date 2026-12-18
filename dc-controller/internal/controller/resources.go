@@ -32,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	platformtls "github.com/opendatahub-io/odh-platform-utilities/framework/tls"
 	configv1 "github.com/openshift/api/config/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -64,6 +65,13 @@ const (
 	RelatedImageFlightService = "RELATED_IMAGE_ODH_DATA_CONNECT_HUB_FLIGHT_IMAGE"
 	// RelatedImageKubeRbacProxy is the env var and params.env key for the kube-rbac-proxy image.
 	RelatedImageKubeRbacProxy = "RELATED_IMAGE_ODH_KUBE_RBAC_PROXY_IMAGE"
+
+	// paramsGatewayName and friends are params.env keys shared by every
+	// Kustomize render.
+	paramsGatewayName         = "GATEWAY_NAME"
+	paramsGatewayNamespace    = "GATEWAY_NAMESPACE"
+	paramsOperandNamespace    = "OPERAND_NAMESPACE"
+	paramsControllerNamespace = "CONTROLLER_NAMESPACE"
 )
 
 // renderKustomization builds the kustomization at diskPath. The whole of
@@ -339,10 +347,10 @@ func isFlightServiceResource(obj *unstructured.Unstructured) bool {
 	name := obj.GetName()
 	switch obj.GetKind() {
 	case kindConfigMap:
-		// The REST service mounts the flight-service-ca ConfigMap, so its
-		// name contains "flight-service" even though it is not a Flight
-		// service resource. Use the app label to distinguish the Flight
-		// ConfigMap from the REST-owned CA ConfigMap.
+		// The shared service-ca-bundle ConfigMap is mounted by the Flight
+		// Deployment but is REST-owned, and other REST ConfigMaps must not be
+		// renamed either. Use the app label to distinguish the Flight-owned
+		// ConfigMap (flight-service-config) from every other ConfigMap.
 		return obj.GetLabels()[labelAppName] == nameFlightService
 	case kindDeployment, kindService, kindServiceAccount, kindNetworkPolicy:
 		return strings.Contains(name, nameFlightService)
@@ -821,18 +829,29 @@ func reconcileAuditEnv(resources []*unstructured.Unstructured, audit *dchv1alpha
 }
 
 func setConfigMapDiscoveryServiceAccount(resources []*unstructured.Unstructured, namespace, flightName string) error {
-	var restServiceAccount string
+	return setConfigMapDiscoveryIdentity(resources, namespace, findRestServiceAccount(resources), flightName)
+}
+
+// findRestServiceAccount returns the rendered REST service account name, or an
+// empty string when the render does not include it.
+func findRestServiceAccount(resources []*unstructured.Unstructured) string {
 	for _, obj := range resources {
 		if obj.GetKind() == kindServiceAccount && strings.HasSuffix(obj.GetName(), nameRestService+"-sa") {
-			restServiceAccount = obj.GetName()
-			break
+			return obj.GetName()
 		}
 	}
-	if restServiceAccount == "" {
+	return ""
+}
+
+// setConfigMapDiscoveryIdentity writes the exempt discovery caller identity
+// into the auth section of the flight ConfigMaps whose name matches
+// flightName.
+func setConfigMapDiscoveryIdentity(resources []*unstructured.Unstructured, namespace, discoveryServiceAccount, flightName string) error {
+	if discoveryServiceAccount == "" {
 		return nil
 	}
 
-	identity := fmt.Sprintf("system:serviceaccount:%s:%s", namespace, restServiceAccount)
+	identity := fmt.Sprintf("system:serviceaccount:%s:%s", namespace, discoveryServiceAccount)
 	for _, obj := range resources {
 		if obj.GetKind() != kindConfigMap || !strings.Contains(obj.GetName(), flightName) {
 			continue
@@ -856,25 +875,88 @@ func setConfigMapDiscoveryServiceAccount(resources []*unstructured.Unstructured,
 	return nil
 }
 
-func buildGatewayPatches(gw *dchv1alpha1.Gateway) []kustypes.Patch {
+// allowDiscoveryIngress appends an ingress rule to the rendered NetworkPolicies
+// admitting the DataConnectService's default Flight service pods, so their
+// connector discovery DoAction calls reach the custom Flight service. The base
+// NetworkPolicy admits only the REST service and the gateway. The rule cannot
+// live in the base manifest because renameFlightServiceResource rewrites any
+// "flight-service" string into the custom instance's own name; the render
+// starts from a fresh build on every reconcile, so appending is idempotent.
+func allowDiscoveryIngress(resources []*unstructured.Unstructured, namespace, crName string) error {
+	for _, obj := range resources {
+		if obj.GetKind() != kindNetworkPolicy {
+			continue
+		}
+		ingress, found, err := unstructured.NestedSlice(obj.Object, "spec", "ingress")
+		if err != nil {
+			return fmt.Errorf("reading NetworkPolicy %q ingress: %w", obj.GetName(), err)
+		}
+		if !found {
+			continue
+		}
+		rule := map[string]any{
+			"from": []any{
+				map[string]any{
+					"namespaceSelector": map[string]any{
+						"matchLabels": map[string]any{
+							"kubernetes.io/metadata.name": namespace,
+						},
+					},
+					"podSelector": map[string]any{
+						"matchLabels": map[string]any{
+							labelAppName: flightServiceResourceName(crName),
+						},
+					},
+				},
+			},
+			"ports": []any{
+				map[string]any{
+					"protocol": "TCP",
+					"port":     int64(8443),
+				},
+			},
+		}
+		ingress = append(ingress, rule)
+		if err := unstructured.SetNestedSlice(obj.Object, ingress, "spec", "ingress"); err != nil {
+			return fmt.Errorf("updating NetworkPolicy %q ingress: %w", obj.GetName(), err)
+		}
+	}
+	return nil
+}
+
+// buildGatewayPatches grafts the CR's Gateway reference onto the main
+// HTTPRoute. The patch is marshalled from structured data so the spec's
+// Gateway name and namespace can only ever be values, never YAML structure
+// (CWE-74); a malformed value surfaces as a kustomize or API server error
+// instead of altering the route.
+func buildGatewayPatches(gw *dchv1alpha1.Gateway) ([]kustypes.Patch, error) {
 	if gw == nil {
-		return nil
+		return nil, nil
 	}
 
-	patchYAML := fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: data-connect-hub
-spec:
-  parentRefs:
-    - name: %s
-      namespace: %s`, gw.Name, gw.Namespace)
+	patch := map[string]any{
+		apiVersionField:  gatewayAPIGroup + "/v1",
+		gatewayKindField: kindHTTPRoute,
+		"metadata": map[string]any{
+			resourceNameField: nameDataConnectHub,
+		},
+		gatewaySpecField: map[string]any{
+			"parentRefs": []any{map[string]any{
+				resourceNameField: gw.Name,
+				namespaceField:    gw.Namespace,
+			}},
+		},
+	}
+	patchYAML, err := sigyaml.Marshal(patch)
+	if err != nil {
+		return nil, fmt.Errorf("marshalling the gateway HTTPRoute patch: %w", err)
+	}
 
 	return []kustypes.Patch{
 		{
-			Patch: patchYAML,
+			Patch: string(patchYAML),
 		},
-	}
+	}, nil
 }
 
 // --- Apply resources with SSA and owner references ---
@@ -958,7 +1040,7 @@ func (r *DataConnectServiceReconciler) applyResources(
 				}
 				return fmt.Errorf("creating %s %s: %w", obj.GetKind(), obj.GetName(), createErr)
 			}
-			log.V(1).Info("created resource", "kind", obj.GetKind(), "name", obj.GetName())
+			logResourceChange(log, obj, "created")
 			continue
 		}
 		if err != nil {
@@ -986,9 +1068,20 @@ func (r *DataConnectServiceReconciler) applyResources(
 		if err := r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller"), client.ForceOwnership); err != nil { //nolint:staticcheck // client.Apply is the standard SSA approach for unstructured objects
 			return fmt.Errorf("updating %s %s: %w", obj.GetKind(), obj.GetName(), err)
 		}
-		log.V(1).Info("updated resource", "kind", obj.GetKind(), "name", obj.GetName())
+		logResourceChange(log, obj, "updated")
 	}
 	return nil
+}
+
+// logResourceChange logs a resource lifecycle change at debug verbosity,
+// naming the custom connector entry when the resource belongs to one so
+// custom connector activity stays greppable in the controller log.
+func logResourceChange(log logr.Logger, obj *unstructured.Unstructured, action string) {
+	if connector := obj.GetLabels()[labelCustomConnector]; connector != "" {
+		log.V(1).Info(action+" custom connector resource", "connector", connector, "kind", obj.GetKind(), "name", obj.GetName())
+		return
+	}
+	log.V(1).Info(action+" resource", "kind", obj.GetKind(), "name", obj.GetName())
 }
 
 func hasControllerOwner(obj *unstructured.Unstructured, uid apimachtypes.UID) bool {

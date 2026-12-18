@@ -22,6 +22,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -53,7 +54,7 @@ func TestHTTPClientRejectsUnknownServiceCertificate(t *testing.T) {
 	defer server.Close()
 
 	client := newHTTPClientWithRootCAs(func() (string, error) { return server.URL, nil }, x509.NewCertPool())
-	if err := client.CreateConnectionType(context.Background(), "test-ns", testConnectionType()); err != ErrServiceUnavailable {
+	if err := client.CreateConnectionType(context.Background(), "test-ns", testConnectionType()); !errors.Is(err, ErrServiceUnavailable) {
 		t.Fatalf("CreateConnectionType() error = %v, want ErrServiceUnavailable", err)
 	}
 }
@@ -178,6 +179,50 @@ func TestServiceUnavailable(t *testing.T) {
 
 	client := NewHTTPConnectionTypeClient(func() (string, error) { return server.URL, nil })
 	err := client.CreateConnectionType(context.Background(), "test-ns", testConnectionType())
+	assert.ErrorIs(t, err, ErrServiceUnavailable)
+}
+
+func TestDeleteFlightService(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodDelete, r.Method)
+		assert.Equal(t, "/api/v1alpha1/data/flights", r.URL.Path)
+		assert.Equal(t, "test-ns", r.URL.Query().Get("namespace"))
+		assert.Equal(t, "test-name", r.URL.Query().Get("name"))
+		assert.Equal(t, "test-ns", r.Header.Get("x-tenant-id"))
+
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client := NewHTTPFlightServiceClient(func() (string, error) { return server.URL, nil })
+	err := client.DeleteFlightService(context.Background(), "test-ns", "test-name", "test-ns")
+	assert.NoError(t, err)
+}
+
+func TestDeleteFlightServiceRejectsNotFound(t *testing.T) {
+	// A 404 means the route is absent (e.g. an older REST service during a
+	// rolling upgrade), not that the registration is already gone: the
+	// by-name endpoint answers 204 even when nothing matched.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	client := NewHTTPFlightServiceClient(func() (string, error) { return server.URL, nil })
+	err := client.DeleteFlightService(context.Background(), "test-ns", "test-name", "test-ns")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrServiceUnavailable)
+	assert.Contains(t, err.Error(), "unexpected status 404")
+}
+
+func TestDeleteFlightServiceUnavailable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	client := NewHTTPFlightServiceClient(func() (string, error) { return server.URL, nil })
+	err := client.DeleteFlightService(context.Background(), "test-ns", "test-name", "test-ns")
 	assert.ErrorIs(t, err, ErrServiceUnavailable)
 }
 

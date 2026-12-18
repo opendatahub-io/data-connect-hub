@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	kustypes "sigs.k8s.io/kustomize/api/types"
 	"sigs.k8s.io/yaml"
 
@@ -230,7 +231,7 @@ func (r *DataConnectServiceReconciler) readPlatformConfig(ctx context.Context, n
 // *-secret-access ClusterRoles under config/base.
 // +kubebuilder:rbac:groups=dataconnecthub.opendatahub.io,resources=data-connections;data-connection-types,verbs=get;create;patch;delete
 // +kubebuilder:rbac:groups=dataconnecthub.opendatahub.io,resources=data-store,verbs=get
-// +kubebuilder:rbac:groups=dataconnecthub.opendatahub.io,resources=flight-services,verbs=create
+// +kubebuilder:rbac:groups=dataconnecthub.opendatahub.io,resources=flight-services,verbs=create;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps;serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=dch-rest-service-secret-access;dch-flight-service-secret-access,verbs=bind;escalate
@@ -297,6 +298,34 @@ func (r *DataConnectServiceReconciler) reconcileApplicationDeletion(ctx context.
 	return true, r.finalizeApplication(ctx, &cr, selected)
 }
 
+// ensureApplicationClaim adds the finalizer and acquires the cluster-wide
+// singleton claim. It returns done=true with the result to return when
+// reconciliation must stop, either because the claim could not be persisted
+// or another instance holds it.
+func (r *DataConnectServiceReconciler) ensureApplicationClaim(
+	ctx context.Context,
+	req ctrl.Request,
+	cr *dchv1alpha1.DataConnectService,
+	platCfg *platformConfig,
+) (ctrl.Result, bool, error) {
+	if !controllerutil.ContainsFinalizer(cr, finalizerName) {
+		controllerutil.AddFinalizer(cr, finalizerName)
+		if err := r.Update(ctx, cr); err != nil {
+			return ctrl.Result{}, true, err
+		}
+	}
+	claimed, err := r.claimApplication(ctx, cr)
+	if err != nil {
+		return ctrl.Result{}, true, err
+	}
+	if !claimed {
+		result, err := r.rejectApplication(ctx, req, platCfg, cr.Generation, "MultipleInstancesNotSupported",
+			"Another DataConnectService holds the cluster singleton claim")
+		return result, true, err
+	}
+	return ctrl.Result{}, false, nil
+}
+
 func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -343,19 +372,10 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		return r.rejectApplication(ctx, req, &platCfg, cr.Generation, "MultipleInstancesNotSupported", message)
 	}
 
-	// Ensure finalizer is present
-	if !controllerutil.ContainsFinalizer(&cr, finalizerName) {
-		controllerutil.AddFinalizer(&cr, finalizerName)
-		if err := r.Update(ctx, &cr); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	claimed, err := r.claimApplication(ctx, &cr)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if !claimed {
-		return r.rejectApplication(ctx, req, &platCfg, cr.Generation, "MultipleInstancesNotSupported", "Another DataConnectService holds the cluster singleton claim")
+	// Ensure finalizer is present and this instance holds the singleton claim
+	result, done, err := r.ensureApplicationClaim(ctx, req, &cr, &platCfg)
+	if done {
+		return result, err
 	}
 
 	log.Info("reconciling DataConnectService", "name", cr.Name, "namespace", cr.Namespace)
@@ -402,8 +422,20 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 			})
 		}
 	}
+
+	// Phase 2b: Render and apply custom connector deployments
+	if err := r.reconcileCustomConnectors(ctx, &cr, &platCfg); err != nil {
+		log.Error(err, "failed to reconcile custom connectors")
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
+			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "CustomConnectorError", err.Error())
+			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "CustomConnectorError", err.Error())
+			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionTrue, "ProvisioningComplete", "Manifests applied successfully")
+		})
+	}
+
 	// Phase 3: Ensure InitDataConnectionType CRs exist in the DCS namespace
 	r.ensureInitDataConnectionTypes(ctx, &cr)
+	r.ensureCustomConnectorIDCTs(ctx, &cr)
 
 	// Phase 4: Check all deployments are ready before declaring Ready
 	pendingDeployments, failedDeployments, err := r.pendingDeployments(ctx, &cr)
@@ -457,10 +489,18 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionTrue, "ProvisioningComplete", "Manifests applied successfully")
 		})
 	}
+	if err := r.registerCustomFlightServices(ctx, &cr); err != nil {
+		log.Error(err, "failed to register custom connector flight services")
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
+			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "FlightRegistrationError", err.Error())
+			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "FlightRegistrationError", err.Error())
+			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionTrue, "ProvisioningComplete", "Manifests applied successfully")
+		})
+	}
 
 	// All ready
 	var gatewayErr error
-	result, err := r.updateStatus(ctx, req, &platCfg, "Ready", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
+	result, err = r.updateStatus(ctx, req, &platCfg, "Ready", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 		r.setGlobalTenants(cr, globalNamespaces)
 		gatewayErr = r.gatewayStatus(ctx, cr, &platCfg)
 		r.setCondition(cr, conditionTypeReady, metav1.ConditionTrue, "Ready", "All resources reconciled and ready")
@@ -636,7 +676,10 @@ func (r *DataConnectServiceReconciler) reconcileManifests(
 	if cr.Spec.FlightService != nil {
 		flightPatches = buildServicePatches(nameFlightService, nameFlightServiceContainer, &cr.Spec.FlightService.ServiceOverrides)
 	}
-	gwPatches := buildGatewayPatches(&gw)
+	gwPatches, err := buildGatewayPatches(&gw)
+	if err != nil {
+		return err
+	}
 
 	patches := make([]kustypes.Patch, 0, len(restPatches)+len(flightPatches)+len(gwPatches))
 	patches = append(patches, restPatches...)
@@ -647,12 +690,12 @@ func (r *DataConnectServiceReconciler) reconcileManifests(
 		RelatedImageRestService:   r.RestImage,
 		RelatedImageFlightService: r.FlightImage,
 		RelatedImageKubeRbacProxy: r.KubeRbacProxyImage,
-		"GATEWAY_NAME":            gw.Name,
-		"GATEWAY_NAMESPACE":       gw.Namespace,
-		"OPERAND_NAMESPACE":       cr.Namespace,
+		paramsGatewayName:         gw.Name,
+		paramsGatewayNamespace:    gw.Namespace,
+		paramsOperandNamespace:    cr.Namespace,
 	}
 	if r.ControllerNamespace != "" {
-		paramsEnvOverrides["CONTROLLER_NAMESPACE"] = r.ControllerNamespace
+		paramsEnvOverrides[paramsControllerNamespace] = r.ControllerNamespace
 	}
 	resources, err := renderKustomization(r.ManifestsPath, manifestPath, patches, paramsEnvOverrides)
 	if err != nil {
@@ -1305,7 +1348,14 @@ func gatewayStatusAddress(gw *unstructured.Unstructured) string {
 // that happen to be present in the cache. Status counters must satisfy the
 // desired replica count, so an observed deployment with zero pods is not ready.
 func (r *DataConnectServiceReconciler) pendingDeployments(ctx context.Context, cr *dchv1alpha1.DataConnectService) (pending, failed []string, err error) {
-	for _, name := range []string{"dch-" + nameRestService, "dch-" + flightServiceResourceName(cr.Name)} {
+	names := make([]string, 0, 2+len(cr.Spec.CustomConnectors))
+	names = append(names, "dch-"+nameRestService, "dch-"+flightServiceResourceName(cr.Name))
+	// Custom connector entries get a dedicated flight-service deployment each;
+	// they gate readiness the same way as the main services.
+	for i := range cr.Spec.CustomConnectors {
+		names = append(names, "dch-"+customConnectorResourceName(cr.Name, cr.Spec.CustomConnectors[i].Name))
+	}
+	for _, name := range names {
 		var d appsv1.Deployment
 		if err := r.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: name}, &d); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -1385,7 +1435,7 @@ func (r *DataConnectServiceReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	// changes to it may affect rendered manifests.
 	//
 	// Externally-managed Secrets (TLS serving-certs, database secret) and
-	// the CA-bundle ConfigMap (flight-service-ca, populated by OpenShift
+	// the CA-bundle ConfigMap (service-ca-bundle, populated by OpenShift
 	// service-ca-operator) are NOT explicitly watched. Changes to these
 	// resources are detected on the next periodic reconcile (~5 min) via
 	// content-hash recomputation in annotateDeploymentsWithContentHash.
@@ -1405,6 +1455,11 @@ func (r *DataConnectServiceReconciler) SetupWithManager(mgr ctrl.Manager) error 
 			handler.EnqueueRequestsFromMapFunc(r.platformConfigToReconcile),
 			builder.WithPredicates(isPlatformConfig),
 		)
+	// Gateway API is optional. Watch HTTPRoutes only when the CRD is served so
+	// clusters without Gateway API support can still start the controller.
+	if _, err := mgr.GetRESTMapper().RESTMapping(schema.GroupKind{Group: gatewayAPIGroup, Kind: kindHTTPRoute}, "v1"); err == nil {
+		b = b.Owns(&gatewayv1.HTTPRoute{}, builder.WithPredicates(ownsPredicate))
+	}
 	if r.GlobalNamespaceConfig.Enabled {
 		b = b.WatchesRawSource(source.Kind(mgr.GetCache(), &corev1.Namespace{},
 			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, ns *corev1.Namespace) []reconcile.Request {

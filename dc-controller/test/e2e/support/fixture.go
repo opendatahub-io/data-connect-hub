@@ -29,6 +29,8 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -70,6 +72,7 @@ type E2EFixture struct {
 	dcsKey                           types.NamespacedName
 	flightServiceName                string
 	originalFlightDeploymentStrategy *appsv1.DeploymentStrategy
+	postgresPassword                 string
 }
 
 // NewE2EFixture creates a fixture with the names and context used by the suite.
@@ -128,6 +131,8 @@ func (e *E2EFixture) Setup(managerImage, restImage, flightImage string) {
 	scheme := runtime.NewScheme()
 	Expect(appsv1.AddToScheme(scheme)).To(Succeed())
 	Expect(corev1.AddToScheme(scheme)).To(Succeed())
+	Expect(networkingv1.AddToScheme(scheme)).To(Succeed())
+	Expect(rbacv1.AddToScheme(scheme)).To(Succeed())
 	Expect(dchv1alpha1.AddToScheme(scheme)).To(Succeed())
 	e.k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
 	Expect(err).NotTo(HaveOccurred())
@@ -148,6 +153,7 @@ func (e *E2EFixture) Setup(managerImage, restImage, flightImage string) {
 	By("deploying the DCH PostgreSQL database")
 	postgresPassword, err := newTestPassword()
 	Expect(err).NotTo(HaveOccurred())
+	e.postgresPassword = postgresPassword
 	Expect(installTestPostgres(applicationNamespace, postgresPassword)).To(Succeed())
 
 	By("creating REST and Flight TLS secrets signed by the test CA")

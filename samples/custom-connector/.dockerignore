@@ -1,0 +1,5 @@
+# Keep local build state and secrets out of the image build context.
+target/
+config.yaml
+tls.key
+tls.crt
