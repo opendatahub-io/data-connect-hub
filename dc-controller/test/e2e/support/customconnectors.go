@@ -662,9 +662,18 @@ func (e *E2EFixture) assertCustomConnectorProviderRegistered(entryName, provider
 // DataConnectService to settle, restoring the shared state for later specs.
 func (e *E2EFixture) ResetCustomConnector() {
 	current := &dchv1alpha1.DataConnectService{}
-	if err := e.k8sClient.Get(e.ctx, e.dcsKey, current); err != nil {
-		return
-	}
+	// A transient lookup failure must not silently skip the entry reset: the
+	// next spec would inherit the entries and fail its DCS patch on the
+	// generation check. Only a missing DataConnectService skips it; the
+	// suite-owned TLS secrets are deleted either way.
+	Eventually(func(g Gomega) {
+		err := e.k8sClient.Get(e.ctx, e.dcsKey, current)
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		g.Expect(err).NotTo(HaveOccurred(), "failed to read the DataConnectService during cleanup")
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
 	if len(current.Spec.CustomConnectors) > 0 {
 		patched := e.patchDCS(func(dcs *dchv1alpha1.DataConnectService) {
 			dcs.Spec.CustomConnectors = nil
