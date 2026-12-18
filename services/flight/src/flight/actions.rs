@@ -209,14 +209,7 @@ impl DataIngestionService {
                         let registered_services: Vec<FlightServiceResource> = services
                             .items
                             .into_iter()
-                            .filter(|service| {
-                                service.resource.status.ready
-                                    && !service
-                                        .resource
-                                        .supported_connectors
-                                        .iter()
-                                        .any(|name| local_names.contains(name))
-                            })
+                            .filter(|service| contributes_new_connectors(service, &local_names))
                             .collect();
                         let results = stream::iter(registered_services)
                             .map(|service| {
@@ -399,23 +392,37 @@ struct SupportedConnectorRow {
     supported_formats: Vec<String>,
 }
 
+/// contributes_new_connectors reports whether a registered service offers at
+/// least one connector the local registry does not serve. Overlapping names
+/// must not discard the whole service: its unique connectors still belong in
+/// the response, and the per-row merge keeps the local row on a clash. The
+/// default flight service itself advertises exactly the local set, so it
+/// never qualifies and is not discovered.
+fn contributes_new_connectors(
+    service: &FlightServiceResource,
+    local_names: &std::collections::HashSet<String>,
+) -> bool {
+    service.resource.status.ready
+        && service
+            .resource
+            .supported_connectors
+            .iter()
+            .any(|name| !local_names.contains(name))
+}
+
 fn merge_registered_connectors(
     rows: &mut Vec<SupportedConnectorRow>,
     local_names: &std::collections::HashSet<String>,
     services: &[FlightServiceResource],
 ) {
     for service in services {
-        if !service.resource.status.ready
-            || service
-                .resource
-                .supported_connectors
-                .iter()
-                .any(|name| local_names.contains(name))
-        {
+        if !service.resource.status.ready {
             continue;
         }
+        // Merge names one at a time: a clash must not discard the service's
+        // other connectors, and the local row wins on a clash.
         for name in &service.resource.supported_connectors {
-            if rows.iter().any(|row| row.name == *name) {
+            if local_names.contains(name) || rows.iter().any(|row| row.name == *name) {
                 continue;
             }
             rows.push(SupportedConnectorRow {
@@ -517,5 +524,45 @@ mod tests {
         merge_registered_connectors(&mut rows, &local, &services);
 
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn overlapping_service_contributes_only_new_connectors() {
+        let mut rows = vec![SupportedConnectorRow {
+            name: "postgres".to_string(),
+            description: "built-in".to_string(),
+            supported_formats: vec!["tabular".to_string()],
+        }];
+        let local = std::collections::HashSet::from(["postgres".to_string()]);
+
+        merge_registered_connectors(&mut rows, &local, &[service("hybrid", true, &["postgres", "sample"])]);
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "postgres");
+        assert_eq!(rows[0].description, "built-in");
+        assert_eq!(rows[1].name, "sample");
+        assert_eq!(rows[1].supported_formats, vec!["tabular"]);
+    }
+
+    #[test]
+    fn discovery_selects_services_with_new_connectors_only() {
+        let local = std::collections::HashSet::from(["postgres".to_string()]);
+
+        // An overlapping offer is selected: its unique connectors matter.
+        assert!(contributes_new_connectors(
+            &service("hybrid", true, &["postgres", "sample"]),
+            &local
+        ));
+        // An all-local offer (the default flight service itself) is not.
+        assert!(!contributes_new_connectors(
+            &service("default-flight", true, &["postgres"]),
+            &local
+        ));
+        // Unready or empty offers are not.
+        assert!(!contributes_new_connectors(
+            &service("unready", false, &["sample"]),
+            &local
+        ));
+        assert!(!contributes_new_connectors(&service("empty", true, &[]), &local));
     }
 }
