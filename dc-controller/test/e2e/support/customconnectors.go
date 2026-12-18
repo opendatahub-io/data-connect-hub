@@ -53,14 +53,23 @@ const (
 	// specs.
 	customConnectorEntryAlt = "e2e-custom-2"
 
+	// sampleConnectorEntry names the entry used by the sample connector
+	// spec. It is distinct from customConnectorEntry so the connection type
+	// it registers (which the append-only REST API cannot delete) does not
+	// shadow the rows the later specs verify.
+	sampleConnectorEntry = "e2e-sample"
+
 	// labelCustomConnectorKey marks resources belonging to a customConnectors
 	// entry; mirrors the controller's unexported constant.
 	labelCustomConnectorKey = "dataconnecthub.opendatahub.io/custom-connector"
 )
 
-// customConnectorEntryNames lists every entry name the suite creates, so the
-// shared-state reset can remove all of their TLS secrets.
+// customConnectorEntryNames lists the entries the multi-entry specs create.
 var customConnectorEntryNames = []string{customConnectorEntry, customConnectorEntryAlt}
+
+// customConnectorSecretNames lists every entry whose TLS secret the suite may
+// create, so the shared-state reset removes all of them.
+var customConnectorSecretNames = []string{customConnectorEntry, customConnectorEntryAlt, sampleConnectorEntry}
 
 // builtInFlightConnectorNames lists the connectors compiled into the standard
 // Flight service image.
@@ -89,7 +98,7 @@ func (e *E2EFixture) AddCustomConnector(image string) {
 	e.assertCustomConnectorDeployment(customConnectorEntry, image)
 	e.assertCustomConnectorConfig(customConnectorEntry)
 	e.waitForCustomConnectorIDCTCompleted(customConnectorEntry)
-	e.assertCustomConnectorRegistered(customConnectorEntry)
+	e.assertCustomConnectorRegistered(customConnectorEntry, customConnectorEntry, "HOST")
 }
 
 // RunSampleCustomConnector deploys the real sample connector image and verifies
@@ -103,12 +112,12 @@ func (e *E2EFixture) RunSampleCustomConnector(image string) {
 	entry := sampleCustomConnectorEntry(image)
 	e.addCustomConnectorEntries(entry)
 
-	e.assertCustomConnectorDeployment(customConnectorEntry, image)
-	e.assertSampleConnectorCryptoBootstrapped(customConnectorEntry)
-	e.assertSampleCustomConnectorConfig(customConnectorEntry)
-	e.waitForSampleCustomConnectorIDCTCompleted(customConnectorEntry)
-	e.assertCustomConnectorRegistered(customConnectorEntry)
-	e.assertCustomConnectorProviderRegistered(customConnectorEntry, "sample")
+	e.assertCustomConnectorDeployment(sampleConnectorEntry, image)
+	e.assertSampleConnectorCryptoBootstrapped(sampleConnectorEntry)
+	e.assertSampleCustomConnectorConfig(sampleConnectorEntry)
+	e.waitForSampleCustomConnectorIDCTCompleted(sampleConnectorEntry)
+	e.assertCustomConnectorRegistered(sampleConnectorEntry, "sample", "URI")
+	e.assertCustomConnectorProviderRegistered(sampleConnectorEntry, "sample")
 }
 
 // RemoveCustomConnector adds the customConnectors entry, removes it again, and
@@ -164,7 +173,7 @@ func (e *E2EFixture) RunCustomConnectorsSideBySide(image string) {
 		e.assertCustomConnectorDeployment(entryName, image)
 		e.assertCustomConnectorConfig(entryName)
 		e.waitForCustomConnectorIDCTCompleted(entryName)
-		e.assertCustomConnectorRegistered(entryName)
+		e.assertCustomConnectorRegistered(entryName, entryName, "HOST")
 	}
 }
 
@@ -346,13 +355,13 @@ func sampleCustomConnectorEntry(image string) dchv1alpha1.CustomConnector {
 	// Mirrors the connectionType documented in docs/user-guide/custom-connector.md
 	// so the suite exercises the same CR shape end users deploy.
 	return dchv1alpha1.CustomConnector{
-		Name:  customConnectorEntry,
+		Name:  sampleConnectorEntry,
 		Image: image,
 		ServiceConfig: &dchv1alpha1.CustomConnectorServiceConfig{
 			ImagePullPolicy: ptr.To(corev1.PullIfNotPresent),
 		},
 		ConnectionType: &dchv1alpha1.CustomConnectionType{
-			Name:        customConnectorEntry,
+			Name:        sampleConnectorEntry,
 			Provider:    "sample",
 			Label:       ptr.To("Sample"),
 			Description: ptr.To("Sample custom connector"),
@@ -627,8 +636,11 @@ func (e *E2EFixture) waitForSampleCustomConnectorIDCTCompleted(entryName string)
 }
 
 // assertCustomConnectorRegistered verifies the entry's flight service
-// registration and connection type in the metadata database.
-func (e *E2EFixture) assertCustomConnectorRegistered(entryName string) {
+// registration and connection type in the metadata database. The connection
+// type check matches the persisted provider and required credentials field,
+// not just the row name: earlier specs leave append-only rows behind, and a
+// stale row from a differently-shaped entry must not pass for this one.
+func (e *E2EFixture) assertCustomConnectorRegistered(entryName, provider, credentialsField string) {
 	instanceName := customConnectorInstanceName(entryName)
 	By(fmt.Sprintf("verifying the %s flight service registration in the metadata database", entryName))
 	Eventually(func(g Gomega) {
@@ -639,9 +651,15 @@ func (e *E2EFixture) assertCustomConnectorRegistered(entryName string) {
 
 	By(fmt.Sprintf("verifying the %s connection type in the metadata database", entryName))
 	Eventually(func(g Gomega) {
-		count, err := e.psqlCount("data_connection_types", entryName)
+		count, err := e.psqlCountForQuery(fmt.Sprintf(
+			"SELECT count(*) FROM data_connection_types WHERE data->'resource'->>'name' = '%s' "+
+				"AND data->'resource'->>'provider' = '%s' "+
+				"AND jsonb_array_length(data->'resource'->'credentials_fields') = 1 "+
+				"AND data->'resource'->'credentials_fields'->0->>'name' = '%s'",
+			entryName, provider, credentialsField))
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(count).To(Equal(1), "expected one data_connection_types row for %s", entryName)
+		g.Expect(count).To(Equal(1), "expected one data_connection_types row for %s with provider %s and the %s field",
+			entryName, provider, credentialsField)
 	}, 2*time.Minute, 5*time.Second).Should(Succeed())
 }
 
@@ -683,7 +701,7 @@ func (e *E2EFixture) ResetCustomConnector() {
 	}
 
 	// The TLS secrets are created by the suite rather than the controller.
-	for _, entryName := range customConnectorEntryNames {
+	for _, entryName := range customConnectorSecretNames {
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 			Name:      customConnectorInstanceName(entryName) + "-tls",
 			Namespace: applicationNamespace,
