@@ -484,7 +484,10 @@ pub async fn delete_flight_service_by_name(
         .into_iter()
         .find(|flight| flight.resource.name == query.name && flight.resource.namespace == query.namespace)
     {
-        service.meta_store.delete_flight_service(&flight.metadata.id).await?;
+        let deleted = service.meta_store.delete_flight_service(&flight.metadata.id).await?;
+        service
+            .evict_flight_client(deleted.resource.internal_url.as_str())
+            .await;
         audit_data_connection_types(service.as_ref()).await?;
     }
     Ok(HttpResponse::NoContent().finish())
