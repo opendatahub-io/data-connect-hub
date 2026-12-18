@@ -843,15 +843,15 @@ func findRestServiceAccount(resources []*unstructured.Unstructured) string {
 	return ""
 }
 
-// setConfigMapDiscoveryIdentity writes the discovery identity of the REST
-// service account into the auth section of the flight ConfigMaps whose name
-// matches flightName.
-func setConfigMapDiscoveryIdentity(resources []*unstructured.Unstructured, namespace, restServiceAccount, flightName string) error {
-	if restServiceAccount == "" {
+// setConfigMapDiscoveryIdentity writes the exempt discovery caller identity
+// into the auth section of the flight ConfigMaps whose name matches
+// flightName.
+func setConfigMapDiscoveryIdentity(resources []*unstructured.Unstructured, namespace, discoveryServiceAccount, flightName string) error {
+	if discoveryServiceAccount == "" {
 		return nil
 	}
 
-	identity := fmt.Sprintf("system:serviceaccount:%s:%s", namespace, restServiceAccount)
+	identity := fmt.Sprintf("system:serviceaccount:%s:%s", namespace, discoveryServiceAccount)
 	for _, obj := range resources {
 		if obj.GetKind() != kindConfigMap || !strings.Contains(obj.GetName(), flightName) {
 			continue
@@ -870,6 +870,55 @@ func setConfigMapDiscoveryIdentity(resources []*unstructured.Unstructured, names
 		auth["discovery_service_account"] = identity
 		if err := setConfigMapTOML(obj, config, data); err != nil {
 			return fmt.Errorf("updating flight-service ConfigMap %q: %w", obj.GetName(), err)
+		}
+	}
+	return nil
+}
+
+// allowDiscoveryIngress appends an ingress rule to the rendered NetworkPolicies
+// admitting the DataConnectService's default Flight service pods, so their
+// connector discovery DoAction calls reach the custom Flight service. The base
+// NetworkPolicy admits only the REST service and the gateway. The rule cannot
+// live in the base manifest because renameFlightServiceResource rewrites any
+// "flight-service" string into the custom instance's own name; the render
+// starts from a fresh build on every reconcile, so appending is idempotent.
+func allowDiscoveryIngress(resources []*unstructured.Unstructured, namespace, crName string) error {
+	for _, obj := range resources {
+		if obj.GetKind() != kindNetworkPolicy {
+			continue
+		}
+		ingress, found, err := unstructured.NestedSlice(obj.Object, "spec", "ingress")
+		if err != nil {
+			return fmt.Errorf("reading NetworkPolicy %q ingress: %w", obj.GetName(), err)
+		}
+		if !found {
+			continue
+		}
+		rule := map[string]any{
+			"from": []any{
+				map[string]any{
+					"namespaceSelector": map[string]any{
+						"matchLabels": map[string]any{
+							"kubernetes.io/metadata.name": namespace,
+						},
+					},
+					"podSelector": map[string]any{
+						"matchLabels": map[string]any{
+							labelAppName: flightServiceResourceName(crName),
+						},
+					},
+				},
+			},
+			"ports": []any{
+				map[string]any{
+					"protocol": "TCP",
+					"port":     int64(8443),
+				},
+			},
+		}
+		ingress = append(ingress, rule)
+		if err := unstructured.SetNestedSlice(obj.Object, ingress, "spec", "ingress"); err != nil {
+			return fmt.Errorf("updating NetworkPolicy %q ingress: %w", obj.GetName(), err)
 		}
 	}
 	return nil

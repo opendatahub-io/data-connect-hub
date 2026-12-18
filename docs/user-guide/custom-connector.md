@@ -1,0 +1,671 @@
+# DCH Bring Your Own Connector (BYOC)
+
+DCH provides connectors such as Postgres, S3, Milvus and few others.
+This guide shows how to build, deploy, test and implement your own connector. The guide is divided into two parts.The first part is to get familiar the whole process of build, deploy, test of a connector by using the provided sample connector. The second part gets into the details and provide guidance on how to build a more realistic connector in `Rust`.
+
+## Table of Contents
+- [DCH Bring Your Own Connector (BYOC)](#dch-bring-your-own-connector-byoc)
+  - [Table of Contents](#table-of-contents)
+  - [Prerequisites](#prerequisites)
+  - [Set variables](#set-variables)
+  - [Build, deploy, and test sample connector](#build-deploy-and-test-sample-connector)
+    - [Create sample connector crate](#create-sample-connector-crate)
+    - [Compile and run tests](#compile-and-run-tests)
+    - [Build and push connector image](#build-and-push-connector-image)
+    - [Deploy connector on cluster](#deploy-connector-on-cluster)
+    - [Verify connector](#verify-connector)
+    - [Get all supported connectors](#get-all-supported-connectors)
+    - [Verify connection type](#verify-connection-type)
+    - [Create connection using custom connection type](#create-connection-using-custom-connection-type)
+    - [Get data from a custom connection](#get-data-from-a-custom-connection)
+    - [Summary](#summary)
+  - [Custom connector development guide](#custom-connector-development-guide)
+
+## Prerequisites
+
+1. An OpenShift cluster with DCH installed. Refer to [Getting Started Guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/getting-started-ocp.md) for details. You will be building, testing custom connectors in this DCH instance.
+2. Rust stable 1.96+ (`rustup`, `cargo`). Connectors are written in Rust.
+3. Access to the DCH source (git@github.com:opendatahub-io/data-connect-hub.git) or a local clone where you can find the sample connector.
+4. Container tooling (Docker or Podman) to build custom connector images. This guide uses Docker.
+5. A container registry you can push connector images (e.g. `quay.io/your-org/...`).
+6. A reachable instance of your data source for testing; for example, a Postgres instance if you want to eventually extend the sample connector to support Postgres.
+7. Make sure your DCH installation supports custom connector:
+    ```bash
+    oc get crds dataconnectservices.dataconnecthub.opendatahub.io  -o yaml | fgrep "customConnectors:"
+    ```
+    You should see `customConnectors` as follows. If you don't see then the DCH installation needs to be updated to a newer version **before going any further**:
+
+    ```console
+    customConnectors:
+    ```
+8. An instance of `DataConnectService` CR since you will update this CR to add the sample connector. We will use the `default-dataconnectservice` instance:
+    ```bash
+    oc get DataConnectService default-dataconnectservice -n redhat-dch-infra
+    ```
+    You should see:
+    ```console
+    NAME                         PHASE   AGE
+    default-dataconnectservice   Ready   3d22h
+
+## Set variables
+
+Before running the commands below, review and set these variables for your cluster. 
+
+```bash
+# Existing DCH installation and DataConnectService.
+export GW_HOST=`oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}'`
+export GW_URL="https://${GW_HOST}"
+
+export DCH_NAMESPACE=redhat-dch-infra
+export DCS=default-dataconnectservice
+export TENANT_NAMESPACE=dch-tenant-a
+
+# Namespace where the Gateway HTTPRoutes live. This defaults to the applications namespace (for example redhat-ods-applications)
+export ROUTE_NAMESPACE=redhat-ods-applications
+
+# Follow  [Getting Started Guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/getting-started-ocp.md) to get user_token
+export DCH_TOKEN=$user_token
+export TENANT_DB_SECRET=tenant-database-secret # from getting-started-ocp.md
+
+# Image registry - You need to provide an image registry.
+export CONTAINER_REGISTRY=<quay.io/your-org>
+
+# Sample connector.
+export CONNECTOR_NAME=sample-connector
+export CONNECTOR_TYPE_NAME=sample-type
+export CONNECTOR_TYPE_PROVIDER=sample # Must be 'sample' as defined in connector.rs
+export CONNECTOR_IMAGE=data-connect-hub-sample-connector:0.1.0
+```
+
+## Build, deploy, and test sample connector
+
+### Create sample connector crate
+
+- Clone DCH repo:
+  ```bash
+  git clone git@github.com:opendatahub-io/data-connect-hub.git
+  ```
+
+- Copy the sample connector from the DCH repo:
+  ```
+  cd data-connect-hub
+  cp -r samples/custom-connector sample-connector
+  cd sample-connector
+  ```
+
+- Run the following to point the DCH dependencies at the git repository since the sample connector's local `path` dependencies only resolve inside a DCH
+  clone:
+  ```bash
+  sed -i \
+    -e 's|name = "custom-connector"|name = "sample-flight-service"|' \
+    -e 's|{ path = "../../libs/commons" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
+    -e 's|{ path = "../../services/flight", default-features = false }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git", default-features = false }|' \
+    -e 's|{ path = "../../libs/fips-utils" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
+    -e 's|{ path = "../../libs/kube-utils" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
+    -e 's|{ path = "../../libs/pg-meta-store" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
+    Cargo.toml
+  ```
+
+  **Notes:**
+  - Updating `custom-connector` to `sample-flight-service` is deliberate so you can recall to update to a suitable name.
+  - `default-features = false` in flight service turns **off** all built-in
+  connectors (postgres, sqlite, s3, milvus, elasticsearch, neo4j,
+  uri, etc ...), so the binary contains only the sample connector.
+
+### Compile and run tests
+
+  - List the sample files:
+    ```bash
+    ls src
+    ```
+    You should see:
+    ```
+    connector.rs  main.rs
+    ```
+- As a first sanity check, run the example's tests — they should all pass:
+
+
+  ```bash
+  cargo fmt --check
+  cargo test
+  ```
+
+  You should see output similar to:
+  ```console
+  ...
+  running 9 tests
+  test connector::tests::audit_query_honors_the_log_queries_flag ... ok
+  test connector::tests::audit_query_truncates_long_queries ... ok
+  test connector::tests::audit_records_do_not_change_reader_behavior ... ok
+  test connector::tests::check_connection_succeeds ... ok
+  test connector::tests::get_reader_serves_the_connection_when_uri_is_absent ... ok
+  test connector::tests::get_reader_serves_the_connection_when_uri_is_present ... ok
+  test connector::tests::list_tables_reports_the_static_table ... ok
+  test connector::tests::read_tabular_streams_a_single_batch ... ok
+  test connector::tests::schema_returns_the_static_table_schema ... ok
+
+  test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  ```
+
+  **Note:** If you get error such as `failed to run custom build command for openssl-sys v0.9.118`, then you need to install `pkg-config` and OpenSSL development files. On Ubuntu/Debian, that would be:
+  ```bash
+  sudo apt update
+  sudo apt install pkg-config libssl-dev
+  ```
+
+### Build and push connector image
+- Copy `rust-toolchain.toml`, `Containerfile` and adapt for the sample as follows:
+
+  ```bash
+  cp ../services/flight/Containerfile ../rust-toolchain.toml .
+  mkdir -p config/openssl
+  cp ../config/openssl/fips.cnf config/openssl/
+  sed -i \
+    -e 's|^COPY libs/ ./libs/$|COPY src/ ./src/|' \
+    -e '/^COPY connectors\//d' \
+    -e '/^COPY services\//d' \
+    -e 's|cargo build --release -p flight-service|cargo build --release|' \
+    -e 's|flight-service|sample-flight-service|g' \
+    -e 's|Flight Service (gRPC/Arrow Flight)|custom connector Flight service|' \
+    Containerfile
+  ```
+  **Notes:**
+  - The copied `rust-toolchain.toml` pins the same Rust version DCH builds with, and
+  the sample's `.dockerignore` keeps `target/` and local test secrets such as `config.yaml` out of the build context.
+  - The runtime stage of `services/flight/Containerfile` installs the FIPS OpenSSL
+  configuration, so `config/openssl/fips.cnf` must be part of the build context.
+  - `sample-flight-service` matches the crate name chosen in a previous step. 
+
+- Build and push:
+  ```bash
+  docker build -f Containerfile -t $CONTAINER_REGISTRY/$CONNECTOR_IMAGE .
+  docker push $CONTAINER_REGISTRY/$CONNECTOR_IMAGE
+  ```
+
+### Deploy connector on cluster
+
+- Get the DataConnectService CR:
+  ```bash
+  oc get dataconnectservice -n $DCH_NAMESPACE
+  ```
+  You should see:
+  ```console
+  NAME                         AGE
+  default-dataconnectservice   9d
+  ```
+ - Add the sample connector to the DataConnectService CR:
+   ```bash
+   oc patch dataconnectservice $DCS -n $DCH_NAMESPACE --type=merge -p '
+   {"spec":
+     {"customConnectors":
+       [
+        {
+          "name":"'"$CONNECTOR_NAME"'",
+          "image":"'"$CONTAINER_REGISTRY/$CONNECTOR_IMAGE"'",
+          "connectionType":
+            {
+              "name":"'"$CONNECTOR_TYPE_NAME"'",
+              "provider":"'"$CONNECTOR_TYPE_PROVIDER"'",
+              "label":"Sample",
+              "description":"Sample custom connector",
+              "credentialsFields":[
+                {
+                  "name": "URI",
+                  "label": "Connection URI",
+                  "required": true,
+                  "type": "string",
+                  "sensitive": false
+                }
+              ]
+            },
+          "serviceConfig":
+          {
+            "replicas":1
+          }
+        }
+       ]
+      }
+    }'
+   ```
+
+  
+
+- Get the DataConnectService CR again with `yaml` output:
+  ```bash
+  oc get dataconnectservice $DCS -n $DCH_NAMESPACE -o yaml
+  ```
+  You should see something similar to:
+  ```console
+  ...
+  spec:
+    customConnectors:
+    - connectionType:
+      credentialsFields:
+        - label: Connection URI
+          name: URI
+          required: true
+          sensitive: false
+          type: string
+        description: Sample custom connector
+        label: Sample
+        name: sample-type-name
+        provider: sample-type-provider
+      image: shdocker007/data-connect-hub-sample-connector:0.1.0
+      name: sample
+      serviceConfig:
+        replicas: 1
+  ...
+  status:
+    conditions:
+  - lastTransitionTime: "2026-11-20T17:25:32Z"
+    message: All resources reconciled and ready
+    observedGeneration: 6
+    reason: Ready
+    status: "True"
+    type: Ready
+  - lastTransitionTime: "2026-11-09T17:19:00Z"
+    message: Manifests applied successfully
+    observedGeneration: 6
+    reason: ProvisioningComplete
+    status: "True"
+    type: ProvisioningSucceeded
+  ```
+  **Notes**:
+  - Make sure the `status.message` is `All resources reconciled and ready`, `status.reason` is `Ready`, and `status.status` is `True`.
+
+### Verify connector
+Here are the step to verify the newly added sample connector.
+The DCH operator creates a number of resources for the sample connector:
+- Pods:
+  ```bash
+  oc get po -n $DCH_NAMESPACE -l app.kubernetes.io/name=$DCS-$CONNECTOR_NAME
+  ```
+  You should see running pod:
+  ```console
+  NAME                                                     READY   STATUS    RESTARTS   AGE
+  dch-default-dataconnectservice-sample-connector-7cc7c8d68c44wwk   1/1     Running   0          14m
+  ```
+- Service:
+  ```bash
+  oc get svc -n $DCH_NAMESPACE -l app.kubernetes.io/name=$DCS-$CONNECTOR_NAME
+  ```
+  You should see:
+  ```console
+  NAME                                    TYPE        CLUSTER-IP       EXTERNAL-IP   PORT(S)             AGE
+  dch-default-dataconnectservice-sample-connector     ClusterIP   172.30.247.130   <none>        8443/TCP,9090/TCP   17m
+  ```
+
+- `httproute` pointing to the service and the gateway:
+    ```bash
+    oc get httproute -n $ROUTE_NAMESPACE  $DCS-$CONNECTOR_NAME-route -o yaml
+    ```
+
+    You should see the routing setup for `Gateway` and sample connector Flight service:
+    ```console
+    spec:
+      parentRefs:
+      - group: gateway.networking.k8s.io
+        kind: Gateway
+        name: data-science-gateway
+        namespace: openshift-ingress
+      rules:
+      - backendRefs:
+        - group: ""
+          kind: Service
+          name: dch-default-dataconnectservice-sample-connector
+          namespace: redhat-dch-infra
+          port: 8443
+          weight: 1
+        matches:
+        - headers:
+          - name: x-custom-provider
+            type: Exact
+            value: sample
+          path:
+            type: PathPrefix
+            value: /grpc.health.v1.Health
+        - headers:
+          - name: x-custom-provider
+            type: Exact
+            value: sample
+          path:
+            type: PathPrefix
+            value: /arrow.flight.protocol.FlightService
+    status:
+      parents:
+      - conditions:
+        - lastTransitionTime: "2026-12-16T15:20:33Z"
+          message: Route was valid
+          observedGeneration: 1
+          reason: Accepted
+          status: "True"
+          type: Accepted
+        - lastTransitionTime: "2026-12-16T15:20:33Z"
+          message: All references resolved
+          observedGeneration: 1
+          reason: ResolvedRefs
+          status: "True"
+          type: ResolvedRefs
+        controllerName: openshift.io/gateway-controller/v1
+        parentRef:
+          group: gateway.networking.k8s.io
+          kind: Gateway
+          name: data-science-gateway
+          namespace: openshift-ingress
+      
+    ```
+
+    The route should report both `Accepted=True` and `ResolvedRefs=True` in
+    `status.parents`. The `x-custom-provider` header selects this custom Flight service without
+    intercepting the REST routes.
+
+### Get all supported connectors
+
+After the custom Flight service is ready and registered, clients can check if the custom connector
+has been added to the list of supported connectors:
+
+Install the Flight extra for the Python SDK if needed:
+
+```bash
+pip install "data-connect-hub[flight]"
+```
+
+```bash
+python3 - <<'PY'
+import os
+
+from data_connect_hub import DataConnectClient
+
+client = DataConnectClient(
+    endpoint=os.environ["GW_HOST"],
+    token=os.environ["DCH_TOKEN"],
+    tenant_id=os.environ["TENANT_NAMESPACE"],
+    insecure=os.getenv("DCH_INSECURE", "").lower() in ("1", "true", "yes"),
+)
+
+connectors = client.server_info()["supported_connectors"]
+print("Discovered connectors:", connectors)
+assert "sample" in connectors, "sample was not returned by GetSupportedConnectors"
+PY
+```
+You should see `sample` in the list:
+```bash
+Discovered connectors: ['postgres', 'milvus', 'sqlite', 'elasticsearch', 'uri', 'neo4j', 's3', 'sample']
+```
+
+### Verify connection type
+
+The controller creates the custom connection type automatically. Get and exam the sample connection type as follows:
+- Get `sample` connection type ID:
+  ```bash
+  export SAMPLE_CONNECTION_TYPE_ID=$(curl -sk \
+    -H "Authorization: Bearer $DCH_TOKEN" \
+    -H "x-tenant-id: $TENANT_NAMESPACE" \
+    "$GW_URL/api/v1alpha1/data/connection-types" | \
+    jq -r '.items[] | select(.resource.name == "'"$CONNECTOR_TYPE_NAME"'" and .resource.provider == "'"$CONNECTOR_TYPE_PROVIDER"'") | .metadata.id' | head -n 1)
+  test -n "$SAMPLE_CONNECTION_TYPE_ID"
+  echo "$SAMPLE_CONNECTION_TYPE_ID"
+  ```
+  You should see similar to:
+  ```console
+  a9ce4fa1-7d54-4775-a3d1-0c9230248359
+  ```
+- Get `sample` connection type using ID:
+  ```sh
+  curl -k -H "Authorization: Bearer $DCH_TOKEN" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connection-types/${SAMPLE_CONNECTION_TYPE_ID}" | jq .
+  ```
+  You should see similar to:
+  ```console
+  {
+    "metadata": {
+      "id": "a9ce4fa1-7d54-4775-a3d1-0c9230248359",
+      "tenant_id": "redhat-dch-infra",
+      "created_at": "2026-12-16T15:20:34Z",
+      "updated_at": "2026-12-16T15:20:52Z"
+    },
+    "resource": {
+      "name": "sample-type",
+      "label": "Sample",
+      "provider": "sample",
+      "description": "Sample custom connector",
+      "credentials_fields": [
+        {
+          "name": "URI",
+          "label": "Connection URI",
+          "required": true,
+          "type": "string",
+          "sensitive": false,
+          "multiple": false
+        }
+      ]
+    },
+    "status": {
+      "supported_formats": [
+        "tabular"
+      ],
+      "flight_ready": true,
+      "flight_url": "https://dch-default-dataconnectservice-sample-connector.redhat-dch-infra.svc:8443",
+      "updated_at": "2026-12-16T15:20:52Z"
+    }
+  }
+  ```
+  **Notes:**
+  - `flight_url` is the internal Flight service endpoint for the sample connector matching with the service listed above.
+  - `flight_ready` being `true`means DCH knows a Flight service exists at `flight_url`.
+  - The connector type `provider` is `sample`.
+  - The connector type supports the `tabular` format. 
+  - If the connection type is not present, inspect the `InitDataConnectionType` resource:
+    ```bash
+    oc get initdataconnectiontype -n "$DCH_NAMESPACE" \
+      "$DCS-$CONNECTOR_NAME" -o yaml
+    ```
+
+### Create connection using custom connection type
+- We will reuse the `$TENANT_DB_SECRET` setup in [Getting Started Guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/getting-started-ocp.md). As with the default flight service, we also need to grant the sample connector access connection secrets in a tenant namespace by creating role binding for its service account:
+  ```bash
+  oc apply -f - <<EOF
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: dch-sample-secret-reader
+    namespace: $TENANT_NAMESPACE
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: Role
+    name: dch-flight-secret-reader
+  subjects:
+    - kind: ServiceAccount
+      name: dch-$DCS-$CONNECTOR_NAME-sa
+      namespace: $DCH_NAMESPACE
+  EOF
+  ```
+  Here is the role `dch-flight-secret-reader` again:
+  ```bash
+  oc get role dch-flight-secret-reader -n $TENANT_NAMESPACE -o yaml
+  ```
+  You should see:
+  ```console
+  ...
+  rules:
+  - apiGroups:
+    - ""
+    resourceNames:
+    - tenant-database-secret
+    resources:
+    - secrets
+    verbs:
+    - get
+  ```
+
+- Create a connection using `sample` connection type and the secret:
+  ```bash
+  curl -sk -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $DCH_TOKEN" -H "x-tenant-id: $TENANT_NAMESPACE" -d '{
+    "name": "sample-connection",
+    "data_connection_type_id": "'$SAMPLE_CONNECTION_TYPE_ID'",
+    "format": "tabular",
+    "credentials_ref": {"secret": "'$TENANT_DB_SECRET'"},
+    "properties": {}
+    }'  "$GW_URL/api/v1alpha1/data/connections" | jq .
+  ```
+  You should see similar to:
+  ```console
+  {
+    "metadata": {
+      "id": "8579f9e3-e6d4-44e3-989e-b385c9f4c4ef",
+      "tenant_id": "dch-tenant-a",
+      "created_at": "2026-12-16T15:32:47Z",
+      "updated_at": "2026-12-16T15:32:47Z"
+    },
+    "resource": {
+      "name": "sample-connection",
+      "data_connection_type_id": "a9ce4fa1-7d54-4775-a3d1-0c9230248359",
+      "format": "tabular",
+      "credentials_ref": {
+        "secret": "tenant-database-secret"
+      },
+      "properties": {}
+    },
+    "status": {
+      "state": "not_ready",
+      "updated_at": "2026-12-16T15:32:47Z"
+    }
+  }
+  ```
+- Find the created connection by name `sample-connection` and export the connection ID:  
+  ```bash
+  export SAMPLE_CONNECTION_ID=$(curl -sk -H "Authorization: Bearer $DCH_TOKEN" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connections" | jq -r --arg n "sample-connection" '.items[] | select(.resource.name==$n) | .metadata.id')
+
+  echo SAMPLE_CONNECTION_ID=$SAMPLE_CONNECTION_ID
+  ```
+  
+- Invoke the connection checking process:
+  ```bash
+  curl -sk -X POST \
+  -H "Authorization: Bearer $DCH_TOKEN" \
+  -H "x-tenant-id: $TENANT_NAMESPACE" \
+  "${GW_URL}/api/v1alpha1/data/connections/${SAMPLE_CONNECTION_ID}/readiness" | jq .
+  ```
+- Get the connection again. The `status` now should be `ready` meaning the datasource can be connected successfully:
+  ```bash
+  curl -k -H "Authorization: Bearer $DCH_TOKEN" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connections/${SAMPLE_CONNECTION_ID}" | jq .
+  ``` 
+  You should see similar to:
+  ```console
+  {
+    "metadata": {
+      "id": "8579f9e3-e6d4-44e3-989e-b385c9f4c4ef",
+      "tenant_id": "dch-tenant-a",
+      "created_at": "2026-12-16T15:32:47Z",
+      "updated_at": "2026-12-16T15:36:31Z"
+    },
+    "resource": {
+      "name": "sample-connection",
+      "data_connection_type_id": "a9ce4fa1-7d54-4775-a3d1-0c9230248359",
+      "format": "tabular",
+      "credentials_ref": {
+        "secret": "tenant-database-secret"
+      },
+      "properties": {}
+    },
+    "status": {
+      "state": "ready",
+      "message": "Connection check successful",
+      "updated_at": "2026-12-16T15:36:31Z"
+    }
+  }
+  ```
+### Get data from a custom connection
+As shown in [Getting Started Guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/getting-started-ocp.md), we will use the Python SDK to fetch data. There's only one difference for a custom connector comparing to default connectors: for a custom connector, you will need to set an optional `custom_provider` parameter to the connector provider name as specified in the `dataconnectservice` CR.
+With this additional parameter, the Python SDK sends the `x-custom-provider`
+header on Flight requests so the Gateway can route them to the correct custom Flight service. Example:
+
+```python
+client = DataConnectClient(
+    endpoint="<gateway-host>",
+    token="<bearer-token>",  # nosemgrep: generic-hardcoded-secret
+    tenant_id="dch-tenant-a",
+    custom_provider="sample",
+)
+```
+
+The following code is similar to that in [Getting Started Guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/getting-started-ocp.md). Note the `custom_provider` argument to `DataConnectClient`:
+  ```sh
+  export DCH_HOST="${GW_URL}:443"
+  export DCH_TENANT_ID="${TENANT_NAMESPACE}"
+  export CONN_NAME="sample-connection"
+  export DCH_CONNECTION_ID=$(curl -sk -H "Authorization: Bearer $DCH_TOKEN" -H "x-tenant-id: $TENANT_NAMESPACE" "${GW_URL}/api/v1alpha1/data/connections" | jq -r --arg n "$CONN_NAME" '.items[] | select(.resource.name==$n) | .metadata.id')
+
+  python - <<'PY'
+  import os
+  import sys
+  import warnings
+
+  from data_connect_hub import DataConnectClient, DCHError
+
+  warnings.filterwarnings(
+    "ignore",
+    message=r"^Cannot disable autocommit; conn will not be DB-API 2\.0 compliant$",
+    category=Warning,
+    module=r"adbc_driver_manager\.dbapi",
+  )
+
+  required = ("DCH_HOST", "DCH_TOKEN", "DCH_TENANT_ID", "DCH_CONNECTION_ID")
+  missing = [name for name in required if not os.getenv(name)]
+  if missing:
+    sys.exit(f"Please set these environment variables: {', '.join(missing)}")
+
+  try:
+    with DataConnectClient(
+        endpoint=os.environ["DCH_HOST"],
+        token=os.environ["DCH_TOKEN"],
+        tenant_id=os.environ["DCH_TENANT_ID"],
+        ca_cert=os.getenv("DCH_CA_CERT"),
+        custom_provider="sample",
+        insecure=os.getenv("DCH_INSECURE", "").lower() in ("1", "true", "yes"),
+    ) as client:
+        table = client.read(
+            "SELECT * FROM test_prompts LIMIT 10",
+            connection_id=os.environ["DCH_CONNECTION_ID"],
+        )
+        print(table.to_pandas().to_string(index=False))
+  except DCHError as error:
+    sys.exit(f"Unable to query Data Connect Hub: {error}")
+  PY
+  ```
+
+  You should see the hard-coded data from the sample connector:
+  ```
+ id                                       message
+  1               hello from the sample connector
+  2     served for connection 'sample-connection'
+  3 replace these rows with data from your source
+  ```
+
+  If you see the above output then you have successfully built, deployed, tested the sample connector. In particular, the gRPC call to get data has been properly routed to the sample connector Flight service by specifying the provider name in the `custom_provider` parameter.
+
+  Examine sample connector log:
+  ```bash
+  oc logs -n $DCH_NAMESPACE -l app.kubernetes.io/name=$DCS-$CONNECTOR_NAME
+  ```
+  You should see similar to:
+  ```console
+ {"level":"INFO","logger":"sqlx::postgres::notice","msg":"relation \"idx_flight_services_ns_name\" already exists, skipping","service.name":"data-connect-hub","ts":"2026-12-16T21:16:08.861646Z"}
+  {"level":"INFO","logger":"sqlx::postgres::notice","msg":"relation \"idx_flight_services_id\" already exists, skipping","service.name":"data-connect-hub","ts":"2026-12-16T21:16:08.861727Z"}
+  {"level":"INFO","logger":"flight_service","msg":"Auth enabled (cache TTL: 60s, token_review_audiences: [\"https://kubernetes.default.svc\", \"https://rh-oidc.s3.us-east-1.amazonaws.com/23c734st3pn7l167mq97d0ot8848lgrl\"])","service.name":"data-connect-hub","ts":"2026-12-16T21:16:08.861967Z"}
+  {"ts":"2026-12-16T21:16:27.829110Z","logger":"audit","service.name":"data-connect-hub","request_id":"1bbd26fc-8677-4035-afbb-7fd86d13ca37","parent_request_id":"aa23cbfb-2df9-4e28-8ee8-cd53c5fdfa16","audit.actor":"system:serviceaccount:redhat-ods-applications:dc-controller-manager","caller_principal":"system:serviceaccount:redhat-dch-infra:dch-rest-service-sa","request_path":"/arrow.flight.protocol.FlightService/DoAction","audit.tenant_id":"redhat-dch-infra","audit.resource":"connector_catalog","audit.action":"list","grpc_status":"OK","duration_ms":0}
+  {"ts":"2026-12-16T21:16:37.357375Z","logger":"audit","service.name":"data-connect-hub","request_id":"8dd8bbdf-3ad4-4c8c-bed7-647bc676fe62","parent_request_id":"5b3869b9-9188-4fa6-866e-d671e56885fe","audit.actor":"system:serviceaccount:redhat-ods-applications:dc-controller-manager","caller_principal":"system:serviceaccount:redhat-dch-infra:dch-rest-service-sa","request_path":"/arrow.flight.protocol.FlightService/DoAction","audit.tenant_id":"redhat-dch-infra","audit.resource":"connector_catalog","audit.action":"list","grpc_status":"OK","duration_ms":0}
+  {"ts":"2026-12-16T21:16:44.947781Z","logger":"audit","service.name":"data-connect-hub","request_id":"fd1865ca-e4cf-4fad-a92d-f7e8f8d15b9d","parent_request_id":"d9a37a73-dae1-4dc8-b07c-f15942b3a57a","audit.actor":"system:serviceaccount:redhat-ods-applications:dc-controller-manager","caller_principal":"system:serviceaccount:redhat-dch-infra:dch-rest-service-sa","request_path":"/arrow.flight.protocol.FlightService/DoAction","audit.tenant_id":"redhat-dch-infra","audit.resource":"connector_catalog","audit.action":"list","grpc_status":"OK","duration_ms":0}
+  ```
+  **Notes:**
+  - The sample connector has sample code for `logging` and `audit`.
+  
+  To build a real connector, refer to [Custom Connector Guide](#custom-connector-guide) for guidance. During connector development, you will refer back to this section to build, deploy, test.
+
+  ### Summary
+  - The provider name (e.g. `sample`) is important and hardcoded in the sample `connector.rs`. If you decide to change the provider name then you will also need to change it in `connector.rs`.
+  - Once a custom connection type is created, it won't be automatically updated or deleted by the DCH controller.
+
+
+
+## Custom connector development guide
+[TODO]

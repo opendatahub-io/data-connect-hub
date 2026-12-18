@@ -291,10 +291,6 @@ func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 
 	instanceName := customConnectorResourceName(cr.Name, entry.Name)
 
-	// Resolve the REST service account before filtering: the custom
-	// connector's resource slice no longer contains the REST ServiceAccount.
-	restServiceAccount := findRestServiceAccount(resources)
-
 	filtered := make([]*unstructured.Unstructured, 0, 10)
 	for _, obj := range resources {
 		if !isFlightServiceResource(obj) {
@@ -311,8 +307,17 @@ func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 		return nil, nil, fmt.Errorf("flight Service not found in rendered resources")
 	}
 
-	if err := setConfigMapDiscoveryIdentity(filtered, cr.Namespace, restServiceAccount, instanceName); err != nil {
+	// The default Flight service of this DataConnectService discovers the
+	// registered custom Flight services without a tenant header, so its
+	// ServiceAccount is the identity the custom config must exempt.
+	discoveryServiceAccount := flightServiceAccountName(cr.Name)
+
+	if err := setConfigMapDiscoveryIdentity(filtered, cr.Namespace, discoveryServiceAccount, instanceName); err != nil {
 		return nil, nil, fmt.Errorf("setting discovery service account: %w", err)
+	}
+
+	if err := allowDiscoveryIngress(filtered, cr.Namespace, cr.Name); err != nil {
+		return nil, nil, fmt.Errorf("allowing discovery ingress: %w", err)
 	}
 
 	if err := setConfigMapGlobalTenants(filtered, []string{cr.Namespace}); err != nil {

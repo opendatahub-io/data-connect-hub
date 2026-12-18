@@ -296,6 +296,29 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			Expect(crb.Subjects[0].Namespace).To(Equal(testNamespace))
 		})
 
+		It("should admit the default Flight service in the custom connector NetworkPolicy", func() {
+			reconcileUntilReady(newReconciler(nil))
+
+			policy := &networkingv1.NetworkPolicy{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, policy)).To(Succeed())
+
+			var rule *networkingv1.NetworkPolicyIngressRule
+			for i := range policy.Spec.Ingress {
+				r := policy.Spec.Ingress[i]
+				if len(r.From) == 1 && r.From[0].PodSelector != nil && r.From[0].NamespaceSelector != nil &&
+					r.From[0].PodSelector.MatchLabels[labelAppName] == flightServiceResourceName(crName) {
+					rule = &policy.Spec.Ingress[i]
+					break
+				}
+			}
+			Expect(rule).NotTo(BeNil(), "expected an ingress rule admitting the default Flight service pods")
+			Expect(rule.From[0].NamespaceSelector.MatchLabels).To(HaveKeyWithValue("kubernetes.io/metadata.name", testNamespace))
+			Expect(rule.Ports).To(HaveLen(1))
+			Expect(rule.Ports[0].Protocol).NotTo(BeNil())
+			Expect(*rule.Ports[0].Protocol).To(Equal(corev1.ProtocolTCP))
+			Expect(rule.Ports[0].Port.IntVal).To(Equal(int32(8443)))
+		})
+
 		It("should render the custom connector config with discovery, tenant and connector defaults", func() {
 			reconcileUntilReady(newReconciler(nil))
 
@@ -306,7 +329,7 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 
 			auth, ok := cfg["auth"].(map[string]any)
 			Expect(ok).To(BeTrue(), "expected [auth] section in custom connector config")
-			Expect(auth["discovery_service_account"]).To(Equal("system:serviceaccount:" + testNamespace + ":" + np + nameRestService + "-sa"))
+			Expect(auth["discovery_service_account"]).To(Equal("system:serviceaccount:" + testNamespace + ":" + flightServiceAccountName(crName)))
 
 			global, ok := cfg["global-connection-types"].(map[string]any)
 			Expect(ok).To(BeTrue(), "expected [global-connection-types] section in custom connector config")

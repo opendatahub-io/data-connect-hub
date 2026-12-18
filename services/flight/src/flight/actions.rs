@@ -286,31 +286,81 @@ async fn discover_registered_service(
     ca_cert: Option<Vec<u8>>,
     config: FlightDiscoveryClientConfig,
 ) -> Option<Vec<SupportedConnectorRow>> {
-    let endpoint = Endpoint::from_shared(service.resource.internal_url.clone()).ok()?;
-    let ca_cert = Certificate::from_pem(ca_cert?);
-    let channel = endpoint
-        .tls_config(ClientTlsConfig::new().ca_certificate(ca_cert))
-        .ok()?
+    let url = service.resource.internal_url.clone();
+    let endpoint = match Endpoint::from_shared(url.clone()) {
+        Ok(endpoint) => endpoint,
+        Err(error) => return warn_none(&url, "invalid internal URL", error),
+    };
+    let ca_cert = match ca_cert {
+        Some(cert) => Certificate::from_pem(cert),
+        None => return warn_none(&url, "discovery CA certificate unavailable", "missing file"),
+    };
+    let channel = match endpoint.tls_config(ClientTlsConfig::new().ca_certificate(ca_cert)) {
+        Ok(endpoint) => endpoint,
+        Err(error) => return warn_none(&url, "TLS configuration failed", error),
+    };
+    let channel = match channel
         .connect_timeout(config.timeout)
         .timeout(config.timeout)
         .connect()
         .await
-        .ok()?;
+    {
+        Ok(channel) => channel,
+        Err(error) => return warn_none(&url, "connect failed", error),
+    };
 
     let mut request = tonic::Request::new(Action::new("GetSupportedConnectors", ""));
     if let Some(token) = token.filter(|value| !value.trim().is_empty()) {
-        let value = MetadataValue::try_from(format!("Bearer {}", token.trim())).ok()?;
-        request.metadata_mut().insert("authorization", value);
+        match MetadataValue::try_from(format!("Bearer {}", token.trim())) {
+            Ok(value) => {
+                request.metadata_mut().insert("authorization", value);
+            },
+            Err(error) => return warn_none(&url, "invalid bearer token", error),
+        }
     }
-    let response = tokio::time::timeout(config.timeout, FlightServiceClient::new(channel).do_action(request))
-        .await
-        .ok()?
-        .ok()?;
-    let result = response.into_inner().message().await.ok()??;
-    let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(result.body), None).ok()?;
-    let batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>().ok()?;
-    let batch = arrow::compute::concat_batches(&batches.first()?.schema(), &batches).ok()?;
-    let names = batch.column_by_name("name")?.as_any().downcast_ref::<StringArray>()?;
+    let do_action =
+        match tokio::time::timeout(config.timeout, FlightServiceClient::new(channel).do_action(request)).await {
+            Ok(result) => result,
+            Err(_) => {
+                return warn_none(
+                    &url,
+                    "GetSupportedConnectors timed out",
+                    format!("{:?}", config.timeout),
+                );
+            },
+        };
+    let mut stream = match do_action {
+        Ok(stream) => stream.into_inner(),
+        Err(error) => return warn_none(&url, "GetSupportedConnectors call failed", error),
+    };
+    let result = match stream.message().await {
+        Ok(Some(result)) => result,
+        Ok(None) => return warn_none(&url, "GetSupportedConnectors returned no result", "empty stream"),
+        Err(error) => return warn_none(&url, "GetSupportedConnectors stream failed", error),
+    };
+    let reader = match arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(result.body), None) {
+        Ok(reader) => reader,
+        Err(error) => return warn_none(&url, "response is not a valid Arrow IPC stream", error),
+    };
+    let batches: Vec<RecordBatch> = match reader.collect::<Result<Vec<_>, _>>() {
+        Ok(batches) => batches,
+        Err(error) => return warn_none(&url, "reading Arrow IPC batches failed", error),
+    };
+    let schema = match batches.first() {
+        Some(batch) => batch.schema(),
+        None => return warn_none(&url, "GetSupportedConnectors returned no batches", "empty IPC stream"),
+    };
+    let batch = match arrow::compute::concat_batches(&schema, &batches) {
+        Ok(batch) => batch,
+        Err(error) => return warn_none(&url, "concatenating Arrow batches failed", error),
+    };
+    let names = match batch
+        .column_by_name("name")
+        .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+    {
+        Some(names) => names,
+        None => return warn_none(&url, "response missing a name column", "schema mismatch"),
+    };
     let formats = batch
         .column_by_name("supported_formats")
         .and_then(|column| column.as_any().downcast_ref::<StringArray>());
@@ -332,6 +382,13 @@ async fn discover_registered_service(
             })
             .collect(),
     )
+}
+
+/// Logs why a registered Flight service was skipped during live discovery so
+/// the failure is visible, then drops the service's connectors.
+fn warn_none<T>(url: &str, reason: &str, detail: impl std::fmt::Display) -> Option<T> {
+    tracing::warn!(flight.url = %url, detail = %detail, "skipping registered Flight service during discovery: {reason}");
+    None
 }
 
 struct SupportedConnectorRow {

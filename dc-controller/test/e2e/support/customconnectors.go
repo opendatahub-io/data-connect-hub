@@ -420,7 +420,26 @@ func (e *E2EFixture) assertCustomConnectorResourcesPresent(entryName string) {
 	Expect(e.k8sClient.Get(e.ctx, key, &corev1.Service{})).To(Succeed())
 	Expect(e.k8sClient.Get(e.ctx, types.NamespacedName{Name: key.Name + "-config", Namespace: applicationNamespace}, &corev1.ConfigMap{})).To(Succeed())
 	Expect(e.k8sClient.Get(e.ctx, types.NamespacedName{Name: key.Name + "-sa", Namespace: applicationNamespace}, &corev1.ServiceAccount{})).To(Succeed())
-	Expect(e.k8sClient.Get(e.ctx, key, &networkingv1.NetworkPolicy{})).To(Succeed())
+	policy := &networkingv1.NetworkPolicy{}
+	Expect(e.k8sClient.Get(e.ctx, key, policy)).To(Succeed())
+
+	// The default Flight service pods discover this instance's connectors,
+	// so the NetworkPolicy must admit them on the Flight port.
+	var discoveryRule *networkingv1.NetworkPolicyIngressRule
+	for i := range policy.Spec.Ingress {
+		r := policy.Spec.Ingress[i]
+		if len(r.From) == 1 && r.From[0].PodSelector != nil && r.From[0].NamespaceSelector != nil &&
+			r.From[0].PodSelector.MatchLabels["app.kubernetes.io/name"] == dcsName+"-flight" {
+			discoveryRule = &policy.Spec.Ingress[i]
+			break
+		}
+	}
+	Expect(discoveryRule).NotTo(BeNil(), "expected an ingress rule admitting the default Flight service pods")
+	Expect(discoveryRule.From[0].NamespaceSelector.MatchLabels).To(HaveKeyWithValue("kubernetes.io/metadata.name", applicationNamespace))
+	Expect(discoveryRule.Ports).To(HaveLen(1))
+	Expect(discoveryRule.Ports[0].Protocol).NotTo(BeNil())
+	Expect(*discoveryRule.Ports[0].Protocol).To(Equal(corev1.ProtocolTCP))
+	Expect(discoveryRule.Ports[0].Port.IntVal).To(Equal(int32(8443)))
 	Expect(e.k8sClient.Get(e.ctx, types.NamespacedName{Name: key.Name + "-auth-delegator"}, &rbacv1.ClusterRoleBinding{})).To(Succeed())
 	Expect(e.k8sClient.Get(e.ctx, types.NamespacedName{
 		Name:      customConnectorInstanceName(entryName),
@@ -527,7 +546,7 @@ func (e *E2EFixture) assertCustomConnectorConfig(entryName string) {
 	Expect(toml.Unmarshal([]byte(config.Data["config.toml"]), &parsed)).To(Succeed())
 
 	Expect(parsed.Auth["discovery_service_account"]).
-		To(Equal(fmt.Sprintf("system:serviceaccount:%s:dch-rest-service-sa", applicationNamespace)))
+		To(Equal(fmt.Sprintf("system:serviceaccount:%s:dch-%s-flight-sa", applicationNamespace, dcsName)))
 	Expect(parsed.GlobalConnectionTypes["tenant-ids"]).To(ContainElement(applicationNamespace))
 
 	// Built-in connectors are disabled so the registration claims none of the
@@ -555,7 +574,7 @@ func (e *E2EFixture) assertSampleCustomConnectorConfig(entryName string) {
 	}
 	Expect(toml.Unmarshal([]byte(config.Data["config.toml"]), &parsed)).To(Succeed())
 	Expect(parsed.Auth["discovery_service_account"]).To(Equal(
-		fmt.Sprintf("system:serviceaccount:%s:dch-rest-service-sa", applicationNamespace)))
+		fmt.Sprintf("system:serviceaccount:%s:dch-%s-flight-sa", applicationNamespace, dcsName)))
 	Expect(parsed.GlobalConnectionTypes["tenant-ids"]).To(ContainElement(applicationNamespace))
 	Expect(parsed.Connectors).To(HaveKey("default"))
 }
