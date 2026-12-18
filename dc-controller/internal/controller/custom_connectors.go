@@ -219,6 +219,26 @@ func validateCustomConnectorNameLengths(cr *dchv1alpha1.DataConnectService) erro
 	return nil
 }
 
+// validateCustomConnectorReservedNames rejects entries whose derived
+// resource names collide with the default Flight service. Both names are
+// built from the DataConnectService name, so an entry named flight shares
+// every rendered object with the default service (CWE-694): the applies
+// overwrite each other, and removing the entry would unregister the default
+// service's REST registration. Comparing the derived names instead of a
+// hardcoded string keeps the check correct for any future crName-derived
+// resource names.
+func validateCustomConnectorReservedNames(cr *dchv1alpha1.DataConnectService) error {
+	for i := range cr.Spec.CustomConnectors {
+		entry := &cr.Spec.CustomConnectors[i]
+		if customConnectorResourceName(cr.Name, entry.Name) == flightServiceResourceName(cr.Name) {
+			return fmt.Errorf(
+				"customConnectors entry %s collides with the default Flight service: both derive the resource name %s; choose a different connector name",
+				entry.Name, flightServiceResourceName(cr.Name))
+		}
+	}
+	return nil
+}
+
 // customConnectorOverrides projects the slim per-entry service config onto the
 // ServiceOverrides shape the rendering helpers consume. The dropped pod-spec
 // fields are left nil, for which those helpers generate no patches.
@@ -246,6 +266,9 @@ func (r *DataConnectServiceReconciler) reconcileCustomConnectors(
 		return err
 	}
 	if err := validateCustomConnectorNameLengths(cr); err != nil {
+		return err
+	}
+	if err := validateCustomConnectorReservedNames(cr); err != nil {
 		return err
 	}
 

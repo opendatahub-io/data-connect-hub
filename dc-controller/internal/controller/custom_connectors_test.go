@@ -632,6 +632,54 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 		})
 	})
 
+	Context("When a custom connector is named flight", func() {
+		BeforeEach(func() {
+			entry := customEntry()
+			entry.Name = "flight"
+			createCR(entry)
+		})
+
+		AfterEach(func() {
+			cleanupCustomConnectorResources()
+			deleteCR()
+		})
+
+		It("should reject the spec before overwriting the default Flight service", func() {
+			r := newReconciler(nil)
+			var degraded *metav1.Condition
+			for range 10 {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
+				Expect(err).NotTo(HaveOccurred())
+
+				updated := &dchv1alpha1.DataConnectService{}
+				Expect(k8sClient.Get(ctx, crKey, updated)).To(Succeed())
+				if meta.IsStatusConditionTrue(updated.Status.Conditions, conditionTypeDegraded) {
+					degraded = meta.FindStatusCondition(updated.Status.Conditions, conditionTypeDegraded)
+					break
+				}
+				for _, name := range []string{np + nameRestService, np + crName + "-flight"} {
+					if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, &appsv1.Deployment{}); err == nil {
+						simulateDeploymentReady(name)
+					}
+				}
+			}
+			Expect(degraded).NotTo(BeNil(), "expected a degraded condition for the reserved connector name")
+			Expect(degraded.Reason).To(Equal("CustomConnectorError"))
+			Expect(degraded.Message).To(ContainSubstring("collides with the default Flight service"))
+
+			By("verifying the default flight deployment was not overwritten")
+			deploy := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + crName + "-flight", Namespace: testNamespace}, deploy)).To(Succeed())
+			var image string
+			for _, container := range deploy.Spec.Template.Spec.Containers {
+				if container.Name == nameFlightServiceContainer {
+					image = container.Image
+				}
+			}
+			Expect(image).To(Equal("quay.io/opendatahub/odh-data-connect-hub-flight:odh-stable"))
+		})
+	})
+
 	Context("When two custom connectors share an effective routing key", func() {
 		BeforeEach(func() {
 			second := customEntry()
@@ -811,6 +859,32 @@ var _ = Describe("validateCustomConnectorNameLengths", func() {
 		)
 		Expect(err).To(MatchError(ContainSubstring("customConnectors entry")))
 		Expect(err).To(MatchError(ContainSubstring("shorten either name")))
+	})
+})
+
+var _ = Describe("validateCustomConnectorReservedNames", func() {
+	crWith := func(crName string, entries ...dchv1alpha1.CustomConnector) *dchv1alpha1.DataConnectService {
+		return &dchv1alpha1.DataConnectService{
+			ObjectMeta: metav1.ObjectMeta{Name: crName},
+			Spec:       dchv1alpha1.DataConnectServiceSpec{CustomConnectors: entries},
+		}
+	}
+
+	It("rejects the entry whose derived name matches the default Flight service", func() {
+		err := validateCustomConnectorReservedNames(
+			crWith("default-dataconnectservice", dchv1alpha1.CustomConnector{Name: "flight"}),
+		)
+		Expect(err).To(MatchError(ContainSubstring("collides with the default Flight service")))
+		Expect(err).To(MatchError(ContainSubstring("default-dataconnectservice-flight")))
+	})
+
+	It("accepts names that only resemble the default service", func() {
+		cr := crWith("default-dataconnectservice",
+			dchv1alpha1.CustomConnector{Name: "fligh"},
+			dchv1alpha1.CustomConnector{Name: "flight-sa"},
+			dchv1alpha1.CustomConnector{Name: "my-flight"},
+		)
+		Expect(validateCustomConnectorReservedNames(cr)).To(Succeed())
 	})
 })
 

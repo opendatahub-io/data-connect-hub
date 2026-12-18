@@ -295,7 +295,9 @@ type CustomConnectorServiceConfig struct {
 type CustomConnector struct {
 	// name identifies the connector instance. It is embedded in the names of
 	// the deployed resources (<DataConnectService name>-<name>) and defaults
-	// the connection type name and provider.
+	// the connection type name and provider. It must not be "flight": that
+	// name is reserved by the default Flight service, whose resources share
+	// the same derived names and would be overwritten.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
