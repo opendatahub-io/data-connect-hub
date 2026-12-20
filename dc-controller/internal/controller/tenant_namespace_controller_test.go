@@ -493,7 +493,7 @@ func TestTenantRBACNames(t *testing.T) {
 			for _, rule := range rules {
 				ruleResources, _, _ := unstructured.NestedStringSlice(rule.(map[string]any), "resources")
 				for _, r := range ruleResources {
-					if r == "secrets" {
+					if r == testSecretResource {
 						haveSecretsRule = true
 					}
 				}

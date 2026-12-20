@@ -76,9 +76,8 @@ type GlobalNamespaceReconciler struct {
 // +kubebuilder:rbac:groups=services.platform.opendatahub.io,resources=auths,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,resourceNames=dch-global-read;dch-global-read-write;dch-global-rest-service-secret-access;dch-global-flight-service-secret-access,verbs=update;patch;delete
-// No `bind` on the referenced ClusterRoles: the controller already holds
-// every rule they grant (see the RBAC markers on DataConnectServiceReconciler),
-// which satisfies RBAC escalation prevention for these RoleBindings.
+// The referenced Secret ClusterRoles use named bind delegation on
+// DataConnectServiceReconciler, not direct cluster-wide Secret permissions.
 
 func (r *GlobalNamespaceReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	capabilityCleanupFence.RLock()

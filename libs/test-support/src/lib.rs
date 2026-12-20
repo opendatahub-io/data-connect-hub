@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -24,16 +26,14 @@ pub struct HttpsServer {
 /// certificate, so the issuing CA must come from the client's trust store.
 pub async fn spawn_https_server_issued_by_second_ca() -> HttpsServer {
     let (unrelated_ca, _) = new_ca("dch-test-unrelated-ca");
-    let (issuer_ca, issuer_key) = new_ca("dch-test-issuer-ca");
+    let (issuer_ca, issuer) = new_ca("dch-test-issuer-ca");
 
     let server_key = KeyPair::generate().expect("generate server key");
     let mut params = CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
         .expect("server certificate params");
     params.distinguished_name.push(DnType::CommonName, "dch-test-server");
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let server_cert = params
-        .signed_by(&server_key, &issuer_ca, &issuer_key)
-        .expect("sign server certificate");
+    let server_cert = params.signed_by(&server_key, &issuer).expect("sign server certificate");
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
@@ -77,7 +77,7 @@ pub async fn spawn_https_server_issued_by_second_ca() -> HttpsServer {
     }
 }
 
-fn new_ca(common_name: &str) -> (rcgen::Certificate, KeyPair) {
+fn new_ca(common_name: &str) -> (rcgen::Certificate, Issuer<'static, KeyPair>) {
     let key = KeyPair::generate().expect("generate CA key");
     let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
     params.distinguished_name.push(DnType::CommonName, common_name);
@@ -88,7 +88,7 @@ fn new_ca(common_name: &str) -> (rcgen::Certificate, KeyPair) {
         KeyUsagePurpose::DigitalSignature,
     ];
     let cert = params.self_signed(&key).expect("self-sign CA");
-    (cert, key)
+    (cert, Issuer::new(params, key))
 }
 
 /// A canned response served by [`spawn_http_server`].

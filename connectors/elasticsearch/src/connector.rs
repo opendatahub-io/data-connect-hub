@@ -11,6 +11,7 @@ use commons::api::connector::CredentialsResolver;
 use commons::api::connector::{DataReader, FlightConnector, Query, QueryOptions, QueryOutput};
 use commons::api::errors::ConnectorError;
 use commons::utils::config::ConnectorConfig;
+use commons::utils::http::parse_http_or_https_uri;
 use moka::future::Cache;
 
 use crate::query::EsRequestInput;
@@ -88,8 +89,8 @@ impl ElasticsearchConnector {
 fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) -> Result<EsClient, ConnectorError> {
     let base_url = credentials
         .get(KEY_URI)
-        .cloned()
         .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_URI}' credential is required")))?;
+    let base_url = parse_http_or_https_uri(base_url, KEY_URI)?.to_string();
 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(config.connection_timeout())
@@ -148,7 +149,7 @@ impl FlightConnector for ElasticsearchConnector {
             .clients
             .try_get_with(cache_key, async {
                 let credentials = credentials_resolver.resolve(data_connection).await?;
-                build_client(&credentials, self.config)
+                build_client(&credentials, self.config.clone())
             })
             .await
             .map_err(|e| Arc::try_unwrap(e).unwrap_or_else(|arc| (*arc).clone()))?;
@@ -401,6 +402,45 @@ mod tests {
             ConnectorConfig::default(),
         );
         assert_eq!(connector.provider(), "elasticsearch");
+    }
+
+    #[test]
+    fn test_build_client_accepts_https_uri() {
+        let creds = HashMap::from([(
+            KEY_URI.to_string(),
+            "https://elasticsearch.example.com:9200".to_string(),
+        )]);
+        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+
+        assert_eq!(client.base_url, "https://elasticsearch.example.com:9200/");
+    }
+
+    #[test]
+    fn test_build_client_accepts_http_uri() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://elasticsearch.example.com:9200".to_string())]);
+        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+
+        assert_eq!(client.base_url, "http://elasticsearch.example.com:9200/");
+    }
+
+    #[test]
+    fn test_build_client_rejects_uri_without_scheme() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "elasticsearch.example.com:9200".to_string())]);
+        let error = build_client(&creds, ConnectorConfig::default())
+            .map(|_| ())
+            .unwrap_err();
+
+        assert!(error.message().contains("must use http:// or https://"), "{error}");
+    }
+
+    #[test]
+    fn test_build_client_rejects_malformed_uri() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "https://".to_string())]);
+        let error = build_client(&creds, ConnectorConfig::default())
+            .map(|_| ())
+            .unwrap_err();
+
+        assert!(error.message().contains("Invalid 'URI' credential"), "{error}");
     }
 
     /// `CA_CERT` may be a PEM bundle (intermediate plus root, or service CA plus

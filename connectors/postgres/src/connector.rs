@@ -167,7 +167,7 @@ impl FlightConnector for PgConnector {
         info!("Creating Postgres reader");
 
         let connection_timeout = self.config.connection_timeout();
-        let config = self.config;
+        let config = self.config.clone();
         let cache_key = data_connection.metadata.id.clone();
 
         let pool = self

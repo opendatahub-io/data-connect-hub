@@ -1,0 +1,15 @@
+# OpenSSL configuration with only the auxiliary `base` provider.
+#
+# This is a negative-test fixture: configuration loading succeeds, but the
+# provider layer has no usable cryptographic algorithms. The service must fail
+# even when DCH_REQUIRE_FIPS is disabled.
+openssl_conf = openssl_init
+
+[openssl_init]
+providers = provider_sect
+
+[provider_sect]
+base = base_sect
+
+[base_sect]
+activate = 1

@@ -32,7 +32,7 @@ fn self_signed_cert() -> TestCert {
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("generating self-signed certificate");
     let cert_pem = certified.cert.pem();
-    let key_pem = certified.key_pair.serialize_pem();
+    let key_pem = certified.signing_key.serialize_pem();
     let der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).expect("parsing certificate PEM");
 
     let mut cert_file = tempfile::NamedTempFile::new().expect("cert temp file");
