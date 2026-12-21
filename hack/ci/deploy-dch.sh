@@ -22,15 +22,26 @@ docker build \
     -t "$CI_REST_IMAGE" -f "$CI_REPO_ROOT/services/rest/Containerfile.konflux" "$CI_REPO_ROOT"
 
 echo "--- Building dc-controller ---"
-sed -E -i.bak 's/^([[:space:]]*imagePullPolicy:).*/\1 IfNotPresent/' \
+# Backup the manifests, then flip imagePullPolicy to IfNotPresent: images are
+# kind-loaded, so Always would fail to pull. Restore the originals after the
+# build (config/ is baked into the image) so the working tree stays clean —
+# envtest (make test) renders config/ from disk and asserts the committed
+# pull policies.
+cp "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml" \
+    "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml.ci-orig"
+cp "$CI_REPO_ROOT/config/base/rest-service/deployment.yaml" \
+    "$CI_REPO_ROOT/config/base/rest-service/deployment.yaml.ci-orig"
+sed -E -i 's/^([[:space:]]*imagePullPolicy:).*/\1 IfNotPresent/' \
     "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml"
-rm -f "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml.bak"
-sed -E -i.bak 's/^([[:space:]]*imagePullPolicy:).*/\1 IfNotPresent/' \
+sed -E -i 's/^([[:space:]]*imagePullPolicy:).*/\1 IfNotPresent/' \
     "$CI_REPO_ROOT/config/base/rest-service/deployment.yaml"
-rm -f "$CI_REPO_ROOT/config/base/rest-service/deployment.yaml.bak"
 docker build \
     --build-arg "RUNTIME_BASE_IMAGE=${CI_E2E_RUNTIME_BASE_IMAGE}" \
     -t "$CI_CONTROLLER_IMAGE" -f "$CI_REPO_ROOT/dc-controller/Containerfile.konflux" "$CI_REPO_ROOT"
+mv "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml.ci-orig" \
+    "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml"
+mv "$CI_REPO_ROOT/config/base/rest-service/deployment.yaml.ci-orig" \
+    "$CI_REPO_ROOT/config/base/rest-service/deployment.yaml"
 
 # ===================================================================
 # Load images into kind

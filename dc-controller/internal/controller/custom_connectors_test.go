@@ -20,6 +20,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -29,7 +30,8 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	meta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -364,6 +366,99 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			connectors := cfg["connectors"].(map[string]any)
 			postgres := connectors["postgres"].(map[string]any)
 			Expect(postgres["enabled"]).To(BeFalse())
+		})
+
+		It("should apply serviceConfig resources, imagePullPolicy and connector settings to the custom connector deployment", func() {
+			entry := customEntry()
+			entry.ServiceConfig = &dchv1alpha1.CustomConnectorServiceConfig{
+				Replicas:        ptr.To(int32(2)),
+				ImagePullPolicy: ptr.To(corev1.PullIfNotPresent),
+				Resources: &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("200m"),
+						corev1.ResourceMemory: resource.MustParse("256Mi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("512Mi"),
+					},
+				},
+				Connectors: []dchv1alpha1.ConnectorConfig{
+					{
+						Name:              "postgres",
+						Enabled:           ptr.To(true),
+						ConnectionTimeout: &metav1.Duration{Duration: 5 * time.Second},
+						RequestTimeout:    &metav1.Duration{},
+						ReadTimeout:       &metav1.Duration{Duration: time.Minute},
+					},
+					{
+						Name:                   "uri",
+						Enabled:                ptr.To(true),
+						MaxBinaryResponseBytes: ptr.To(int64(1073741824)),
+						AllowedOrigins:         []string{"https://example.com"},
+					},
+				},
+			}
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			cr.Spec.CustomConnectors = []dchv1alpha1.CustomConnector{entry}
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+			reconcileUntilReady(newReconciler(nil))
+
+			deploy := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, deploy)).To(Succeed())
+			Expect(deploy.Spec.Replicas).NotTo(BeNil())
+			Expect(*deploy.Spec.Replicas).To(Equal(int32(2)))
+			Expect(deploy.Spec.Template.Spec.Containers).NotTo(BeEmpty())
+			container := deploy.Spec.Template.Spec.Containers[0]
+			Expect(container.ImagePullPolicy).To(Equal(corev1.PullIfNotPresent))
+			Expect(container.Resources.Requests.Cpu().String()).To(Equal("200m"))
+			Expect(container.Resources.Requests.Memory().String()).To(Equal("256Mi"))
+			Expect(container.Resources.Limits.Cpu().String()).To(Equal("1"))
+			Expect(container.Resources.Limits.Memory().String()).To(Equal("512Mi"))
+
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName + "-config", Namespace: testNamespace}, cm)).To(Succeed())
+			var cfg map[string]any
+			Expect(toml.Unmarshal([]byte(cm.Data["config.toml"]), &cfg)).To(Succeed())
+			connectors := cfg["connectors"].(map[string]any)
+
+			postgres := connectors["postgres"].(map[string]any)
+			Expect(postgres["enabled"]).To(BeTrue())
+			Expect(postgres["connection_timeout_secs"]).To(Equal(int64(5)))
+			Expect(postgres["request_timeout_secs"]).To(Equal(int64(0)))
+			Expect(postgres["read_timeout_secs"]).To(Equal(int64(60)))
+
+			uri := connectors["uri"].(map[string]any)
+			Expect(uri["enabled"]).To(BeTrue())
+			Expect(uri["max_binary_response_bytes"]).To(Equal(int64(1073741824)))
+			Expect(uri["allowed_origins"]).To(Equal([]any{"https://example.com"}))
+		})
+
+		It("should render the URI allow-all escape hatch for a custom connector", func() {
+			entry := customEntry()
+			entry.ServiceConfig = &dchv1alpha1.CustomConnectorServiceConfig{
+				Connectors: []dchv1alpha1.ConnectorConfig{
+					{Name: "uri", Enabled: ptr.To(true), AllowAllOrigins: ptr.To(true)},
+				},
+			}
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			cr.Spec.CustomConnectors = []dchv1alpha1.CustomConnector{entry}
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+			reconcileUntilReady(newReconciler(nil))
+
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName + "-config", Namespace: testNamespace}, cm)).To(Succeed())
+			var cfg map[string]any
+			Expect(toml.Unmarshal([]byte(cm.Data["config.toml"]), &cfg)).To(Succeed())
+			connectors := cfg["connectors"].(map[string]any)
+			uri := connectors["uri"].(map[string]any)
+			Expect(uri["enabled"]).To(BeTrue())
+			Expect(uri["allow_all_origins"]).To(BeTrue())
+			Expect(uri).NotTo(HaveKey("allowed_origins"))
 		})
 
 		It("should apply the audit env to the custom connector deployment", func() {
@@ -768,6 +863,60 @@ var _ = Describe("buildCustomConnectorIDCTSpec", func() {
 		spec := buildCustomConnectorIDCTSpec(entry)
 		Expect(spec.CredentialsFields).To(Equal(entry.ConnectionType.CredentialsFields))
 		Expect(spec.Tags).To(Equal([]string{"alpha", "beta"}))
+	})
+
+	It("maps enum credentials fields unchanged", func() {
+		entry := &dchv1alpha1.CustomConnector{
+			Name:  testCustomConnectorEntryName,
+			Image: testCustomConnectorEntryImg,
+			ConnectionType: &dchv1alpha1.CustomConnectionType{
+				CredentialsFields: []dchv1alpha1.CredentialsField{
+					{
+						Name:         "AUTH_METHOD",
+						Label:        "Authentication method",
+						Required:     true,
+						Type:         fieldTypeEnum,
+						Description:  ptr.To("How to authenticate against the source"),
+						DefaultValue: ptr.To("apikey"),
+						Sensitive:    true,
+						Multiple:     true,
+						EnumValues: []dchv1alpha1.EnumValue{
+							{Value: "apikey", Label: "API key"},
+							{Value: "basic", Label: "Basic auth"},
+						},
+					},
+					{
+						Name:         testFieldName,
+						Label:        testFieldLabel,
+						Required:     true,
+						Type:         testFieldType,
+						Description:  ptr.To("Endpoint hostname"),
+						DefaultValue: ptr.To("localhost:8080"),
+					},
+				},
+			},
+		}
+		spec := buildCustomConnectorIDCTSpec(entry)
+		Expect(spec.CredentialsFields).To(Equal(entry.ConnectionType.CredentialsFields))
+
+		authMethod := spec.CredentialsFields[0]
+		Expect(authMethod.Type).To(Equal(fieldTypeEnum))
+		Expect(authMethod.Multiple).To(BeTrue())
+		Expect(authMethod.Sensitive).To(BeTrue())
+		Expect(authMethod.DefaultValue).To(Equal(ptr.To("apikey")))
+		Expect(authMethod.Description).To(Equal(ptr.To("How to authenticate against the source")))
+		Expect(authMethod.EnumValues).To(Equal([]dchv1alpha1.EnumValue{
+			{Value: "apikey", Label: "API key"},
+			{Value: "basic", Label: "Basic auth"},
+		}))
+
+		host := spec.CredentialsFields[1]
+		Expect(host.Type).To(Equal(testFieldType))
+		Expect(host.Sensitive).To(BeFalse())
+		Expect(host.Multiple).To(BeFalse())
+		Expect(host.DefaultValue).To(Equal(ptr.To("localhost:8080")))
+		Expect(host.Description).To(Equal(ptr.To("Endpoint hostname")))
+		Expect(host.EnumValues).To(BeEmpty())
 	})
 })
 
