@@ -140,7 +140,10 @@ impl commons::api::storage::FlightDiscoveryStore for S3TestMetaStore {
     ) -> Result<commons::api::flight_discovery::FlightServiceResource, MetaStoreError> {
         unimplemented!()
     }
-    async fn delete_flight_service(&self, _: &str) -> Result<(), MetaStoreError> {
+    async fn delete_flight_service(
+        &self,
+        _: &str,
+    ) -> Result<commons::api::flight_discovery::FlightServiceResource, MetaStoreError> {
         unimplemented!()
     }
 }

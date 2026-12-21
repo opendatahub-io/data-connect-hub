@@ -154,31 +154,31 @@ pub struct ConnectorsConfig {
 impl ConnectorsConfig {
     #[cfg(feature = "postgres")]
     pub fn postgres(&self) -> ConnectorConfig {
-        self.default.merge(self.postgres)
+        self.default.clone().merge(self.postgres.clone())
     }
     #[cfg(feature = "sqlite")]
     pub fn sqlite(&self) -> ConnectorConfig {
-        self.default.merge(self.sqlite)
+        self.default.clone().merge(self.sqlite.clone())
     }
     #[cfg(feature = "elasticsearch")]
     pub fn elasticsearch(&self) -> ConnectorConfig {
-        self.default.merge(self.elasticsearch)
+        self.default.clone().merge(self.elasticsearch.clone())
     }
     #[cfg(feature = "neo4j")]
     pub fn neo4j(&self) -> ConnectorConfig {
-        self.default.merge(self.neo4j)
+        self.default.clone().merge(self.neo4j.clone())
     }
     #[cfg(feature = "milvus")]
     pub fn milvus(&self) -> ConnectorConfig {
-        self.default.merge(self.milvus)
+        self.default.clone().merge(self.milvus.clone())
     }
     #[cfg(feature = "s3")]
     pub fn s3(&self) -> ConnectorConfig {
-        self.default.merge(self.s3)
+        self.default.clone().merge(self.s3.clone())
     }
     #[cfg(feature = "uri")]
     pub fn uri(&self) -> ConnectorConfig {
-        self.default.merge(self.uri)
+        self.default.clone().merge(self.uri.clone())
     }
 }
 

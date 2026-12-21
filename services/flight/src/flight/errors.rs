@@ -40,6 +40,13 @@ pub(crate) fn map_connector_error(e: ConnectorError) -> Status {
     match e {
         ConnectorError::InvalidRequest(msg) => Status::invalid_argument(msg),
         ConnectorError::NoDataError => Status::not_found("no data found"),
+        ConnectorError::HostRestriction(_) => {
+            tracing::warn!(
+                error_kind = "host_restriction",
+                "connector host restriction policy rejected destination"
+            );
+            Status::unavailable("data source connection failed due to host restriction policy")
+        },
         ConnectorError::ConnectionError(_) => {
             tracing::error!(error_kind = "connection", "connector connection failed");
             Status::unavailable("data source connection failed")
@@ -93,9 +100,22 @@ mod tests {
     }
 
     #[test]
+    fn host_restriction_maps_to_sanitized_unavailable_error() {
+        let status = map_connector_error(ConnectorError::HostRestriction(
+            "URI origin is not in allowed_origins".to_string(),
+        ));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            status.message(),
+            "data source connection failed due to host restriction policy"
+        );
+    }
+
+    #[test]
     fn connector_internal_details_are_not_returned() {
         let cases = [
             ConnectorError::ConnectionError("postgres://user:secret@db.internal".to_string()),
+            ConnectorError::HostRestriction("https://internal.example".to_string()),
             ConnectorError::SQLError("password=secret host=db.internal".to_string()),
             ConnectorError::ConfigError("credential secret".to_string()),
         ];

@@ -102,6 +102,7 @@ pub async fn audit_data_connection(
 
     let result = api_service
         .flight_client(flight.resource.internal_url.as_str())
+        .await
         .check_data_connection(context, &connection_id)
         .await;
 
@@ -313,7 +314,10 @@ mod tests {
         ) -> Result<commons::api::flight_discovery::FlightServiceResource, MetaStoreError> {
             unimplemented!()
         }
-        async fn delete_flight_service(&self, _: &str) -> Result<(), MetaStoreError> {
+        async fn delete_flight_service(
+            &self,
+            _: &str,
+        ) -> Result<commons::api::flight_discovery::FlightServiceResource, MetaStoreError> {
             unimplemented!()
         }
     }
@@ -676,7 +680,10 @@ mod tests {
         ) -> Result<commons::api::flight_discovery::FlightServiceResource, MetaStoreError> {
             unimplemented!()
         }
-        async fn delete_flight_service(&self, _: &str) -> Result<(), MetaStoreError> {
+        async fn delete_flight_service(
+            &self,
+            _: &str,
+        ) -> Result<commons::api::flight_discovery::FlightServiceResource, MetaStoreError> {
             unimplemented!()
         }
     }

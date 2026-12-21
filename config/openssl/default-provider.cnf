@@ -1,0 +1,15 @@
+# OpenSSL configuration with only the normal `default` provider.
+#
+# This fixture provides usable cryptographic algorithms but does not activate
+# the validated FIPS provider. The service must reject it when
+# DCH_REQUIRE_FIPS is enabled.
+openssl_conf = openssl_init
+
+[openssl_init]
+providers = provider_sect
+
+[provider_sect]
+default = default_sect
+
+[default_sect]
+activate = 1

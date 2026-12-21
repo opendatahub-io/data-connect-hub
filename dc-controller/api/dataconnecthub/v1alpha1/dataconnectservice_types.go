@@ -121,20 +121,27 @@ type ConnectorConfig struct {
 	Enabled *bool `json:"enabled,omitempty"`
 
 	// connectionTimeout is the maximum duration to wait when establishing
-	// a connection to the data source (e.g. "5s", "30s", "1m").
+	// a connection to the data source (e.g. "5s", "30s", "1m"). Must be a
+	// positive whole number of seconds. Only supported under
+	// flightService.connectors; rejected for restService connectors.
 	// Defaults to the connector's built-in default when not set.
 	// +optional
 	ConnectionTimeout *metav1.Duration `json:"connectionTimeout,omitempty"`
 
 	// requestTimeout is the maximum duration for a complete request, including
-	// reading the response body (e.g. "30s", "5m").
-	// Defaults to the connector's built-in default when not set.
+	// reading the response body (e.g. "30s", "5m"). Must be a positive whole
+	// number of seconds. For the postgres and sqlite connectors, "0s" disables
+	// the statement execution cap; "0s" is not valid for other connectors.
+	// Only supported under flightService.connectors; rejected for restService
+	// connectors. Defaults to the connector's built-in default when not set.
 	// +optional
 	RequestTimeout *metav1.Duration `json:"requestTimeout,omitempty"`
 
 	// readTimeout is the maximum duration allowed between successful reads from
-	// the response (e.g. "30s", "1m").
-	// Defaults to the connector's built-in default when not set.
+	// the response (e.g. "30s", "1m"). Must be a positive whole number of
+	// seconds. Only supported under flightService.connectors; rejected for
+	// restService connectors. Defaults to the connector's built-in default
+	// when not set.
 	// +optional
 	ReadTimeout *metav1.Duration `json:"readTimeout,omitempty"`
 
@@ -144,6 +151,20 @@ type ConnectorConfig struct {
 	// the connector's built-in default (10 GiB) when not set.
 	// +optional
 	MaxBinaryResponseBytes *int64 `json:"maxBinaryResponseBytes,omitempty"`
+
+	// allowedOrigins lists exact HTTP(S) origins that the URI connector may
+	// contact. An empty list denies all URI connector requests by default.
+	// This field is only used when name is "uri" under flightService.
+	// +kubebuilder:validation:MaxItems=100
+	// +kubebuilder:validation:items:MaxLength=2048
+	// +optional
+	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
+
+	// allowAllOrigins permits the URI connector to contact any HTTP(S) origin.
+	// This is an administrator-only escape hatch and is mutually exclusive with
+	// allowedOrigins. This field is only used when name is "uri" under flightService.
+	// +optional
+	AllowAllOrigins *bool `json:"allowAllOrigins,omitempty"`
 }
 
 // Trace configures distributed tracing for the data connect hub services.
@@ -174,8 +195,9 @@ type Trace struct {
 type Audit struct {
 	// enabled turns on audit logging (who accessed what, and whether it
 	// succeeded or failed) in the REST and Flight service logs.
+	// Audit logging is on by default; set to false to turn it off.
 	// Sets AUDIT_ENABLED on the rest-server and flight-server containers.
-	// +kubebuilder:default=false
+	// +kubebuilder:default=true
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
@@ -221,7 +243,7 @@ type DataConnectServiceSpec struct {
 	Trace *Trace `json:"trace,omitempty"`
 
 	// audit configures audit logging for the services.
-	// Audit logging is disabled by default.
+	// Audit logging is enabled by default.
 	// +optional
 	Audit *Audit `json:"audit,omitempty"`
 }

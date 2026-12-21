@@ -41,6 +41,8 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
+        - name: CONTROLLER_SERVICE_ACCOUNT
+          value: {{ include "dc-controller.fullname" . | quote }}
         - name: RELATED_IMAGE_ODH_DATA_CONNECT_HUB_REST_IMAGE
           value: {{ .Values.relatedImages.restService | quote }}
         - name: RELATED_IMAGE_ODH_DATA_CONNECT_HUB_FLIGHT_IMAGE

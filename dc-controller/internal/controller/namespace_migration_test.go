@@ -81,7 +81,8 @@ func TestLegacyConnectionMigrationWithDedicatedInfrastructureNamespace(t *testin
 				Name: cmNameURIv1, Namespace: "redhat-ods-applications",
 				Labels: map[string]string{labelODHConnectionType: valueSyncedTrue},
 			}}
-			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, legacyType).Build()
+			tenantNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenant, Labels: map[string]string{labelTenantNamespace: valueTrue}}}
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, legacyType, tenantNS).Build()
 			created := make(chan Connection, 1)
 			var requests atomic.Int32
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

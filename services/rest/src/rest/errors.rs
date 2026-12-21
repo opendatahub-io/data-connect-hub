@@ -92,6 +92,17 @@ impl From<ConnectorError> for RestErrorResponse {
         let (code, status, message) = match &err {
             ConnectorError::InvalidRequest(message) => ("invalid_request", 400, message.to_string()),
             ConnectorError::NoDataError => ("no_data", 404, "No data returned".to_string()),
+            ConnectorError::HostRestriction(_) => {
+                tracing::warn!(
+                    error_kind = "host_restriction",
+                    "connector host restriction policy rejected destination"
+                );
+                (
+                    "host_restriction",
+                    503,
+                    "The data source request was blocked by the host restriction policy".to_string(),
+                )
+            },
             ConnectorError::ConfigError(_) => {
                 tracing::error!(error_kind = "configuration", "connector configuration failed");
                 ("config", 500, "The data source configuration is invalid".to_string())

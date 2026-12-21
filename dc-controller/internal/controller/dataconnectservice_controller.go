@@ -138,14 +138,15 @@ var BuildVersion = "dev"
 // DataConnectServiceReconciler reconciles a DataConnectService object
 type DataConnectServiceReconciler struct {
 	client.Client
-	Scheme                *runtime.Scheme
-	ManifestsPath         string
-	RestImage             string
-	FlightImage           string
-	KubeRbacProxyImage    string
-	ControllerNamespace   string
-	FlightServiceClient   FlightServiceClient
-	GlobalNamespaceConfig GlobalNamespaceConfig
+	Scheme                   *runtime.Scheme
+	ManifestsPath            string
+	RestImage                string
+	FlightImage              string
+	KubeRbacProxyImage       string
+	ControllerNamespace      string
+	ControllerServiceAccount string
+	FlightServiceClient      FlightServiceClient
+	GlobalNamespaceConfig    GlobalNamespaceConfig
 
 	// APIReader reads directly from the API server. The uninstall sweep
 	// for tenant RoleBindings uses it: those bindings carry no owner
@@ -223,10 +224,8 @@ func (r *DataConnectServiceReconciler) readPlatformConfig(ctx context.Context, n
 // flight services) and (2) every rule in the ClusterRoles it installs from
 // config/base (dch-read, dch-read-write, dch-admin, rest-service-data-access),
 // because RBAC escalation prevention requires holding a permission to grant it.
-// The same applies to the RoleBindings the tenant and global namespace
-// controllers create: holding every rule of the bound ClusterRoles (including
-// the secrets verbs of the *-secret-access roles, granted by the secrets marker
-// below) is what lets them bind without the `bind` verb.
+// Secret permissions are delegated only through named operand ClusterRoles and
+// runtime namespace Roles, never held directly by this cluster-bound role.
 // Keep these in sync with config/base/user-roles/clusterroles.yaml and the
 // *-secret-access ClusterRoles under config/base.
 // +kubebuilder:rbac:groups=dataconnecthub.opendatahub.io,resources=data-connections;data-connection-types,verbs=get;create;patch;delete
@@ -234,7 +233,8 @@ func (r *DataConnectServiceReconciler) readPlatformConfig(ctx context.Context, n
 // +kubebuilder:rbac:groups=dataconnecthub.opendatahub.io,resources=flight-services,verbs=create
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps;serviceaccounts,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=dch-rest-service-secret-access;dch-flight-service-secret-access,verbs=bind;escalate
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=dch-secret-export,verbs=escalate
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=referencegrants,verbs=get;list;watch;create;update;patch;delete
@@ -316,7 +316,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	if err != nil {
 		if cr.DeletionTimestamp.IsZero() {
 			cfg := r.readPlatformConfig(ctx, cr.Namespace)
-			return r.rejectApplication(ctx, req, &cfg, "ApplicationSelectionFailed", err.Error())
+			return r.rejectApplication(ctx, req, &cfg, cr.Generation, "ApplicationSelectionFailed", err.Error())
 		}
 		return ctrl.Result{}, err
 	}
@@ -332,7 +332,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	// namespace constraint.
 	platCfg := r.readPlatformConfig(ctx, cr.Namespace)
 	if selection.Namespace != "" && cr.Namespace != selection.Namespace {
-		return r.rejectApplication(ctx, req, &platCfg, "UnsupportedNamespace",
+		return r.rejectApplication(ctx, req, &platCfg, cr.Generation, "UnsupportedNamespace",
 			fmt.Sprintf("DataConnectService must be created in the platform-configured namespace %q", selection.Namespace))
 	}
 	if !selected {
@@ -340,7 +340,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		if selection.Service != nil {
 			message += fmt.Sprintf("; active instance is %s/%s", selection.Service.Namespace, selection.Service.Name)
 		}
-		return r.rejectApplication(ctx, req, &platCfg, "MultipleInstancesNotSupported", message)
+		return r.rejectApplication(ctx, req, &platCfg, cr.Generation, "MultipleInstancesNotSupported", message)
 	}
 
 	// Ensure finalizer is present
@@ -355,15 +355,20 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		return ctrl.Result{}, err
 	}
 	if !claimed {
-		return r.rejectApplication(ctx, req, &platCfg, "MultipleInstancesNotSupported", "Another DataConnectService holds the cluster singleton claim")
+		return r.rejectApplication(ctx, req, &platCfg, cr.Generation, "MultipleInstancesNotSupported", "Another DataConnectService holds the cluster singleton claim")
 	}
 
 	log.Info("reconciling DataConnectService", "name", cr.Name, "namespace", cr.Namespace)
 
+	// Bootstrap namespace-local read access before touching database/TLS Secrets.
+	// Placement and singleton ownership have already been validated above.
+	if err := r.ensureInfrastructureSecretAccess(ctx, cr.Namespace); err != nil {
+		return ctrl.Result{}, err
+	}
 	// Phase 1: Validate database secret exists
 	if err := r.validateDatabaseSecret(ctx, cr.Namespace); err != nil {
 		log.Error(err, "database secret validation failed")
-		return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "DatabaseSecretMissing", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "DatabaseSecretMissing", err.Error())
 			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionFalse, "DatabaseSecretMissing",
@@ -377,7 +382,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	globalNamespaces, err := labeledGlobalNamespaces(ctx, r, r.GlobalNamespaceConfig)
 	if err != nil {
 		log.Error(err, "failed to resolve global namespaces")
-		return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "GlobalNamespaceError", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "GlobalNamespaceError", err.Error())
 			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionFalse, "GlobalNamespaceError", "Failed to resolve global namespaces")
@@ -390,7 +395,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 			log.Info("Gateway API CRDs not installed, skipping HTTPRoute creation")
 		} else {
 			log.Error(err, "failed to reconcile manifests")
-			return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+			return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 				r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "ManifestError", err.Error())
 				r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "ManifestError", err.Error())
 				r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionFalse, "ManifestError", "Failed to apply manifests")
@@ -404,7 +409,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	pendingDeployments, failedDeployments, err := r.pendingDeployments(ctx, &cr)
 	if err != nil {
 		log.Error(err, "failed to check deployment readiness")
-		return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setGlobalTenants(cr, globalNamespaces)
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "DeploymentCheckError", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "DeploymentCheckError", err.Error())
@@ -420,7 +425,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		if degraded {
 			phase = "Error"
 		}
-		result, err := r.updateStatus(ctx, req, &platCfg, phase, func(cr *dchv1alpha1.DataConnectService) {
+		result, err := r.updateStatus(ctx, req, &platCfg, phase, cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setGlobalTenants(cr, globalNamespaces)
 			gatewayErr = r.gatewayStatus(ctx, cr, &platCfg)
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "WaitingForDeployments", msg)
@@ -445,7 +450,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	// Phase 5: Register flight service instances
 	if err := r.registerFlightService(ctx, &cr); err != nil {
 		log.Error(err, "failed to register flight service")
-		return r.updateStatus(ctx, req, &platCfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setGlobalTenants(cr, globalNamespaces)
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "FlightRegistrationError", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "FlightRegistrationError", err.Error())
@@ -455,7 +460,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 
 	// All ready
 	var gatewayErr error
-	result, err := r.updateStatus(ctx, req, &platCfg, "Ready", func(cr *dchv1alpha1.DataConnectService) {
+	result, err := r.updateStatus(ctx, req, &platCfg, "Ready", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 		r.setGlobalTenants(cr, globalNamespaces)
 		gatewayErr = r.gatewayStatus(ctx, cr, &platCfg)
 		r.setCondition(cr, conditionTypeReady, metav1.ConditionTrue, "Ready", "All resources reconciled and ready")
@@ -479,6 +484,11 @@ func deploymentsDegraded(cr *dchv1alpha1.DataConnectService, failed []string) bo
 }
 
 func (r *DataConnectServiceReconciler) finalizeApplication(ctx context.Context, cr *dchv1alpha1.DataConnectService, selected bool) error {
+	// Drain namespace imports before clearing annotations or revoking their
+	// grants, just as capability removal does. This path also handles a user
+	// deleting the application while the platform capability remains Managed.
+	capabilityCleanupFence.Lock()
+	defer capabilityCleanupFence.Unlock()
 	if !controllerutil.ContainsFinalizer(cr, finalizerName) {
 		return nil
 	}
@@ -503,6 +513,12 @@ func (r *DataConnectServiceReconciler) finalizeApplication(ctx context.Context, 
 		if err := r.deleteTenantRoleBindings(ctx); err != nil {
 			return err
 		}
+		if err := r.deleteControllerSecretAccess(ctx, migrationRoleName); err != nil {
+			return err
+		}
+		if err := r.deleteControllerSecretAccess(ctx, infrastructureRoleName); err != nil {
+			return err
+		}
 	}
 	if err := r.releaseApplicationClaim(ctx, cr); err != nil {
 		return err
@@ -512,20 +528,28 @@ func (r *DataConnectServiceReconciler) finalizeApplication(ctx context.Context, 
 }
 
 func (r *DataConnectServiceReconciler) rejectApplication(
-	ctx context.Context, req ctrl.Request, cfg *platformConfig, reason, message string,
+	ctx context.Context, req ctrl.Request, cfg *platformConfig, observedGeneration int64, reason, message string,
 ) (ctrl.Result, error) {
-	return r.updateStatus(ctx, req, cfg, "Error", func(cr *dchv1alpha1.DataConnectService) {
+	return r.updateStatus(ctx, req, cfg, "Error", observedGeneration, func(cr *dchv1alpha1.DataConnectService) {
 		r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, reason, message)
 		r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionFalse, reason, message)
 		r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, reason, message)
 	})
 }
 
+// updateStatus writes the status built from the reconcile of the generation
+// passed as observedGeneration. The object is re-read for the write, and that
+// read may already carry a newer generation than the snapshot the reconcile
+// materialized; observedGeneration must never claim a spec the deployed
+// resources were not reconciled from, so the in-memory copy is pinned to the
+// reconciled generation for the status and its conditions. The stored
+// metadata is not affected by a status subresource update.
 func (r *DataConnectServiceReconciler) updateStatus(
 	ctx context.Context,
 	req ctrl.Request,
 	platCfg *platformConfig,
 	phase string,
+	observedGeneration int64,
 	mutate func(*dchv1alpha1.DataConnectService),
 ) (ctrl.Result, error) {
 	var cr dchv1alpha1.DataConnectService
@@ -533,8 +557,10 @@ func (r *DataConnectServiceReconciler) updateStatus(
 		return ctrl.Result{}, err
 	}
 
+	cr.Generation = observedGeneration
+
 	cr.Status.Phase = phase
-	cr.Status.ObservedGeneration = cr.Generation
+	cr.Status.ObservedGeneration = observedGeneration
 	cr.Status.Distribution = platCfg.Distribution
 	mutate(&cr)
 	// Final checks (for example gateway HTTP/2 support) can override Ready.
@@ -596,6 +622,9 @@ func (r *DataConnectServiceReconciler) reconcileManifests(
 	cr *dchv1alpha1.DataConnectService,
 	platCfg *platformConfig,
 ) error {
+	if err := validateRestServiceConnectorSettings(cr.Spec.RestService); err != nil {
+		return err
+	}
 	manifestPath := filepath.Join(r.ManifestsPath, "base")
 	if r.openShiftMonitoringAvailable(ctx) {
 		manifestPath = filepath.Join(r.ManifestsPath, "overlays", "openshift")
@@ -793,7 +822,7 @@ func (r *DataConnectServiceReconciler) ensureInitDataConnectionTypes(ctx context
 			continue
 		}
 
-		data, err := os.ReadFile(filepath.Join(typesDir, entry.Name()))
+		data, err := os.ReadFile(filepath.Join(typesDir, entry.Name())) //nolint:gosec // reads controller-bundled connection-type manifests
 		if err != nil {
 			log.Error(err, "failed to read connection type file", "file", entry.Name())
 			continue
@@ -939,24 +968,50 @@ func (r *DataConnectServiceReconciler) clearSyncedAnnotations(ctx context.Contex
 		}
 	}
 
-	var secretList corev1.SecretList
-	if err := r.List(ctx, &secretList, client.HasLabels{labelODHDashboard}); err != nil {
-		log.Error(err, "failed to list connection Secrets for cleanup")
-		cleanupErr = errors.Join(cleanupErr, err)
-	} else {
-		for i := range secretList.Items {
-			s := &secretList.Items[i]
-			if s.Annotations[annotationDCHSynced] == valueSyncedTrue {
-				patch := client.MergeFrom(s.DeepCopy())
-				delete(s.Annotations, annotationDCHSynced)
-				if err := r.Patch(ctx, s, patch); err != nil {
-					log.Error(err, "failed to clear synced annotation", "secret", s.Name, "namespace", s.Namespace)
-					cleanupErr = errors.Join(cleanupErr, err)
-				}
+	// Bindings are revoked only after cleanup. A Role still terminating after
+	// its binding was removed must not trigger an unauthorized Secret rescan.
+	namespaces, err := managedSecretAccessNamespaces(ctx, r.directReader(), migrationRoleName)
+	if err != nil {
+		return errors.Join(cleanupErr, err)
+	}
+	for namespace := range namespaces {
+		// Repair only an already-recorded cleanup grant if its Role drifted or
+		// disappeared. Never discover or opt in a new namespace during removal.
+		if r.ControllerNamespace != "" && r.ControllerServiceAccount != "" {
+			if err := r.secretAccess().ensure(ctx, namespace, migrationRoleName, migrationSecretVerbs()); err != nil {
+				cleanupErr = errors.Join(cleanupErr, err)
+				continue
 			}
+		}
+		if err := r.clearTenantSecretAnnotations(ctx, namespace); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
 	return cleanupErr
+}
+
+func (r *DataConnectServiceReconciler) clearTenantSecretAnnotations(ctx context.Context, namespace string) error {
+	for cursor := ""; ; {
+		var secrets corev1.SecretList
+		if err := r.directReader().List(ctx, &secrets, client.InNamespace(namespace), client.MatchingLabels{labelODHDashboard: valueTrue}, client.Limit(100), client.Continue(cursor)); err != nil {
+			return err
+		}
+		for i := range secrets.Items {
+			secret := &secrets.Items[i]
+			if secret.Annotations[annotationDCHSynced] != valueSyncedTrue {
+				continue
+			}
+			patch := client.MergeFromWithOptions(secret.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			delete(secret.Annotations, annotationDCHSynced)
+			if err := r.Patch(ctx, secret, patch); client.IgnoreNotFound(err) != nil {
+				return err
+			}
+		}
+		cursor = secrets.Continue
+		if cursor == "" {
+			return nil
+		}
+	}
 }
 
 func (r *DataConnectServiceReconciler) deleteClusterScopedResources(ctx context.Context, ownerUID types.UID) error {

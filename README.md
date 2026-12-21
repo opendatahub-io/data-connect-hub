@@ -164,6 +164,7 @@ enabled = false
 
 [connectors.default]
 connection_timeout_secs = 10
+# Statement execution cap (postgres, sqlite connectors); 0 = disabled
 request_timeout_secs = 30
 read_timeout_secs = 30
 # Maximum bytes per binary download (s3, uri connectors); 0 = unlimited
@@ -231,6 +232,10 @@ grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 | DELETE | `/api/v1alpha1/data/connection-types/{id}`                        | Delete a connection type                       |
 | POST   | `/api/v1alpha1/data/test/credentials`                             | Test credentials without persisting            |
 | POST   | `/api/v1alpha1/audit/data-connection-types`                       | Audit all connection types via flight service  |
+
+## FIPS readiness
+
+Data Connect Hub is FIPS ready. The service images include the RHEL OpenSSL FIPS provider and set `OPENSSL_CONF` to a bundled configuration that activates it by default. All crypto is routed through the RHEL OpenSSL FIPS provider, independently of host OpenSSL configuration.
 
 ## Container Images
 

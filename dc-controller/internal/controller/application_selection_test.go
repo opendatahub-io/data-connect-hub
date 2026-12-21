@@ -26,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -36,6 +37,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -55,6 +57,22 @@ func applicationTestClient(t *testing.T, objects ...client.Object) client.Client
 	}
 	return fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&dchv1alpha1.DataConnectService{}, &appsv1.Deployment{}).
+		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, kube client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			// The fake client cannot apply typed Roles. Emulate only missing
+			// Role creation; envtest covers real SSA and named escalation.
+			if _, isRole := obj.(*rbacv1.Role); isRole && patch.Type() == types.ApplyPatchType {
+				var existing rbacv1.Role
+				if err := kube.Get(ctx, client.ObjectKeyFromObject(obj), &existing); apierrors.IsNotFound(err) {
+					require.Equal(t, rbacv1.SchemeGroupVersion.String(), obj.GetObjectKind().GroupVersionKind().GroupVersion().String())
+					require.Equal(t, kindRole, obj.GetObjectKind().GroupVersionKind().Kind)
+					options := (&client.PatchOptions{}).ApplyOptions(opts)
+					require.NotEmpty(t, options.FieldManager)
+					require.True(t, options.Force == nil || !*options.Force, "bootstrap must not force ownership")
+					return kube.Create(ctx, obj)
+				}
+			}
+			return kube.Patch(ctx, obj, patch, opts...)
+		}}).
 		WithObjects(objects...).Build()
 }
 
@@ -198,7 +216,8 @@ func TestUnsupportedApplicationStatus(t *testing.T) {
 				objects = append(objects, applicationTestPlatformConfig(active.Namespace))
 			}
 			kube := applicationTestClient(t, objects...)
-			r := &DataConnectServiceReconciler{Client: kube, APIReader: kube}
+			reader := &scopedSecretReader{Reader: kube, allowed: other.Namespace}
+			r := &DataConnectServiceReconciler{Client: kube, APIReader: reader, ControllerNamespace: testAccessControllerNamespace, ControllerServiceAccount: testControllerAccount}
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(other)})
 			require.NoError(t, err)
 			require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(other), other))
@@ -211,6 +230,13 @@ func TestUnsupportedApplicationStatus(t *testing.T) {
 			var deployments appsv1.DeploymentList
 			require.NoError(t, kube.List(ctx, &deployments))
 			require.Empty(t, deployments.Items)
+			require.Zero(t, reader.requests, "placement/singleton rejection must precede all Secret reads")
+			var roles rbacv1.RoleList
+			require.NoError(t, kube.List(ctx, &roles))
+			require.Empty(t, roles.Items, "rejected applications must not receive infrastructure Secret access")
+			var bindings rbacv1.RoleBindingList
+			require.NoError(t, kube.List(ctx, &bindings))
+			require.Empty(t, bindings.Items)
 		})
 	}
 }

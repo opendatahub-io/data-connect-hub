@@ -7,6 +7,9 @@ pub enum ConnectorError {
     SQLError(String),
     #[error("Connection error: {0}")]
     ConnectionError(String),
+    /// The destination was rejected by an outbound host restriction policy.
+    #[error("Host restriction policy: {0}")]
+    HostRestriction(String),
     #[error("No data returned")]
     NoDataError,
     #[error("Invalid request: {0}")]
@@ -28,6 +31,7 @@ impl ConnectorError {
         match self {
             Self::SQLError(m)
             | Self::ConnectionError(m)
+            | Self::HostRestriction(m)
             | Self::InvalidRequest(m)
             | Self::ConfigError(m)
             | Self::IOError(m)
