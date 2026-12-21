@@ -24,7 +24,7 @@ This guide shows how to build, deploy, test and implement your own connector. Th
   - [Building Custom Connector](#building-custom-connector)
     - [`main.rs`](#mainrs)
   - [Maintaining Custom Connector](#maintaining-custom-connector)
-    - [Updating Specs](#updating-specs)
+    - [Updating Names](#updating-names)
     - [CI Workflows](#ci-workflows)
     - [Staying in sync with upstream DCH](#staying-in-sync-with-upstream-dch)
     - [Upgrading DCH](#upgrading-dch)
@@ -258,7 +258,7 @@ export CONNECTOR_IMAGE=data-connect-hub-sample-connector:0.1.0
         label: Sample
         name: sample-type-name
         provider: sample-type-provider
-      image: shdocker007/data-connect-hub-sample-connector:0.1.0
+      image: <container-registry>/data-connect-hub-sample-connector:0.1.0
       name: sample
       serviceConfig:
         replicas: 1
@@ -717,7 +717,33 @@ As a connector developer, there are only few instances when you need to touch `m
 
 ## Maintaining Custom Connector
 
-### Updating Specs
+### Updating Names
+During development, if you need to update any of the **name** fields as shown:
+```console
+  spec:
+    customConnectors:
+    - connectionType:
+      credentialsFields:
+        - label: Connection URI
+          name: URI
+          required: true
+          sensitive: false
+          type: string
+        description: Sample custom connector
+        label: Sample
+        name: sample-type-name  <===
+        provider: sample-type-provider  <===
+      image: <container-registry>/data-connect-hub-sample-connector:0.1.0
+      name: sample  <===
+      serviceConfig:
+        replicas: 1
+```
+then it's easiest if you follow this sequence:
+1. Remove the entry from the CR.
+1. Delete each **connection** referencing the old type first (DELETE /api/v1alpha1/data/connections/{id}) — the meta store refuses type deletion while connections reference it.
+1. Delete the connection type by UUID (GET /connection-types → DELETE /connection-types/{id}) — by ID only, no delete-by-name.
+1. Re-add the entry to the CR with new names.
+
 ### CI Workflows
 There are several useful CI workflows on DCH repo that you should consider to copy and adapt if you were to have your custom connectors in a repo. The number of CI workflows on DCH repo increases overtime so make sure to review:
 - Build/lint/unit test (from `build-and-test.yml`).
