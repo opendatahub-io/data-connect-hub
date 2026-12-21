@@ -111,7 +111,7 @@ func (r *DataConnectServiceReconciler) buildCustomConnectorRoutes(
 		setCustomConnectorLabel(route, entry.Name)
 		routes = append(routes, route)
 	} else {
-		log.Info("Gateway API CRDs not installed, skipping custom connector HTTPRoute creation", "entry", entry.Name)
+		log.Info("Custom connector: Gateway API CRDs not installed, skipping HTTPRoute creation", "entry", entry.Name)
 	}
 
 	return routes
@@ -314,7 +314,7 @@ func (r *DataConnectServiceReconciler) reconcileCustomConnectors(
 			return fmt.Errorf("applying custom connector %s routes: %w", entry.Name, err)
 		}
 
-		log.Info("reconciled custom connector", "name", entry.Name, "namespace", cr.Namespace)
+		log.Info("Custom connector: reconciled", "entry", entry.Name, "namespace", cr.Namespace)
 	}
 
 	return r.deleteRemovedCustomConnectors(ctx, cr)
@@ -434,6 +434,7 @@ func (r *DataConnectServiceReconciler) ensureCustomConnectorIDCTs(ctx context.Co
 		existing := &dchv1alpha1.InitDataConnectionType{}
 		key := types.NamespacedName{Name: name, Namespace: cr.Namespace}
 		if err := r.Get(ctx, key, existing); err == nil {
+			log.Info("Custom connector: InitDataConnectionType already exists", "entry", entry.Name)
 			continue
 		}
 
@@ -451,7 +452,7 @@ func (r *DataConnectServiceReconciler) ensureCustomConnectorIDCTs(ctx context.Co
 		// The owner reference lets GC remove the IDCTs with the CR even if
 		// the finalizer's explicit cleanup is skipped.
 		if err := controllerutil.SetControllerReference(cr, idct, r.Scheme); err != nil {
-			log.Error(err, "failed to set owner reference on InitDataConnectionType for custom connector", "name", name)
+			log.Error(err, "Custom connector: failed to set owner reference on InitDataConnectionType", "entry", entry.Name, "instance", name)
 			continue
 		}
 		// SetControllerReference is called above; the rule cannot match it
@@ -459,10 +460,10 @@ func (r *DataConnectServiceReconciler) ensureCustomConnectorIDCTs(ctx context.Co
 		// nosemgrep: go-kubernetes-client-no-owner-reference
 		if err := r.Create(ctx, idct); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
-				log.Error(err, "failed to create InitDataConnectionType for custom connector", "name", name)
+				log.Error(err, "Custom connector: failed to create InitDataConnectionType", "entry", entry.Name, "instance", name)
 			}
 		} else {
-			log.Info("created InitDataConnectionType for custom connector", "name", name, "namespace", cr.Namespace)
+			log.Info("Custom connector: created InitDataConnectionType", "entry", entry.Name, "instance", name, "namespace", cr.Namespace)
 		}
 	}
 }
@@ -521,16 +522,19 @@ func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.
 
 		if err := r.FlightServiceClient.RegisterFlightService(ctx, cr.Namespace, fs); err != nil {
 			if errors.Is(err, ErrConflict) {
-				log.V(1).Info("custom connector flight service already registered", "name", instanceName)
+				log.Info("Custom connector: flight service already registered",
+					"entry", entry.Name, "instance", instanceName, "provider", customConnectorRoutingKey(entry))
 				continue
 			}
 			if errors.Is(err, ErrServiceUnavailable) {
-				log.Info("REST service unavailable for custom connector registration, requeuing", "name", instanceName)
+				log.Info("Custom connector: REST service unavailable for registration, requeuing",
+					"entry", entry.Name, "instance", instanceName, "provider", customConnectorRoutingKey(entry))
 				return err
 			}
 			return fmt.Errorf("registering custom connector flight service %s: %w", instanceName, err)
 		}
-		log.Info("registered custom connector flight service", "name", instanceName)
+		log.Info("Custom connector: registered flight service",
+			"entry", entry.Name, "instance", instanceName, "provider", customConnectorRoutingKey(entry))
 	}
 	return nil
 }
@@ -543,6 +547,8 @@ func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.
 // the REST database is left in place (the REST API exposes no delete-by-name
 // for connection types), and re-adding the entry re-registers idempotently.
 func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectors(ctx context.Context, cr *dchv1alpha1.DataConnectService) error {
+	log := logf.FromContext(ctx)
+
 	desired := make(map[string]bool, len(cr.Spec.CustomConnectors))
 	for i := range cr.Spec.CustomConnectors {
 		desired[cr.Spec.CustomConnectors[i].Name] = true
@@ -575,6 +581,7 @@ func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectors(ctx context
 			if err := r.FlightServiceClient.DeleteFlightService(ctx, cr.Namespace, instanceName, cr.Namespace); err != nil {
 				return fmt.Errorf("unregistering custom connector flight service %s: %w", instanceName, err)
 			}
+			log.Info("Custom connector: unregistered flight service", "entry", entryName, "instance", instanceName)
 		}
 	}
 
@@ -703,7 +710,10 @@ func deleteRemovedCustomConnectorObjects(
 		if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("deleting %s %s: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
 		}
-		log.Info("deleted custom connector resource", "kind", obj.GetObjectKind().GroupVersionKind().Kind, "name", obj.GetName())
+		log.Info("Custom connector: deleted resource",
+			"entry", obj.GetLabels()[labelCustomConnector],
+			"kind", obj.GetObjectKind().GroupVersionKind().Kind,
+			"resource", obj.GetName())
 	}
 	return nil
 }

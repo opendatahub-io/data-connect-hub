@@ -18,6 +18,8 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     - [Verify connection type](#verify-connection-type)
     - [Create connection using custom connection type](#create-connection-using-custom-connection-type)
     - [Get data from a custom connection](#get-data-from-a-custom-connection)
+    - [Connector Log](#connector-log)
+    - [Controller Log](#controller-log)
     - [Summary](#summary)
   - [Custom connector development guide](#custom-connector-development-guide)
 
@@ -643,6 +645,12 @@ The following code is similar to that in [Getting Started Guide](https://github.
 
   If you see the above output then you have successfully built, deployed, tested the sample connector. In particular, the gRPC call to get data has been properly routed to the sample connector Flight service by specifying the provider name in the `custom_provider` parameter.
 
+  **Notes:**
+  - The sample connector has sample code for `logging` and `audit`.
+  
+  To build a real connector, refer to [Custom Connector Guide](#custom-connector-guide) for guidance. During connector development, you will refer back to this section to build, deploy, test.
+
+### Connector Log
   Examine sample connector log:
   ```bash
   oc logs -n $DCH_NAMESPACE -l app.kubernetes.io/name=$DCS-$CONNECTOR_NAME
@@ -656,12 +664,20 @@ The following code is similar to that in [Getting Started Guide](https://github.
   {"ts":"2026-12-16T21:16:37.357375Z","logger":"audit","service.name":"data-connect-hub","request_id":"8dd8bbdf-3ad4-4c8c-bed7-647bc676fe62","parent_request_id":"5b3869b9-9188-4fa6-866e-d671e56885fe","audit.actor":"system:serviceaccount:redhat-ods-applications:dc-controller-manager","caller_principal":"system:serviceaccount:redhat-dch-infra:dch-rest-service-sa","request_path":"/arrow.flight.protocol.FlightService/DoAction","audit.tenant_id":"redhat-dch-infra","audit.resource":"connector_catalog","audit.action":"list","grpc_status":"OK","duration_ms":0}
   {"ts":"2026-12-16T21:16:44.947781Z","logger":"audit","service.name":"data-connect-hub","request_id":"fd1865ca-e4cf-4fad-a92d-f7e8f8d15b9d","parent_request_id":"d9a37a73-dae1-4dc8-b07c-f15942b3a57a","audit.actor":"system:serviceaccount:redhat-ods-applications:dc-controller-manager","caller_principal":"system:serviceaccount:redhat-dch-infra:dch-rest-service-sa","request_path":"/arrow.flight.protocol.FlightService/DoAction","audit.tenant_id":"redhat-dch-infra","audit.resource":"connector_catalog","audit.action":"list","grpc_status":"OK","duration_ms":0}
   ```
-  **Notes:**
-  - The sample connector has sample code for `logging` and `audit`.
-  
-  To build a real connector, refer to [Custom Connector Guide](#custom-connector-guide) for guidance. During connector development, you will refer back to this section to build, deploy, test.
 
-  ### Summary
+### Controller Log
+You can also see logging entries related to custom connectors in the controller log:
+```bash
+oc logs  -l app.kubernetes.io/name=dc-controller -n redhat-ods-applications --tail=1000 | fgrep Custom
+```
+You should see similar to:
+```console
+{"level":"info","ts":"2026-12-21T15:49:40Z","logger":"dc-controller","msg":"Custom connector: reconciled","service.name":"data-connect-hub","controller":"dataconnectservice","controllerGroup":"dataconnecthub.opendatahub.io","controllerKind":"DataConnectService","DataConnectService":{"name":"default-dataconnectservice","namespace":"redhat-dch-infra"},"namespace":"redhat-dch-infra","name":"default-dataconnectservice","reconcileID":"361f8e9a-97c6-4acd-a362-27b86a8ed5bf","entry":"sample-connector","namespace":"redhat-dch-infra"}
+{"level":"info","ts":"2026-12-21T15:49:40Z","logger":"dc-controller","msg":"Custom connector: InitDataConnectionType already exists","service.name":"data-connect-hub","controller":"dataconnectservice","controllerGroup":"dataconnecthub.opendatahub.io","controllerKind":"DataConnectService","DataConnectService":{"name":"default-dataconnectservice","namespace":"redhat-dch-infra"},"namespace":"redhat-dch-infra","name":"default-dataconnectservice","reconcileID":"361f8e9a-97c6-4acd-a362-27b86a8ed5bf","entry":"sample-connector"}
+{"level":"info","ts":"2026-12-21T15:49:41Z","logger":"dc-controller","msg":"Custom connector: flight service already registered","service.name":"data-connect-hub","controller":"dataconnectservice","controllerGroup":"dataconnecthub.opendatahub.io","controllerKind":"DataConnectService","DataConnectService":{"name":"default-dataconnectservice","namespace":"redhat-dch-infra"},"namespace":"redhat-dch-infra","name":"default-dataconnectservice","reconcileID":"361f8e9a-97c6-4acd-a362-27b86a8ed5bf","entry":"sample-connector","instance":"default-dataconnectservice-sample-connector","provider":"sample"}
+```
+
+### Summary
   - The provider name (e.g. `sample`) is important and hardcoded in the sample `connector.rs`. If you decide to change the provider name then you will also need to change it in `connector.rs`.
   - Once a custom connection type is created, it won't be automatically updated or deleted by the DCH controller.
 

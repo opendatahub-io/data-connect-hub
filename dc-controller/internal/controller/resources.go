@@ -1077,8 +1077,8 @@ func (r *DataConnectServiceReconciler) applyResources(
 // naming the custom connector entry when the resource belongs to one so
 // custom connector activity stays greppable in the controller log.
 func logResourceChange(log logr.Logger, obj *unstructured.Unstructured, action string) {
-	if connector := obj.GetLabels()[labelCustomConnector]; connector != "" {
-		log.V(1).Info(action+" custom connector resource", "connector", connector, "kind", obj.GetKind(), "name", obj.GetName())
+	if entry := obj.GetLabels()[labelCustomConnector]; entry != "" {
+		log.V(1).Info("Custom connector: "+action+" resource", "entry", entry, "kind", obj.GetKind(), "resource", obj.GetName())
 		return
 	}
 	log.V(1).Info(action+" resource", "kind", obj.GetKind(), "name", obj.GetName())

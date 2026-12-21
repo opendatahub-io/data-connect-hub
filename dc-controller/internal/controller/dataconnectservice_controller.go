@@ -425,7 +425,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 
 	// Phase 2b: Render and apply custom connector deployments
 	if err := r.reconcileCustomConnectors(ctx, &cr, &platCfg); err != nil {
-		log.Error(err, "failed to reconcile custom connectors")
+		log.Error(err, "Custom connector: failed to reconcile")
 		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "CustomConnectorError", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "CustomConnectorError", err.Error())
@@ -490,7 +490,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		})
 	}
 	if err := r.registerCustomFlightServices(ctx, &cr); err != nil {
-		log.Error(err, "failed to register custom connector flight services")
+		log.Error(err, "Custom connector: failed to register flight services")
 		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "FlightRegistrationError", err.Error())
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "FlightRegistrationError", err.Error())
