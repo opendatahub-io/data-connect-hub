@@ -97,10 +97,13 @@ deny = [
     { crate = "aes", reason = "pure Rust; use ossl::cipher" },
     { crate = "aes-gcm", reason = "pure Rust; use ossl::cipher" },
     { crate = "chacha20", wrappers = ["rand"], reason = "pure Rust; allowed only inside rand 0.10 thread_rng (StdRng) seeding metrics-util storage sampling, RNG not data protection (tracked FIPS debt)" },
-    # rand 0.10 thread_rng vendors StdRng from chacha20. Scoping rand itself
-    # to metrics-util means a new rand 0.10 dependent (e.g. token generation)
-    # fails the check even though chacha20's direct parent stays rand.
+    # rand 0.10 thread_rng vendors StdRng from chacha20. cargo-deny wrappers
+    # match names only, so the chacha20 exception cannot pin the rand version;
+    # instead rand itself is scoped: 0.10 only via metrics-util, and any newer
+    # rand is banned outright so a future StdRng backend (chacha20 or other
+    # pure-Rust crypto) cannot slip through the name-based wrapper above.
     { crate = "rand@0.10", wrappers = ["metrics-util"], reason = "thread_rng vendors chacha20-backed StdRng; permitted only as the metrics-util storage sampling RNG (tracked FIPS debt)" },
+    { crate = "rand@>=0.11", reason = "future StdRng backends are unaudited; review before allowing a newer rand into the graph" },
     { crate = "chacha20poly1305", reason = "pure Rust; use ossl::cipher" },
     # Public-key signatures and key exchange
     { crate = "rsa", reason = "pure Rust; use ossl::pkey" },
