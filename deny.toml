@@ -78,9 +78,9 @@ highlight = "all"
 # signing and checksums, test-only certificate generation); any new
 # dependent fails the check. This is a name-based tripwire, not a proof: it
 # cannot see vendored crypto inside other crates, std hashers (DefaultHasher),
-# RNG crates (rand, rand_chacha, getrandom; OS entropy is acceptable and
-# ossl::rand covers the TLS path), or crates not yet listed here, so review
-# remains part of the boundary.
+# RNG crates (rand_chacha, getrandom; OS entropy is acceptable and ossl::rand
+# covers the TLS path; rand 0.10 is scoped to metrics-util below), or crates
+# not yet listed here, so review remains part of the boundary.
 deny = [
     # Hashes and MACs
     { crate = "sha1", wrappers = ["reqsign-aws-core", "reqsign-core"], reason = "pure Rust; allowed only inside reqsign AWS signing (tracked FIPS debt)" },
@@ -97,6 +97,10 @@ deny = [
     { crate = "aes", reason = "pure Rust; use ossl::cipher" },
     { crate = "aes-gcm", reason = "pure Rust; use ossl::cipher" },
     { crate = "chacha20", wrappers = ["rand"], reason = "pure Rust; allowed only inside rand 0.10 thread_rng (StdRng) seeding metrics-util storage sampling, RNG not data protection (tracked FIPS debt)" },
+    # rand 0.10 thread_rng vendors StdRng from chacha20. Scoping rand itself
+    # to metrics-util means a new rand 0.10 dependent (e.g. token generation)
+    # fails the check even though chacha20's direct parent stays rand.
+    { crate = "rand@0.10", wrappers = ["metrics-util"], reason = "thread_rng vendors chacha20-backed StdRng; permitted only as the metrics-util storage sampling RNG (tracked FIPS debt)" },
     { crate = "chacha20poly1305", reason = "pure Rust; use ossl::cipher" },
     # Public-key signatures and key exchange
     { crate = "rsa", reason = "pure Rust; use ossl::pkey" },
