@@ -20,6 +20,11 @@ dev = [
     "ruff>=0.5",
 ]
 
+# Installed only for its dependencies. Without this, setuptools flat-layout
+# discovery fails once e2e/ has more than one top-level directory with .py files.
+[tool.setuptools]
+packages = []
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
