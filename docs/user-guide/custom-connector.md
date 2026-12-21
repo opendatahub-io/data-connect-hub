@@ -21,7 +21,13 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     - [Connector Log](#connector-log)
     - [Controller Log](#controller-log)
     - [Summary](#summary)
-  - [Custom connector development guide](#custom-connector-development-guide)
+  - [Building Custom Connector](#building-custom-connector)
+    - [`main.rs`](#mainrs)
+  - [Maintaining Custom Connector](#maintaining-custom-connector)
+    - [Updating Specs](#updating-specs)
+    - [CI Workflows](#ci-workflows)
+    - [Staying in sync with upstream DCH](#staying-in-sync-with-upstream-dch)
+    - [Upgrading DCH](#upgrading-dch)
 
 ## Prerequisites
 
@@ -689,6 +695,55 @@ You should see similar to:
   - Once a custom connection type is created, it won't be automatically updated or deleted by the DCH controller.
 
 
+## Building Custom Connector
+A connector has two main source files:
+- `src/connector.rs` implements DCH's `FlightConnector` and `DataReader` interfaces, allowing the data source to plug into DCH's Flight SQL service. The service exposes the standard Apache Arrow Flight SQL API, including `CommandStatementQuery` for SQL queries and `CommandGetTables` for table discovery.
+- `src/main.rs` creates the service, configures shared infrastructure, and registers the connector.
 
-## Custom connector development guide
-[TODO]
+### `main.rs`
+`main.rs` responsibilities (with relevant code annotations) are as follows. As a connector developer, this is just for your information:
+1. Register the connector (`build_connectors_registry`).
+2. Install the FIPS crypto provider (`fips_utils::install_crypto_provider()`).
+3. Parse args, load config/secret config, validate query options (`CommandLineArgs::parse()`, `load_config`, `config.query.validate`, respectively).
+4. Read trace/audit config from env, init tracing with service name (`TraceConfig::from_env()`, `AuditConfig::from_env()`).
+5. Setup server (`tonic::transport::Server::builder()`)
+6. Acquire the identity it will use for all credential lookups (`KubeSecretStore::try_default()`), and connect to the DCH PostgreSQL metadata store that holds connections/connection types (`PgMetaStore::new`)
+7. Build the Arrow Flight/Flight SQL service and runs it (`start_server`).
+  
+As a connector developer, there are only few instances when you need to touch `main.rs`, for example:
+1. Registering your connector - by swapping out `SampleConnector`.
+2. Renaming so traces/logs identify your service - by updating `init_tracing_json("custom-connector", ...)`.
+3. Porting upstream sample updates — when `samples/custom-connector/src/main.rs` changes, mirror it.
+
+## Maintaining Custom Connector
+
+### Updating Specs
+### CI Workflows
+There are several useful CI workflows on DCH repo that you should consider to copy and adapt if you were to have your custom connectors in a repo. The number of CI workflows on DCH repo increases overtime so make sure to review:
+- Build/lint/unit test (from `build-and-test.yml`).
+- FIPS image tests (from `fips-image-test.yml`).
+- Supply chain (from `supply-chain.yaml`) — runs cargo audit (known security advisories) and cargo deny (banned crates, incompatible licenses, suspicious download sources) against your Cargo.lock.
+- Secret scanning (from `ci-secret-scanning.yml`) — scans your entire git history for patterns that look like real credentials, so a secret you committed and deleted later still gets caught.
+- Typos (from `ci-check-typos.yml`) — spell check over all text files that catches errors in code, comments, and docs.
+- Semgrep (from `ci-semgrep.yml`) — static analysis looking for dangerous code idioms — for a Rust connector mostly hardcoded-secret detection.
+
+### Staying in sync with upstream DCH
+You should regularly check for changes in upstream DCH, update your custom connectors, and rebuild regularly even without code changes — the UBI9 base image and OpenSSL get CVE patches. Here are the files to keep in sync:
+- `rust-toolchain.toml`: copy again when upstream changes.
+- `config/openssl/fips.cnf`: copy again when upstream changes.
+- `src/main.rs`, `src/connector.rs`: port upstream sample fixes only if you have not diverged.
+- `Cargo.toml`: re-copy from upstream sample, then re-run the above `sed` block —
+           never hand-edit; the sed is the source of truth for the delta.
+- `Containerfile`: re-copy from upstream, then re-run the above `sed` block;
+           always diff the freshly derived version against yours — if
+           upstream added lines the sed does not transform (e.g. a new
+           COPY config/... line), the sed list itself needs extending.
+- `Cargo.lock`: copy again when upstream changes.
+
+You should version-tag custom images, for example according to DCH repo branches such as `3.7`, `3.8`, `main`.
+
+### Upgrading DCH
+Here's a recommended sequence to upgrade:
+- Install the new DCH version in a separate test cluster.
+- Follow the steps to stay in sync with upstream DCH, rebuild the custom connector images.
+- Test the custom connector images as shown above, and fix as necessary.
