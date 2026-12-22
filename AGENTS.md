@@ -25,6 +25,7 @@ make doc            # rustdoc with -D warnings
 make audit          # cargo audit + cargo deny check
 make check-leaks    # scan git history for leaked secrets (gitleaks)
 make check-sast     # semgrep SAST (new findings vs origin/main)
+make check-fips     # FIPS crypto boundary (cargo deny per binary + clippy)
 make container-all  # build all container images
 make build-samples  # build the custom-connector sample
 make lint-samples   # clippy + fmt check the custom-connector sample
@@ -192,6 +193,7 @@ Workflows under `.github/workflows/`:
   licenses, bans, and sources). Ignored
   advisories that go stale fail via
   `unused-ignored-advisory = "deny"` in `deny.toml`.
+- **`fips-source-check.yml`** — runs on every PR and push to `main`. Two jobs, both driven by the policy in `.github/fips/` (on PRs the base branch copy is used, so a policy change applies only after it merges on its own): `crypto-deps` runs `cargo deny` with `.github/fips/deny.toml` against the production graph of rest-service and flight-service (dev-dependencies excluded) to ban non-OpenSSL crypto crates and backend features; `crypto-lint` runs clippy with `.github/fips/clippy.toml` and only `disallowed_methods`/`disallowed_types` enabled, banning crypto entry points that bypass the OpenSSL-backed rustls provider. Sanctioned call sites use `#[allow(clippy::disallowed_methods, reason = "...")]` (not `#[expect]`, since `make lint` does not load that config) and must be listed in `.github/fips/lint-exemptions`. Run locally with `make check-fips`.
 - **`api-contract.yml`** — runs on PRs to `main`. API contract checks from `red-hat-data-services/api-contract-tests` (enforce mode): breaking changes to `docs/api/openapi.yaml`, `dc-controller/charts/crds/*.yaml` or `dc-controller/config/crd/bases/*.yaml` relative to the baseline SHA fail the job, and the coverage job fails on any OpenAPI document or CRD not registered or excluded in `.rhoai/contracts.yaml`. Changing the baseline needs approval from someone other than the author.
 - **`python-sdk.yml`** — runs on PRs touching `sdk/python/`.
   Lint, typecheck, and unit tests for the Python SDK.
