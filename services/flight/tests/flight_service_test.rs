@@ -1,8 +1,13 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow::array::{Array, StringArray};
-use arrow_flight::sql::{Any, Command, CommandStatementQuery, ProstMessageExt, server::FlightSqlService};
-use arrow_flight::{FlightDescriptor, flight_service_server::FlightServiceServer, sql::client::FlightSqlServiceClient};
+use arrow_flight::sql::{
+    Any, Command, CommandStatementQuery, ProstMessageExt, TicketStatementQuery, server::FlightSqlService,
+};
+use arrow_flight::{
+    FlightDescriptor, Ticket, flight_service_server::FlightServiceServer, sql::client::FlightSqlServiceClient,
+};
 use commons::api::ResourceList;
 use commons::api::ResourceMetadata;
 use commons::api::connection_types::DataConnectionType;
@@ -16,10 +21,12 @@ use commons::api::connections::{CredentialsRef, DataConnection};
 use commons::api::errors::MetaStoreError;
 use commons::api::secret::Secret;
 use commons::api::storage::{MetaStore, MetaStoreReader};
+use commons::utils::audit::AuditConfig;
 
 use commons::api::{X_DATA_CONNECTION_ID, X_TENANT_ID};
 use flight_service::flight::registry::ConnectorsRegistry;
 use flight_service::flight::service::DataIngestionService;
+use flight_service::utils::ConnectorsConfig;
 mod common;
 use common::InMemorySecretStore;
 use futures::TryStreamExt;
@@ -329,12 +336,19 @@ async fn setup_sqlite_db() -> String {
     url
 }
 
-async fn sqlite_flight_client(sqlite_url: String) -> FlightSqlServiceClient<Channel> {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+fn connectors_config(toml: &str) -> ConnectorsConfig {
+    config::Config::builder()
+        .add_source(config::File::from_str(toml, config::FileFormat::Toml))
+        .build()
+        .unwrap()
+        .try_deserialize()
+        .unwrap()
+}
 
-    let connectors_registry =
-        ConnectorsRegistry::new().with_connector(Arc::new(SqliteConnector::new(Default::default())));
+fn sqlite_flight_service(sqlite_url: String, connectors: ConnectorsConfig) -> DataIngestionService {
+    let connectors_registry = ConnectorsRegistry::new()
+        .with_connector(Arc::new(SqliteConnector::new(connectors.get("sqlite"))))
+        .with_config(connectors);
 
     let secret_store = Arc::new(InMemorySecretStore::new(vec![Secret {
         name: "sqlite_creds".to_string(),
@@ -344,12 +358,19 @@ async fn sqlite_flight_client(sqlite_url: String) -> FlightSqlServiceClient<Chan
         annotations: None,
     }]));
 
-    let service = DataIngestionService::new(
+    DataIngestionService::new(
         Arc::new(connectors_registry),
         Arc::new(TestMetaStore),
         secret_store,
         Default::default(),
-    );
+    )
+}
+
+async fn sqlite_flight_client(sqlite_url: String) -> FlightSqlServiceClient<Channel> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let service = sqlite_flight_service(sqlite_url, ConnectorsConfig::default());
 
     tokio::spawn(async move {
         Server::builder()
@@ -369,6 +390,118 @@ async fn sqlite_flight_client(sqlite_url: String) -> FlightSqlServiceClient<Chan
     client.set_header(X_DATA_CONNECTION_ID, "1234");
     client.set_header(X_TENANT_ID, "default");
     client
+}
+
+#[tokio::test]
+async fn do_get_statement_expires_between_flight_messages() {
+    assert_stream_timeout("[sqlite]\nrequest_timeout_secs = 0\nread_timeout_secs = 5", 5).await;
+    assert_stream_timeout(
+        "[default]\nread_timeout_secs = 7\n[sqlite]\nrequest_timeout_secs = 0",
+        7,
+    )
+    .await;
+    // Zero means unset; without a default section it falls back to 30s.
+    assert_stream_timeout("[sqlite]\nrequest_timeout_secs = 0\nread_timeout_secs = 0", 30).await;
+}
+
+fn statement_request() -> (TicketStatementQuery, Request<Ticket>) {
+    let mut request = Request::new(Ticket::default());
+    request
+        .metadata_mut()
+        .insert(X_DATA_CONNECTION_ID, MetadataValue::from_static("1234"));
+    request
+        .metadata_mut()
+        .insert(X_TENANT_ID, MetadataValue::from_static("default"));
+    let ticket = TicketStatementQuery {
+        statement_handle: "SELECT 'hello' AS greeting".into(),
+    };
+    (ticket, request)
+}
+
+async fn assert_stream_timeout(connectors_toml: &str, expected_secs: u64) {
+    let service = sqlite_flight_service("sqlite::memory:".to_string(), connectors_config(connectors_toml));
+    let (ticket, request) = statement_request();
+
+    // Poll the handler directly so HTTP/2 buffering cannot drain the stream.
+    let mut response = service.do_get_statement(ticket, request).await.unwrap().into_inner();
+    let _schema = response.try_next().await.unwrap().unwrap();
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(expected_secs - 1)).await;
+    tokio::time::resume();
+    let batch = response.try_next().await.unwrap().unwrap();
+    assert!(!batch.data_body.is_empty());
+
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(expected_secs + 1)).await;
+    tokio::time::resume();
+    assert_eq!(
+        response.try_next().await.unwrap_err().code(),
+        tonic::Code::DeadlineExceeded
+    );
+}
+
+/// Records whether `Span::current()` resolves to a valid OpenTelemetry context
+/// from inside the subscriber, as the JSON log formatter does for trace_id.
+#[derive(Clone, Default)]
+struct AuditTraceContexts(Arc<Mutex<Vec<bool>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AuditTraceContexts {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        use opentelemetry::trace::TraceContextExt as _;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+        if event.metadata().target() == "audit" {
+            let valid = tracing::Span::current().context().span().span_context().is_valid();
+            self.0.lock().unwrap().push(valid);
+        }
+    }
+}
+
+// The global subscriber matters: a scoped one blocks the re-entrant lookup by
+// itself and would hide the regression. No other test in this binary may set
+// a scoped subscriber, or this test becomes flaky.
+#[tokio::test]
+async fn do_get_statement_audit_records_keep_trace_context() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let contexts = AuditTraceContexts::default();
+    let tracer = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .build()
+        .tracer("flight-service-test");
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(tracer))
+            .with(contexts.clone()),
+    )
+    .unwrap();
+    let audit = AuditConfig {
+        enabled: true,
+        log_queries: false,
+    };
+    let service = sqlite_flight_service(
+        "sqlite::memory:".to_string(),
+        connectors_config("[sqlite]\nrequest_timeout_secs = 0\nread_timeout_secs = 5"),
+    )
+    .with_audit(audit);
+
+    let (ticket, request) = statement_request();
+    let response = service.do_get_statement(ticket, request).await.unwrap().into_inner();
+    let messages: Vec<_> = response.try_collect().await.unwrap();
+    assert!(!messages.is_empty());
+
+    let (ticket, request) = statement_request();
+    let mut response = service.do_get_statement(ticket, request).await.unwrap().into_inner();
+    let _schema = response.try_next().await.unwrap().unwrap();
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    assert_eq!(
+        response.try_next().await.unwrap_err().code(),
+        tonic::Code::DeadlineExceeded
+    );
+
+    assert_eq!(*contexts.0.lock().unwrap(), [true, true]);
 }
 
 #[tokio::test]

@@ -166,6 +166,8 @@ enabled = false
 connection_timeout_secs = 10
 # Statement execution cap (postgres, sqlite connectors); 0 = disabled
 request_timeout_secs = 30
+# Maximum wait for downstream demand on tabular and binary Flight streams; also
+# bounds each upstream read for HTTP-based connectors. 0 = unset (inherit / 30s)
 read_timeout_secs = 30
 # Maximum bytes per binary download (s3, uri connectors); 0 = unlimited
 max_binary_response_bytes = 10737418240
@@ -266,7 +268,7 @@ Run `make help` for the full list. Key targets:
 | `check`               | `cargo check --workspace`                          |
 | `clean`               | `cargo clean`                                      |
 | `test`                | Run all tests                                      |
-| `test-unit`           | Unit tests (commons, connectors, kube-utils, pg-meta-store, rest) |
+| `test-unit`           | Unit tests (commons, connectors, kube-utils, pg-meta-store, rest, flight) |
 | `test-integration`    | Integration tests (flight-service)                 |
 | `lint`                | Clippy + rustfmt check                             |
 | `fmt`                 | Format all crates                                  |

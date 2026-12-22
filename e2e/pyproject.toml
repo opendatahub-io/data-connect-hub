@@ -29,6 +29,8 @@ packages = []
 testpaths = ["tests"]
 markers = [
     "query: tests that execute SQL queries via Flight (require DCH_TEST_PG_URL)",
+    "stream_default: stream cleanup tests run only with the default statement cap",
+    "stream_uncapped: stream cleanup tests that need the statement cap disabled",
 ]
 
 [tool.ruff]

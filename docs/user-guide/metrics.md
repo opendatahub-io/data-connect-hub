@@ -79,6 +79,10 @@ The Flight service records metrics for supported Flight SQL request paths.
 
 `method` is `arrow.flight.protocol.FlightService/GetFlightInfo` or `arrow.flight.protocol.FlightService/DoGet`. `operation` is one of `sql_info`, `tables`, `statement`, or `binary`. `status` is `OK` for successful requests or the corresponding gRPC status code.
 
+### `dch_flight_stream_idle_timeouts_total`
+
+This counter tracks streams closed after the transport stopped requesting messages for the connector's `readTimeout`. The `operation` label is `statement` or `binary`. A stream can time out after the request handler has already reported `OK`.
+
 ## Example Queries
 
 ```promql
