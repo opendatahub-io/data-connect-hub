@@ -11,16 +11,18 @@ mkdir -p "$CI_TEMP_DIR"
 # Cluster
 CI_KIND_CLUSTER_NAME="${CI_KIND_CLUSTER_NAME:-dch-e2e}"
 
-# Namespaces
-CI_SVC_NAMESPACE="${CI_SVC_NAMESPACE:-dch-service}"
-CI_CONTROLLER_NAMESPACE="${CI_CONTROLLER_NAMESPACE:-dch-controller}"
+# Namespaces mirror an ODH DSC install; see README.md.
+CI_INFRA_NAMESPACE="${CI_INFRA_NAMESPACE:-odh-dch-infra}"
+CI_APPLICATIONS_NAMESPACE="${CI_APPLICATIONS_NAMESPACE:-opendatahub}"
+CI_MONITORING_NAMESPACE="${CI_MONITORING_NAMESPACE:-opendatahub-monitoring}"
+CI_OBSERVABILITY_NAMESPACE="${CI_OBSERVABILITY_NAMESPACE:-dch-observability}"
 CI_TENANT_NAMESPACE="${CI_TENANT_NAMESPACE:-dch-tenant}"
 CI_NO_ACCESS_NAMESPACE="${CI_NO_ACCESS_NAMESPACE:-no-access-ns}"
 CI_NEIGHBOR_TENANT_NAMESPACE="${CI_NEIGHBOR_TENANT_NAMESPACE:-dch-neighbor-tenant}"
 
 # Gateway
-CI_GATEWAY_NAME="${CI_GATEWAY_NAME:-dch-gateway}"
-CI_GATEWAY_NAMESPACE="${CI_GATEWAY_NAMESPACE:-dch-gateway}"
+CI_GATEWAY_NAME="${CI_GATEWAY_NAME:-data-science-gateway}"
+CI_GATEWAY_NAMESPACE="${CI_GATEWAY_NAMESPACE:-openshift-ingress}"
 CI_GATEWAY_LOCAL_PORT="${CI_GATEWAY_LOCAL_PORT:-18443}"
 
 # Istio — installed from the official OCI charts at
@@ -29,7 +31,12 @@ CI_GATEWAY_LOCAL_PORT="${CI_GATEWAY_LOCAL_PORT:-18443}"
 CI_ISTIO_VERSION="${CI_ISTIO_VERSION:-1.31.1}"
 
 # DataConnectService CR name (must be set before flight service names)
-CI_DCS_CR_NAME="${CI_DCS_CR_NAME:-default-dcs}"
+CI_DCS_CR_NAME="${CI_DCS_CR_NAME:-default-dataconnectservice}"
+
+# Stand-in for the Data module: dc-controller accepts a DataConnectService only
+# in the namespace of the platform ConfigMap controller-owned by this CR.
+CI_FEAST_OPERATOR_NAME="${CI_FEAST_OPERATOR_NAME:-default-feastoperator}"
+CI_PLATFORM_CONFIG_NAME="${CI_PLATFORM_CONFIG_NAME:-opendatahub-dataconnecthub-config}"
 
 # Service names — Flight resource names are derived from the CR name by the
 # controller's renderFlightService renaming (flight-service → {crName}-flight).

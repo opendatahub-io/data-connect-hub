@@ -72,4 +72,9 @@ jobs:
         if: always()
         run: |
           source hack/ci/lib.sh
-          dump_cluster "$CI_GATEWAY_NAMESPACE" "$CI_CONTROLLER_NAMESPACE" "$CI_SVC_NAMESPACE" "$CI_TENANT_NAMESPACE"
+          dump_cluster "$CI_GATEWAY_NAMESPACE" "$CI_APPLICATIONS_NAMESPACE" "$CI_INFRA_NAMESPACE" "$CI_OBSERVABILITY_NAMESPACE" "$CI_TENANT_NAMESPACE"
+          echo "--- gateway routing ---"
+          kubectl get gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io,referencegrants.gateway.networking.k8s.io -A -o yaml || true
+          echo "--- DataConnectService and platform ConfigMap ---"
+          kubectl get dataconnectservices.dataconnecthub.opendatahub.io -A -o yaml || true
+          kubectl get configmap "$CI_PLATFORM_CONFIG_NAME" -n "$CI_INFRA_NAMESPACE" -o yaml || true

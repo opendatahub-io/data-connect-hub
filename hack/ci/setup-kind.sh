@@ -46,10 +46,10 @@ kind create cluster --name "$CI_KIND_CLUSTER_NAME" --config "$kind_config_file"
 # ---------------------------------------------------------------------------
 
 echo "=== Creating namespaces ==="
-for ns in "$CI_SVC_NAMESPACE" "$CI_CONTROLLER_NAMESPACE" "$CI_GATEWAY_NAMESPACE" "$CI_TENANT_NAMESPACE" "$CI_NO_ACCESS_NAMESPACE"; do
+for ns in "$CI_GATEWAY_NAMESPACE" "$CI_APPLICATIONS_NAMESPACE" "$CI_INFRA_NAMESPACE" "$CI_MONITORING_NAMESPACE" \
+    "$CI_OBSERVABILITY_NAMESPACE" "$CI_TENANT_NAMESPACE" "$CI_NO_ACCESS_NAMESPACE"; do
     kubectl create ns "$ns" 2>/dev/null || true
 done
-kubectl create ns opendatahub-monitoring 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # Gateway API CRDs + Istio
@@ -115,6 +115,10 @@ data:
                   memory: 256Mi
 EOF
 
+# Like the platform's data-science-gateway, routes attach only from the gateway
+# and applications namespaces. The DCH HTTPRoute therefore has to live in the
+# applications namespace and reach the infra namespace Services through
+# ReferenceGrants.
 kubectl apply -n "$CI_GATEWAY_NAMESPACE" -f - <<EOF
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -133,7 +137,12 @@ spec:
       protocol: HTTP
       allowedRoutes:
         namespaces:
-          from: All
+          from: Selector
+          selector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: ["${CI_GATEWAY_NAMESPACE}", "${CI_APPLICATIONS_NAMESPACE}"]
     - name: https
       port: 443
       protocol: HTTPS
@@ -145,20 +154,25 @@ spec:
             name: ${gateway_tls_secret}
       allowedRoutes:
         namespaces:
-          from: All
+          from: Selector
+          selector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: ["${CI_GATEWAY_NAMESPACE}", "${CI_APPLICATIONS_NAMESPACE}"]
 EOF
 
 # ---------------------------------------------------------------------------
 # DestinationRules — Istio originates TLS to backend services
 # ---------------------------------------------------------------------------
 
-kubectl apply -n "$CI_SVC_NAMESPACE" -f - <<EOF
+kubectl apply -n "$CI_INFRA_NAMESPACE" -f - <<EOF
 apiVersion: networking.istio.io/v1
 kind: DestinationRule
 metadata:
   name: ${CI_REST_SERVICE_NAME}-tls
 spec:
-  host: ${CI_REST_SERVICE_NAME}.${CI_SVC_NAMESPACE}.svc.cluster.local
+  host: ${CI_REST_SERVICE_NAME}.${CI_INFRA_NAMESPACE}.svc.cluster.local
   trafficPolicy:
     portLevelSettings:
       - port:
@@ -172,7 +186,7 @@ kind: DestinationRule
 metadata:
   name: ${CI_FLIGHT_SERVICE_NAME}-tls
 spec:
-  host: ${CI_FLIGHT_SERVICE_NAME}.${CI_SVC_NAMESPACE}.svc.cluster.local
+  host: ${CI_FLIGHT_SERVICE_NAME}.${CI_INFRA_NAMESPACE}.svc.cluster.local
   trafficPolicy:
     portLevelSettings:
       - port:

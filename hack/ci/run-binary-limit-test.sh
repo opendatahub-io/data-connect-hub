@@ -19,36 +19,36 @@ uri_origin="https://${URI_SERVER_NAME:-dch-e2e-uri-server}.${CI_TENANT_NAMESPACE
 
 echo "=== Setting a ${limit_bytes} byte binary download limit on ${connector} ==="
 kubectl patch "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-    -n "$CI_SVC_NAMESPACE" \
+    -n "$CI_INFRA_NAMESPACE" \
     --type=merge \
     -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${connector}\",\"enabled\":true,\"maxBinaryResponseBytes\":${limit_bytes},\"allowedOrigins\":[\"${uri_origin}\"],\"allowAllOrigins\":false}]}}}"
 
 generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-    -n "$CI_SVC_NAMESPACE" \
+    -n "$CI_INFRA_NAMESPACE" \
     -o jsonpath='{.metadata.generation}')
 
 echo "=== Waiting for DataConnectService reconcile ==="
 kubectl wait \
     --for="jsonpath={.status.observedGeneration}=${generation}" \
     "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-    -n "$CI_SVC_NAMESPACE" \
+    -n "$CI_INFRA_NAMESPACE" \
     --timeout=180s
 
 # The single-node Kind cluster cannot temporarily run both the old and new
 # one-replica Flight deployments during a rolling update. Use Recreate for
 # this test rollout so Kubernetes stops the old pod before starting the new one.
 kubectl patch deployment "$CI_FLIGHT_SERVICE_NAME" \
-    -n "$CI_SVC_NAMESPACE" \
+    -n "$CI_INFRA_NAMESPACE" \
     --type=merge \
     -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
 
 if ! kubectl wait \
     --for=jsonpath='{.status.phase}'=Ready \
     "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-    -n "$CI_SVC_NAMESPACE" \
+    -n "$CI_INFRA_NAMESPACE" \
     --timeout=180s; then
     kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-        -n "$CI_SVC_NAMESPACE" \
+        -n "$CI_INFRA_NAMESPACE" \
         -o yaml || true
     echo "ERROR: DataConnectService did not become Ready after setting the binary limit" >&2
     exit 1
@@ -56,12 +56,12 @@ fi
 
 echo "=== Waiting for Flight Service rollout ==="
 kubectl rollout status "deployment/${CI_FLIGHT_SERVICE_NAME}" \
-    -n "$CI_SVC_NAMESPACE" \
+    -n "$CI_INFRA_NAMESPACE" \
     --timeout=180s
 
 echo "=== Verifying Flight Service config.toml after Ready ==="
 config_toml=$(kubectl get "configmap/${CI_FLIGHT_SERVICE_NAME}-config" \
-    -n "$CI_SVC_NAMESPACE" \
+    -n "$CI_INFRA_NAMESPACE" \
     -o jsonpath='{.data.config\.toml}')
 printf '%s\n' "$config_toml"
 connector="$connector" expected_limit="$limit_bytes" config_toml="$config_toml" python3 - <<'PY'
@@ -85,25 +85,25 @@ PY
 restore_limit() {
     echo "=== Restoring the default binary download limit ==="
     kubectl patch "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-        -n "$CI_SVC_NAMESPACE" \
+        -n "$CI_INFRA_NAMESPACE" \
         --type=merge \
         -p "{\"spec\":{\"flightService\":{\"connectors\":[{\"name\":\"${connector}\",\"enabled\":true,\"maxBinaryResponseBytes\":null,\"allowedOrigins\":[\"${uri_origin}\"],\"allowAllOrigins\":false}]}}}" \
         || return 0
     generation=$(kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-        -n "$CI_SVC_NAMESPACE" \
+        -n "$CI_INFRA_NAMESPACE" \
         -o jsonpath='{.metadata.generation}')
     kubectl wait \
         --for="jsonpath={.status.observedGeneration}=${generation}" \
         "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-        -n "$CI_SVC_NAMESPACE" \
+        -n "$CI_INFRA_NAMESPACE" \
         --timeout=180s || return 0
     kubectl wait \
         --for=jsonpath='{.status.phase}'=Ready \
         "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-        -n "$CI_SVC_NAMESPACE" \
+        -n "$CI_INFRA_NAMESPACE" \
         --timeout=180s || return 0
     kubectl rollout status "deployment/${CI_FLIGHT_SERVICE_NAME}" \
-        -n "$CI_SVC_NAMESPACE" \
+        -n "$CI_INFRA_NAMESPACE" \
         --timeout=180s || return 0
 }
 trap restore_limit EXIT

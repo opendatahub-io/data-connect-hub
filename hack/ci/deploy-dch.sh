@@ -85,7 +85,7 @@ echo "=== Deploying system PostgreSQL ==="
 
 sys_pg_url="postgresql://${CI_SYS_PG_USER}@${CI_SYS_PG_HOST}:5432/${CI_SYS_PG_DATABASE}"
 
-sys_pg_args=(-n "$CI_SVC_NAMESPACE" -r "$CI_SYS_PG_HOST" -u "$CI_SYS_PG_USER" -p "$CI_SYS_PG_PASSWORD" -d "$CI_SYS_PG_DATABASE" -t "180s")
+sys_pg_args=(-n "$CI_INFRA_NAMESPACE" -r "$CI_SYS_PG_HOST" -u "$CI_SYS_PG_USER" -p "$CI_SYS_PG_PASSWORD" -d "$CI_SYS_PG_DATABASE" -t "180s")
 if [[ "$CI_SSL_ENABLED" == "true" ]]; then
     sys_pg_args+=(--ssl --client-cert-auth)
     sys_pg_url="${sys_pg_url}?sslmode=verify-full&sslrootcert=/secrets/postgresql-ca.crt&sslcert=/secrets/postgresql-client.crt&sslkey=/secrets/postgresql-client.key"
@@ -95,11 +95,11 @@ bash "$CI_REPO_ROOT/hack/install-postgresql.sh" "${sys_pg_args[@]}"
 # dch-database-config secret
 sys_pg_secret_args=()
 if [[ "$CI_SSL_ENABLED" == "true" ]]; then
-    kubectl get secret "${CI_SYS_PG_HOST}-tls" -n "$CI_SVC_NAMESPACE" \
+    kubectl get secret "${CI_SYS_PG_HOST}-tls" -n "$CI_INFRA_NAMESPACE" \
         -o jsonpath='{.data.ca\.crt}' | base64 -d > "${CI_TEMP_DIR}/postgresql-ca.crt"
-    kubectl get secret "${CI_SYS_PG_HOST}-client-tls" -n "$CI_SVC_NAMESPACE" \
+    kubectl get secret "${CI_SYS_PG_HOST}-client-tls" -n "$CI_INFRA_NAMESPACE" \
         -o jsonpath='{.data.client\.crt}' | base64 -d > "${CI_TEMP_DIR}/postgresql-client.crt"
-    kubectl get secret "${CI_SYS_PG_HOST}-client-tls" -n "$CI_SVC_NAMESPACE" \
+    kubectl get secret "${CI_SYS_PG_HOST}-client-tls" -n "$CI_INFRA_NAMESPACE" \
         -o jsonpath='{.data.client\.key}' | base64 -d > "${CI_TEMP_DIR}/postgresql-client.key"
     sys_pg_secret_args+=(
         --from-file=postgresql-ca.crt="${CI_TEMP_DIR}/postgresql-ca.crt"
@@ -114,7 +114,7 @@ cat > "$dch_secret_config_file" <<EOF
 url = "${sys_pg_url}"
 EOF
 
-kubectl create secret generic dch-database-config -n "$CI_SVC_NAMESPACE" \
+kubectl create secret generic dch-database-config -n "$CI_INFRA_NAMESPACE" \
     --from-file=secret-config.toml="$dch_secret_config_file" \
     "${sys_pg_secret_args[@]}" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -130,26 +130,26 @@ for svc in "$CI_REST_SERVICE_NAME" "$CI_FLIGHT_SERVICE_NAME"; do
     openssl req -x509 -nodes -newkey rsa:2048 \
         -keyout "${CI_TEMP_DIR}/${svc}-tls.key" \
         -out "${CI_TEMP_DIR}/${svc}-tls.crt" \
-        -subj "/CN=${svc}.${CI_SVC_NAMESPACE}.svc" \
+        -subj "/CN=${svc}.${CI_INFRA_NAMESPACE}.svc" \
         -addext "basicConstraints=critical,CA:FALSE" \
         -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
         -addext "extendedKeyUsage=serverAuth" \
-        -addext "subjectAltName=DNS:${svc}.${CI_SVC_NAMESPACE}.svc,DNS:${svc}.${CI_SVC_NAMESPACE}.svc.cluster.local,DNS:${svc}" \
+        -addext "subjectAltName=DNS:${svc}.${CI_INFRA_NAMESPACE}.svc,DNS:${svc}.${CI_INFRA_NAMESPACE}.svc.cluster.local,DNS:${svc}" \
         -days 365 2>/dev/null
 
     tls_secret_name="${svc#dch-}-tls"
-    kubectl create secret tls "$tls_secret_name" -n "$CI_SVC_NAMESPACE" \
+    kubectl create secret tls "$tls_secret_name" -n "$CI_INFRA_NAMESPACE" \
         --cert="${CI_TEMP_DIR}/${svc}-tls.crt" \
         --key="${CI_TEMP_DIR}/${svc}-tls.key" \
         --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 done
 
-kubectl create configmap dch-rest-service-ca -n "$CI_CONTROLLER_NAMESPACE" \
+kubectl create configmap dch-rest-service-ca -n "$CI_APPLICATIONS_NAMESPACE" \
     --from-file=service-ca.crt="${CI_TEMP_DIR}/${CI_REST_SERVICE_NAME}-tls.crt" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
 # Flight service CA configmap (rest-to-flight mTLS)
-kubectl create configmap dch-flight-service-ca -n "$CI_SVC_NAMESPACE" \
+kubectl create configmap dch-flight-service-ca -n "$CI_INFRA_NAMESPACE" \
     --from-file=service-ca.crt="${CI_TEMP_DIR}/${CI_FLIGHT_SERVICE_NAME}-tls.crt" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
@@ -160,7 +160,7 @@ rm -f "${CI_TEMP_DIR}"/*-tls.key "${CI_TEMP_DIR}"/*-tls.crt
 # ===================================================================
 
 echo "=== Deploying Jaeger ==="
-kubectl apply -n "$CI_SVC_NAMESPACE" -f - <<EOF
+kubectl apply -n "$CI_OBSERVABILITY_NAMESPACE" -f - <<EOF
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -200,7 +200,7 @@ spec:
 EOF
 
 echo "=== Deploying OTEL Collector ==="
-kubectl apply -n "$CI_SVC_NAMESPACE" -f - <<'OTELCFG'
+kubectl apply -n "$CI_OBSERVABILITY_NAMESPACE" -f - <<'OTELCFG'
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -224,7 +224,7 @@ data:
           exporters: [otlp]
 OTELCFG
 
-kubectl apply -n "$CI_SVC_NAMESPACE" -f - <<EOF
+kubectl apply -n "$CI_OBSERVABILITY_NAMESPACE" -f - <<EOF
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -267,8 +267,8 @@ spec:
     targetPort: 4317
 EOF
 
-kubectl rollout status deployment/jaeger -n "$CI_SVC_NAMESPACE" --timeout=120s
-kubectl rollout status deployment/otel-collector -n "$CI_SVC_NAMESPACE" --timeout=120s
+kubectl rollout status deployment/jaeger -n "$CI_OBSERVABILITY_NAMESPACE" --timeout=120s
+kubectl rollout status deployment/otel-collector -n "$CI_OBSERVABILITY_NAMESPACE" --timeout=120s
 
 # ===================================================================
 # Platform Auth CRD and CR
@@ -293,6 +293,72 @@ spec:
 EOF
 
 # ===================================================================
+# Data module stand-in: FeastOperator CR and platform ConfigMap
+# ===================================================================
+
+# On ODH the feast-module-operator creates the infra namespace and this
+# ConfigMap, controller-owned by the cluster-scoped FeastOperator CR. That
+# ownership makes dc-controller accept a DataConnectService only in the infra
+# namespace and place the HTTPRoute in gateway.routeNamespace. A minimal
+# FeastOperator CRD stands in for the real one, which needs the platform to
+# reconcile it.
+echo "=== Creating FeastOperator CR and platform ConfigMap ==="
+kubectl apply -f - <<'EOF'
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: feastoperators.components.platform.opendatahub.io
+spec:
+  group: components.platform.opendatahub.io
+  names:
+    kind: FeastOperator
+    listKind: FeastOperatorList
+    plural: feastoperators
+    singular: feastoperator
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+EOF
+kubectl wait --for=condition=Established crd/feastoperators.components.platform.opendatahub.io --timeout=60s
+kubectl apply -f - <<EOF
+apiVersion: components.platform.opendatahub.io/v1alpha1
+kind: FeastOperator
+metadata:
+  name: ${CI_FEAST_OPERATOR_NAME}
+EOF
+feast_operator_uid=$(kubectl get "feastoperators.components.platform.opendatahub.io/${CI_FEAST_OPERATOR_NAME}" \
+    -o jsonpath='{.metadata.uid}')
+
+kubectl apply -n "$CI_INFRA_NAMESPACE" -f - <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ${CI_PLATFORM_CONFIG_NAME}
+  ownerReferences:
+    - apiVersion: components.platform.opendatahub.io/v1alpha1
+      kind: FeastOperator
+      name: ${CI_FEAST_OPERATOR_NAME}
+      uid: ${feast_operator_uid}
+      controller: true
+      blockOwnerDeletion: true
+data:
+  platformVersion: 0.0.0-e2e
+  distribution.name: Open Data Hub
+  distribution.version: 0.0.0-e2e
+  capability.managementState: Managed
+  gateway.name: ${CI_GATEWAY_NAME}
+  gateway.namespace: ${CI_GATEWAY_NAMESPACE}
+  gateway.routeNamespace: ${CI_APPLICATIONS_NAMESPACE}
+  auth.tokenReviewAudiences: ${CI_SA_TOKEN_AUDIENCE}
+EOF
+
+# ===================================================================
 # dc-controller (Helm)
 # ===================================================================
 
@@ -302,9 +368,7 @@ controller_repo="${CI_CONTROLLER_IMAGE%:*}"
 controller_tag="${CI_CONTROLLER_IMAGE##*:}"
 
 helm upgrade --install dc-controller "$CI_REPO_ROOT/dc-controller/charts" \
-    --namespace "$CI_CONTROLLER_NAMESPACE" \
-    --set operandNamespace="$CI_SVC_NAMESPACE" \
-    --set dataConnectService.enabled=false \
+    --namespace "$CI_APPLICATIONS_NAMESPACE" \
     --set controllerManager.image.pullPolicy=IfNotPresent \
     --set "controllerManager.image.repository=${controller_repo}" \
     --set "controllerManager.image.tag=${controller_tag}" \
@@ -314,7 +378,7 @@ helm upgrade --install dc-controller "$CI_REPO_ROOT/dc-controller/charts" \
     --set serviceCA.enabled=true \
     --set serviceCA.configMapName=dch-rest-service-ca
 
-kubectl rollout status deployment/dc-controller-manager -n "$CI_CONTROLLER_NAMESPACE" --timeout=300s
+kubectl rollout status deployment/dc-controller-manager -n "$CI_APPLICATIONS_NAMESPACE" --timeout=300s
 
 # ===================================================================
 # DataConnectService CR
@@ -327,17 +391,16 @@ if [[ -z "${CI_ENABLED_CONNECTORS//[[:space:]]/}" ]]; then
     exit 1
 fi
 
-kubectl apply -n "$CI_SVC_NAMESPACE" -f - <<EOF
+# No spec.gateway or spec.tokenReviewAudiences: both come from the platform
+# ConfigMap, as on a DSC install.
+kubectl apply -n "$CI_INFRA_NAMESPACE" -f - <<EOF
 apiVersion: dataconnecthub.opendatahub.io/v1alpha1
 kind: DataConnectService
 metadata:
   name: ${CI_DCS_CR_NAME}
 spec:
-  gateway:
-    name: ${CI_GATEWAY_NAME}
-    namespace: ${CI_GATEWAY_NAMESPACE}
   trace:
-    exporter: "http://otel-collector.${CI_SVC_NAMESPACE}.svc:4317"
+    exporter: "http://otel-collector.${CI_OBSERVABILITY_NAMESPACE}.svc:4317"
     insecure: true
   restService:
     env:
@@ -352,35 +415,57 @@ EOF
 if ! kubectl wait \
     --for=jsonpath='{.status.phase}'=Ready \
     "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" \
-    -n "$CI_SVC_NAMESPACE" \
+    -n "$CI_INFRA_NAMESPACE" \
     --timeout=180s; then
-    kubectl get dataconnectservices.dataconnecthub.opendatahub.io "$CI_DCS_CR_NAME" -n "$CI_SVC_NAMESPACE" -o yaml || true
+    kubectl get dataconnectservices.dataconnecthub.opendatahub.io "$CI_DCS_CR_NAME" -n "$CI_INFRA_NAMESPACE" -o yaml || true
     echo "ERROR: DataConnectService did not become Ready" >&2
     exit 1
 fi
 
 echo "=== DataConnectService CR ==="
-kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" -n "$CI_SVC_NAMESPACE" -o yaml
+kubectl get "dataconnectservices.dataconnecthub.opendatahub.io/${CI_DCS_CR_NAME}" -n "$CI_INFRA_NAMESPACE" -o yaml
 
 echo "=== Waiting for DCH rollout ==="
-kubectl rollout status "deployment/${CI_FLIGHT_SERVICE_NAME}" -n "$CI_SVC_NAMESPACE" --timeout=180s
-kubectl rollout status "deployment/${CI_REST_SERVICE_NAME}" -n "$CI_SVC_NAMESPACE" --timeout=180s
-kubectl get po -n "$CI_SVC_NAMESPACE"
+kubectl rollout status "deployment/${CI_FLIGHT_SERVICE_NAME}" -n "$CI_INFRA_NAMESPACE" --timeout=180s
+kubectl rollout status "deployment/${CI_REST_SERVICE_NAME}" -n "$CI_INFRA_NAMESPACE" --timeout=180s
+kubectl get po -n "$CI_INFRA_NAMESPACE"
+
+echo "=== Verifying cross-namespace gateway routing ==="
+http_route="${CI_DCS_CR_NAME}-route"
+route_conditions=""
+for _ in $(seq 1 60); do
+    route_conditions=$(kubectl get "httproutes.gateway.networking.k8s.io/${http_route}" \
+        -n "$CI_APPLICATIONS_NAMESPACE" \
+        -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status}{" "}{end}' 2>/dev/null) || true
+    if [[ " $route_conditions " == *" Accepted=True "* && " $route_conditions " == *" ResolvedRefs=True "* ]]; then
+        break
+    fi
+    route_conditions=""
+    sleep 2
+done
+if [[ -z "$route_conditions" ]]; then
+    kubectl get httproutes.gateway.networking.k8s.io -A -o yaml || true
+    kubectl get referencegrants.gateway.networking.k8s.io -n "$CI_INFRA_NAMESPACE" -o yaml || true
+    echo "ERROR: HTTPRoute ${CI_APPLICATIONS_NAMESPACE}/${http_route} is not Accepted with resolved backends" >&2
+    exit 1
+fi
+echo "HTTPRoute ${CI_APPLICATIONS_NAMESPACE}/${http_route}: ${route_conditions}"
+kubectl get referencegrants.gateway.networking.k8s.io -n "$CI_INFRA_NAMESPACE"
 
 echo "=== Verifying DCH deployment images ==="
 assert_deployment_image \
     "dc-controller-manager" \
-    "$CI_CONTROLLER_NAMESPACE" \
+    "$CI_APPLICATIONS_NAMESPACE" \
     "manager" \
     "$CI_CONTROLLER_IMAGE"
 assert_deployment_image \
     "$CI_FLIGHT_SERVICE_NAME" \
-    "$CI_SVC_NAMESPACE" \
+    "$CI_INFRA_NAMESPACE" \
     "flight-server" \
     "$CI_FLIGHT_IMAGE"
 assert_deployment_image \
     "$CI_REST_SERVICE_NAME" \
-    "$CI_SVC_NAMESPACE" \
+    "$CI_INFRA_NAMESPACE" \
     "rest-server" \
     "$CI_REST_IMAGE"
 
@@ -389,7 +474,7 @@ assert_deployment_image \
 # ===================================================================
 
 echo "=== Creating flight metrics NodePort service ==="
-kubectl apply -n "$CI_SVC_NAMESPACE" -f - <<EOF
+kubectl apply -n "$CI_INFRA_NAMESPACE" -f - <<EOF
 apiVersion: v1
 kind: Service
 metadata:
@@ -409,7 +494,7 @@ EOF
 # ===================================================================
 
 echo "=== Creating REST metrics NodePort service ==="
-kubectl apply -n "$CI_SVC_NAMESPACE" -f - <<EOF
+kubectl apply -n "$CI_INFRA_NAMESPACE" -f - <<EOF
 apiVersion: v1
 kind: Service
 metadata:
@@ -429,7 +514,7 @@ EOF
 # ===================================================================
 
 echo "=== Creating Jaeger query NodePort service ==="
-kubectl apply -n "$CI_SVC_NAMESPACE" -f - <<EOF
+kubectl apply -n "$CI_OBSERVABILITY_NAMESPACE" -f - <<EOF
 apiVersion: v1
 kind: Service
 metadata:
