@@ -393,7 +393,7 @@ func TestUpdateStatusUsesFinalGatewayPhaseForRelease(t *testing.T) {
 	r := &DataConnectServiceReconciler{Client: k8sClient}
 	request := types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}
 	result, err := r.updateStatus(context.Background(), ctrl.Request{NamespacedName: request},
-		&platformConfig{PlatformVersion: "3.7.0"}, conditionTypeReady, func(cr *dchv1alpha1.DataConnectService) {
+		&platformConfig{PlatformVersion: "3.7.0"}, conditionTypeReady, cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 			r.setCondition(cr, conditionTypeReady, metav1.ConditionTrue, "Ready", "Ready")
 			r.unsupportedGRPCGateway(cr, reasonRouteCertNotConfigured, reasonRouteCertNotConfigured, "Route certificate missing")
 		})
@@ -448,10 +448,46 @@ func TestUpdateStatusPropagatesConflictForRateLimitedRetry(t *testing.T) {
 		ctrl.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}},
 		&platformConfig{},
 		conditionTypeReady,
+		cr.Generation,
 		func(*dchv1alpha1.DataConnectService) {},
 	)
 	if !apierrors.IsConflict(err) {
 		t.Fatalf("updateStatus() error = %v, want conflict", err)
+	}
+}
+
+func TestUpdateStatusReportsReconciledGeneration(t *testing.T) {
+	// A reconcile that materialized spec generation N must not claim the
+	// newer generation N+1 just because the stored CR advanced between the
+	// reconcile's snapshot and the status write.
+	cr := &dchv1alpha1.DataConnectService{
+		ObjectMeta: metav1.ObjectMeta{Name: testDCSName, Namespace: testNamespace, Generation: 3},
+	}
+	scheme := runtime.NewScheme()
+	if err := dchv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&dchv1alpha1.DataConnectService{}).WithObjects(cr).Build()
+	r := &DataConnectServiceReconciler{Client: k8sClient}
+	request := types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}
+
+	const reconciled int64 = 2
+	if _, err := r.updateStatus(context.Background(), ctrl.Request{NamespacedName: request},
+		&platformConfig{}, conditionTypeReady, reconciled, func(cr *dchv1alpha1.DataConnectService) {
+			r.setCondition(cr, conditionTypeReady, metav1.ConditionTrue, "Ready", "Ready")
+		}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := &dchv1alpha1.DataConnectService{}
+	if err := k8sClient.Get(context.Background(), request, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.ObservedGeneration != reconciled {
+		t.Errorf("status.observedGeneration = %d, want %d", got.Status.ObservedGeneration, reconciled)
+	}
+	if condition := meta.FindStatusCondition(got.Status.Conditions, conditionTypeReady); condition == nil || condition.ObservedGeneration != reconciled {
+		t.Errorf("Ready condition = %+v, want observedGeneration %d", condition, reconciled)
 	}
 }
 

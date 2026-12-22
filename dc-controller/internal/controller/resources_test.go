@@ -51,6 +51,8 @@ const (
 	testOpenShiftGatewayNamespace     = "openshift-ingress"
 	testOperandNamespace              = "operand-ns"
 	testSQLiteConnector               = "sqlite"
+	testPostgresConnector             = "postgres"
+	testDefaultConnector              = "default"
 	testURIConnector                  = "uri"
 	testURIAllowedOrigin              = "https://data.example.com:443"
 	testURIAllowedPrivateOrigin       = "http://10.20.30.40:8080"
@@ -59,6 +61,8 @@ const (
 	testTOMLRequestTimeoutSecsKey     = "request_timeout_secs"
 	testTOMLReadTimeoutSecsKey        = "read_timeout_secs"
 	testTOMLMaxBinaryResponseBytesKey = "max_binary_response_bytes"
+	testZeroRequestTimeoutHint        = "0s is only supported for requestTimeout on the postgres and sqlite connectors"
+	testRestTimeoutRejectionHint      = "does not support timeout settings"
 	testKindKey                       = "kind"
 	testMetadataKey                   = "metadata"
 	testDataKey                       = "data"
@@ -366,6 +370,46 @@ func TestValidateRestServiceConnectorSettingsRejectsURIOriginPolicy(t *testing.T
 	}
 }
 
+func TestValidateRestServiceConnectorSettingsRejectsTimeouts(t *testing.T) {
+	enabled := true
+	tests := []struct {
+		name      string
+		connector dchv1alpha1.ConnectorConfig
+	}{
+		{
+			name:      "connectionTimeout",
+			connector: dchv1alpha1.ConnectorConfig{Name: testPostgresConnector, Enabled: &enabled, ConnectionTimeout: &metav1.Duration{Duration: 30 * time.Second}},
+		},
+		{
+			name:      "requestTimeout",
+			connector: dchv1alpha1.ConnectorConfig{Name: testPostgresConnector, Enabled: &enabled, RequestTimeout: &metav1.Duration{Duration: 45 * time.Second}},
+		},
+		{
+			name:      "readTimeout",
+			connector: dchv1alpha1.ConnectorConfig{Name: testPostgresConnector, Enabled: &enabled, ReadTimeout: &metav1.Duration{Duration: 15 * time.Second}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRestServiceConnectorSettings(&dchv1alpha1.ServiceOverrides{
+				Connectors: []dchv1alpha1.ConnectorConfig{tt.connector},
+			})
+			if err == nil || !strings.Contains(err.Error(), testRestTimeoutRejectionHint) {
+				t.Fatalf("expected rest-service timeout rejection, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRestServiceConnectorSettingsAcceptsConnectorWithoutTimeouts(t *testing.T) {
+	enabled := true
+	if err := validateRestServiceConnectorSettings(&dchv1alpha1.ServiceOverrides{
+		Connectors: []dchv1alpha1.ConnectorConfig{{Name: testPostgresConnector, Enabled: &enabled}},
+	}); err != nil {
+		t.Fatalf("expected no error for a rest connector without timeout settings, got: %v", err)
+	}
+}
+
 func TestSetConfigMapFlightConnectorSettingsRejectsNegativeBinaryLimit(t *testing.T) {
 	enabled := true
 	negative := int64(-1)
@@ -381,6 +425,93 @@ func TestSetConfigMapFlightConnectorSettingsRejectsNegativeBinaryLimit(t *testin
 	}
 	if !strings.Contains(err.Error(), "must not be negative") {
 		t.Errorf("expected negative limit error, got: %v", err)
+	}
+}
+
+func TestSetConfigMapFlightConnectorSettingsZeroRequestTimeout(t *testing.T) {
+	// 0s disables the statement cap, but only for the postgres and sqlite connectors.
+	enabled := true
+	zero := &metav1.Duration{Duration: 0}
+	for _, connectorName := range []string{testPostgresConnector, testSQLiteConnector} {
+		t.Run(connectorName, func(t *testing.T) {
+			configTOML := "[connectors.default]\nenabled = true\nrequest_timeout_secs = 30\n\n[connectors." + connectorName + "]\nenabled = true\nconnection_timeout_secs = 20\n"
+			configMap := flightServiceConfigMap(configTOML)
+
+			if err := setConfigMapFlightConnectorSettings([]*unstructured.Unstructured{configMap}, nameFlightService, &dchv1alpha1.ServiceOverrides{
+				Connectors: []dchv1alpha1.ConnectorConfig{{
+					Name:           connectorName,
+					Enabled:        &enabled,
+					RequestTimeout: zero,
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			connectors := parsedConfigMapTOML(t, configMap)["connectors"].(map[string]any)
+			connector := connectors[connectorName].(map[string]any)
+			if connector[testTOMLRequestTimeoutSecsKey] != int64(0) {
+				t.Errorf("expected connectors.%s.request_timeout_secs=0, got %v", connectorName, connector[testTOMLRequestTimeoutSecsKey])
+			}
+			if connector[testTOMLConnectionTimeoutSecsKey] != int64(20) {
+				t.Errorf("expected connectors.%s.connection_timeout_secs=20 preserved, got %v", connectorName, connector[testTOMLConnectionTimeoutSecsKey])
+			}
+			if got := connectors[testDefaultConnector].(map[string]any)[testTOMLRequestTimeoutSecsKey]; got != int64(30) {
+				t.Errorf("expected connectors.default.request_timeout_secs=30 preserved, got %v", got)
+			}
+		})
+	}
+}
+
+func TestSetConfigMapFlightConnectorSettingsRejectsInvalidTimeouts(t *testing.T) {
+	enabled := true
+	zero := &metav1.Duration{Duration: 0}
+	tests := []struct {
+		name        string
+		connector   dchv1alpha1.ConnectorConfig
+		expectedErr string
+	}{
+		{
+			name:        "zero requestTimeout for an HTTP connector",
+			connector:   dchv1alpha1.ConnectorConfig{Name: "elasticsearch", Enabled: &enabled, RequestTimeout: zero},
+			expectedErr: testZeroRequestTimeoutHint,
+		},
+		{
+			name:        "zero requestTimeout for the default connector",
+			connector:   dchv1alpha1.ConnectorConfig{Name: testDefaultConnector, Enabled: &enabled, RequestTimeout: zero},
+			expectedErr: testZeroRequestTimeoutHint,
+		},
+		{
+			name:        "zero connectionTimeout for postgres",
+			connector:   dchv1alpha1.ConnectorConfig{Name: testPostgresConnector, Enabled: &enabled, ConnectionTimeout: zero},
+			expectedErr: testZeroRequestTimeoutHint,
+		},
+		{
+			name:        "zero readTimeout for sqlite",
+			connector:   dchv1alpha1.ConnectorConfig{Name: testSQLiteConnector, Enabled: &enabled, ReadTimeout: zero},
+			expectedErr: testZeroRequestTimeoutHint,
+		},
+		{
+			name:        "sub-second requestTimeout for postgres",
+			connector:   dchv1alpha1.ConnectorConfig{Name: testPostgresConnector, Enabled: &enabled, RequestTimeout: &metav1.Duration{Duration: 500 * time.Millisecond}},
+			expectedErr: "must be a positive whole number of seconds",
+		},
+		{
+			name:        "negative requestTimeout for postgres",
+			connector:   dchv1alpha1.ConnectorConfig{Name: testPostgresConnector, Enabled: &enabled, RequestTimeout: &metav1.Duration{Duration: -5 * time.Second}},
+			expectedErr: "must be a positive whole number of seconds",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			configMap := flightServiceConfigMap("[connectors.default]\nenabled = true\n")
+
+			err := setConfigMapFlightConnectorSettings([]*unstructured.Unstructured{configMap}, nameFlightService, &dchv1alpha1.ServiceOverrides{
+				Connectors: []dchv1alpha1.ConnectorConfig{tt.connector},
+			})
+			if err == nil || !strings.Contains(err.Error(), tt.expectedErr) {
+				t.Fatalf("expected error containing %q, got: %v", tt.expectedErr, err)
+			}
+		})
 	}
 }
 

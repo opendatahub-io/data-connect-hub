@@ -1,0 +1,95 @@
+# FIPS crypto boundary, checked by `make check-fips-deps` against the
+# production dependency graph of each shipped binary (rest-service,
+# flight-service; dev-dependencies excluded). Every cryptographic operation
+# must be served by the system OpenSSL library context (ossl, rustls-ossl,
+# native-tls) so that on a FIPS-mode host it runs inside the validated module.
+# The crates below implement cryptography in pure Rust or bind a non-OpenSSL
+# library: they compile and pass tests while silently bypassing that
+# boundary, so a check failure is the only automatic signal.
+#
+# On pull requests CI uses the copy of this directory from the base branch,
+# so a policy change takes effect only after it merges on its own.
+#
+# This is a name-based tripwire, not a proof: it cannot see vendored crypto
+# inside other crates or crates not listed here, so review remains part of
+# the boundary.
+
+[bans]
+multiple-versions = "allow"
+deny = [
+    # Hashes, MACs and KDFs
+    { crate = "sha1", reason = "pure Rust; use ossl::digest" },
+    { crate = "sha-1", reason = "pure Rust (old name of sha1); use ossl::digest" },
+    { crate = "sha2", reason = "pure Rust; use fips_utils::hash or ossl::digest" },
+    { crate = "sha3", reason = "pure Rust; use ossl::digest" },
+    { crate = "md-5", reason = "pure Rust; use ossl::digest" },
+    { crate = "md5", reason = "pure Rust; use ossl::digest" },
+    { crate = "blake2", reason = "pure Rust; use ossl::digest" },
+    { crate = "blake3", reason = "pure Rust; use ossl::digest" },
+    { crate = "ripemd", reason = "pure Rust; use ossl::digest" },
+    { crate = "hmac", reason = "pure Rust; use ossl::mac" },
+    { crate = "hkdf", reason = "pure Rust; use ossl::derive" },
+    { crate = "pbkdf2", reason = "pure Rust; use ossl::derive" },
+    { crate = "scrypt", reason = "pure Rust; not FIPS approved" },
+    { crate = "argon2", reason = "pure Rust; not FIPS approved" },
+    { crate = "bcrypt", reason = "pure Rust; not FIPS approved" },
+    # Block ciphers and AEADs
+    { crate = "aes", reason = "pure Rust; use ossl::cipher" },
+    { crate = "aes-gcm", reason = "pure Rust; use ossl::cipher" },
+    { crate = "des", reason = "pure Rust; use ossl::cipher" },
+    { crate = "chacha20", reason = "pure Rust; use ossl::cipher" },
+    { crate = "chacha20poly1305", reason = "pure Rust; use ossl::cipher" },
+    { crate = "poly1305", reason = "pure Rust; use ossl::mac" },
+    # Public-key signatures and key exchange
+    { crate = "rsa", reason = "pure Rust; use ossl::pkey" },
+    { crate = "dsa", reason = "pure Rust; use ossl::pkey" },
+    { crate = "ecdsa", reason = "pure Rust; use ossl::pkey" },
+    { crate = "p256", reason = "pure Rust; use ossl::pkey" },
+    { crate = "p384", reason = "pure Rust; use ossl::pkey" },
+    { crate = "p521", reason = "pure Rust; use ossl::pkey" },
+    { crate = "k256", reason = "pure Rust; use ossl::pkey" },
+    { crate = "ed25519-dalek", reason = "pure Rust; use ossl::pkey" },
+    { crate = "curve25519-dalek", reason = "pure Rust; use ossl::pkey" },
+    { crate = "x25519-dalek", reason = "pure Rust; use ossl::derive" },
+    # Non-OpenSSL crypto backends and rustls providers
+    { crate = "ring", reason = "BoringSSL-derived, not the system OpenSSL" },
+    { crate = "aws-lc-rs", reason = "AWS-LC, not the system OpenSSL" },
+    { crate = "aws-lc-sys", reason = "AWS-LC, not the system OpenSSL" },
+    { crate = "aws-lc-fips-sys", reason = "AWS-LC FIPS module, not the system OpenSSL" },
+    { crate = "boring", reason = "BoringSSL, not the system OpenSSL" },
+    { crate = "boring-sys", reason = "BoringSSL, not the system OpenSSL" },
+    { crate = "bssl-sys", reason = "BoringSSL, not the system OpenSSL" },
+    { crate = "mbedtls", reason = "Mbed TLS, not the system OpenSSL" },
+    { crate = "mbedtls-sys-auto", reason = "Mbed TLS, not the system OpenSSL" },
+    { crate = "wolfssl", reason = "wolfSSL, not the system OpenSSL" },
+    { crate = "wolfssl-sys", reason = "wolfSSL, not the system OpenSSL" },
+    { crate = "botan", reason = "Botan, not the system OpenSSL" },
+    { crate = "botan-sys", reason = "Botan, not the system OpenSSL" },
+    { crate = "sodiumoxide", reason = "libsodium, not the system OpenSSL" },
+    { crate = "libsodium-sys", reason = "libsodium, not the system OpenSSL" },
+    { crate = "orion", reason = "pure Rust" },
+    { crate = "graviola", reason = "pure Rust/asm, not the system OpenSSL" },
+    { crate = "rustls-graviola", reason = "rustls provider not backed by the system OpenSSL; use rustls-ossl" },
+    { crate = "rustls-rustcrypto", reason = "rustls provider not backed by the system OpenSSL; use rustls-ossl" },
+    # Statically built OpenSSL: still OpenSSL, but not the system FIPS module
+    { crate = "openssl-src", reason = "vendored OpenSSL is not the system FIPS-validated module; link the system libcrypto" },
+]
+
+# Feature switches on otherwise allowed crates that select a non-OpenSSL
+# backend or an OpenSSL context that bypasses the system configuration.
+features = [
+    { crate = "rustls", deny = ["ring", "aws_lc_rs", "aws-lc-rs", "fips"], reason = "rustls must use the process-default provider (rustls-ossl)" },
+    { crate = "tokio-rustls", deny = ["ring", "aws_lc_rs", "aws-lc-rs", "fips"], reason = "rustls must use the process-default provider (rustls-ossl)" },
+    { crate = "hyper-rustls", deny = ["ring", "aws-lc-rs", "fips"], reason = "rustls must use the process-default provider (rustls-ossl)" },
+    { crate = "rustls-webpki", deny = ["ring", "aws-lc-rs", "aws-lc-rs-fips", "aws-lc-rs-unstable"], reason = "certificate verification must use the process-default provider (rustls-ossl)" },
+    { crate = "tonic", deny = ["tls-ring", "tls-aws-lc"], reason = "tonic TLS must use the process-default provider (rustls-ossl)" },
+    { crate = "opentelemetry-otlp", deny = ["tls-ring", "tls-aws-lc", "reqwest-rustls", "reqwest-rustls-webpki-roots"], reason = "use tls-provider-agnostic so the exporter uses rustls-ossl" },
+    { crate = "neo4rs", deny = ["ring"], reason = "Bolt TLS must use the process-default provider (rustls-ossl)" },
+    { crate = "kube", deny = ["ring", "aws-lc-rs", "openssl-tls"], reason = "rustls-tls with the process-default provider; openssl-tls builds an SSL_CTX in a library context that never loads the system openssl.cnf" },
+    { crate = "kube-client", deny = ["ring", "aws-lc-rs", "openssl-tls"], reason = "rustls-tls with the process-default provider; openssl-tls builds an SSL_CTX in a library context that never loads the system openssl.cnf" },
+    { crate = "sqlx", deny = ["tls-rustls", "tls-rustls-ring", "tls-rustls-ring-native-roots", "tls-rustls-ring-webpki", "tls-rustls-aws-lc-rs"], reason = "sqlx-core calls ClientConfig::builder_with_provider(ring); use tls-native-tls" },
+    { crate = "reqwest", deny = ["rustls", "__rustls-aws-lc-rs", "native-tls-vendored", "native-tls-vendored-no-alpn"], reason = "use native-tls against the system OpenSSL" },
+    { crate = "native-tls", deny = ["vendored"], reason = "vendored OpenSSL is not the system FIPS-validated module" },
+    { crate = "openssl", deny = ["vendored", "aws-lc", "aws-lc-fips", "unstable_boringssl"], reason = "link the system OpenSSL" },
+    { crate = "openssl-sys", deny = ["vendored", "openssl-src", "aws-lc", "aws-lc-fips", "unstable_boringssl", "bssl-sys"], reason = "link the system OpenSSL" },
+]

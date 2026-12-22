@@ -477,8 +477,11 @@ func applyFlightConnectorSettings(section map[string]any, connector dchv1alpha1.
 			continue
 		}
 		duration := setting.value.Duration
-		if duration <= 0 || duration%time.Second != 0 {
+		if duration < 0 || duration%time.Second != 0 {
 			return fmt.Errorf("connector %s %s must be a positive whole number of seconds", connector.Name, setting.field)
+		}
+		if duration == 0 && !zeroRequestTimeoutAllowed(connector.Name, setting.field) {
+			return fmt.Errorf("connector %s %s must be a positive whole number of seconds; 0s is only supported for requestTimeout on the postgres and sqlite connectors to disable the statement cap", connector.Name, setting.field)
 		}
 		section[setting.key] = int64(duration / time.Second)
 	}
@@ -508,6 +511,15 @@ func applyFlightConnectorSettings(section map[string]any, connector dchv1alpha1.
 	return nil
 }
 
+// zeroRequestTimeoutAllowed reports whether a zero requestTimeout may be
+// rendered for this connector. Only the postgres and sqlite connectors treat
+// request_timeout_secs = 0 as a disabled statement cap; for the HTTP-based
+// connectors a zero duration makes every request time out immediately, so it
+// stays rejected there and for the other timeout fields.
+func zeroRequestTimeoutAllowed(connectorName, field string) bool {
+	return field == "requestTimeout" && (connectorName == "postgres" || connectorName == "sqlite")
+}
+
 func validateRestServiceConnectorSettings(overrides *dchv1alpha1.ServiceOverrides) error {
 	if overrides == nil {
 		return nil
@@ -516,6 +528,12 @@ func validateRestServiceConnectorSettings(overrides *dchv1alpha1.ServiceOverride
 		if connector.AllowedOrigins != nil || connector.AllowAllOrigins != nil {
 			return fmt.Errorf(
 				"restService connector %s does not support URI destination policy; configure allowedOrigins or allowAllOrigins under flightService",
+				connector.Name,
+			)
+		}
+		if connector.ConnectionTimeout != nil || connector.RequestTimeout != nil || connector.ReadTimeout != nil {
+			return fmt.Errorf(
+				"restService connector %s does not support timeout settings; configure connectionTimeout, requestTimeout, or readTimeout under flightService",
 				connector.Name,
 			)
 		}
@@ -718,22 +736,24 @@ func traceEnv(trace *dchv1alpha1.Trace) []corev1.EnvVar {
 }
 
 // auditEnv maps spec.audit onto the audit logging environment variables,
-// returning none when audit logging is disabled (the default).
+// always setting both explicitly: container env takes precedence over
+// envFrom, so a ConfigMap cannot turn audit logging or query logging on
+// against the CR. A missing audit section means audit logging is on and
+// query logging is off (the defaults).
 func auditEnv(audit *dchv1alpha1.Audit) []corev1.EnvVar {
-	if audit == nil || audit.Enabled == nil || !*audit.Enabled {
-		return nil
+	enabled := audit == nil || audit.Enabled == nil || *audit.Enabled
+	logQueries := enabled && audit != nil && audit.LogQueries != nil && *audit.LogQueries
+	return []corev1.EnvVar{
+		{Name: envAuditEnabled, Value: strconv.FormatBool(enabled)},
+		{Name: envAuditLogQueries, Value: strconv.FormatBool(logQueries)},
 	}
-	vars := []corev1.EnvVar{{Name: envAuditEnabled, Value: valueTrue}}
-	if audit.LogQueries != nil && *audit.LogQueries {
-		vars = append(vars, corev1.EnvVar{Name: envAuditLogQueries, Value: valueTrue})
-	}
-	return vars
 }
 
 // reconcileAuditEnv reconciles the audit logging environment variables in
-// deployments, removing stale variables when audit logging (or query
-// logging) is disabled so that clearing spec.audit actually turns it off
-// in the running containers.
+// deployments, replacing stale values with the desired ones so that
+// changing spec.audit actually takes effect in the running containers.
+// Both variables are always set explicitly, so envFrom sources cannot
+// override the CR (container env takes precedence over envFrom).
 func reconcileAuditEnv(resources []*unstructured.Unstructured, audit *dchv1alpha1.Audit, containerNames ...string) bool {
 	wanted := make(map[string]bool, len(containerNames))
 	for _, name := range containerNames {
@@ -920,21 +940,23 @@ func (r *DataConnectServiceReconciler) applyResources(
 		err := r.Get(ctx, client.ObjectKeyFromObject(obj), existing)
 
 		if apierrors.IsNotFound(err) {
-			var createErr error
-			if obj.GetKind() == kindClusterRole {
-				// Named apply, unlike collection POST, lets the API server check
-				// exact-name escalate for the operand's Secret-access roles.
-				createErr = r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller")) //nolint:staticcheck // Named SSA is required for name-restricted escalation on creation.
-			} else {
-				// SetControllerReference is checked above for every object before this branch.
-				// nosemgrep: go-kubernetes-client-no-owner-reference
-				createErr = r.Create(ctx, obj)
-			}
-			if err := createErr; err != nil {
-				if apierrors.IsAlreadyExists(err) {
+			// Named apply on creation, not a plain POST: everything the
+			// controller manages must be owned by the same field manager
+			// that later applies. A POST attributes the fields to the
+			// implicit client manager ("manager"), whose claim keeps any
+			// field the controller later stops applying on the object,
+			// because SSA cannot remove a field owned by another manager.
+			// For ClusterRoles named apply additionally lets the API
+			// server check exact-name escalate for Secret-access roles.
+			// SetControllerReference is checked above for every object before this branch.
+			// nosemgrep: go-kubernetes-client-no-owner-reference
+			//nolint:staticcheck // Named SSA is required for creation-time field ownership.
+			createErr := r.Patch(ctx, obj, client.Apply, client.FieldOwner("dc-controller"), client.ForceOwnership)
+			if createErr != nil {
+				if apierrors.IsAlreadyExists(createErr) {
 					continue
 				}
-				return fmt.Errorf("creating %s %s: %w", obj.GetKind(), obj.GetName(), err)
+				return fmt.Errorf("creating %s %s: %w", obj.GetKind(), obj.GetName(), createErr)
 			}
 			log.V(1).Info("created resource", "kind", obj.GetKind(), "name", obj.GetName())
 			continue

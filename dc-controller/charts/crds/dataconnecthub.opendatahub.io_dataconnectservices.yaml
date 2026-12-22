@@ -58,13 +58,14 @@ spec:
               audit:
                 description: |-
                   audit configures audit logging for the services.
-                  Audit logging is disabled by default.
+                  Audit logging is enabled by default.
                 properties:
                   enabled:
-                    default: false
+                    default: true
                     description: |-
                       enabled turns on audit logging (who accessed what, and whether it
                       succeeded or failed) in the REST and Flight service logs.
+                      Audit logging is on by default; set to false to turn it off.
                       Sets AUDIT_ENABLED on the rest-server and flight-server containers.
                     type: boolean
                   logQueries:
@@ -105,7 +106,9 @@ spec:
                         connectionTimeout:
                           description: |-
                             connectionTimeout is the maximum duration to wait when establishing
-                            a connection to the data source (e.g. "5s", "30s", "1m").
+                            a connection to the data source (e.g. "5s", "30s", "1m"). Must be a
+                            positive whole number of seconds. Only supported under
+                            flightService.connectors; rejected for restService connectors.
                             Defaults to the connector's built-in default when not set.
                           type: string
                         enabled:
@@ -128,14 +131,19 @@ spec:
                         readTimeout:
                           description: |-
                             readTimeout is the maximum duration allowed between successful reads from
-                            the response (e.g. "30s", "1m").
-                            Defaults to the connector's built-in default when not set.
+                            the response (e.g. "30s", "1m"). Must be a positive whole number of
+                            seconds. Only supported under flightService.connectors; rejected for
+                            restService connectors. Defaults to the connector's built-in default
+                            when not set.
                           type: string
                         requestTimeout:
                           description: |-
                             requestTimeout is the maximum duration for a complete request, including
-                            reading the response body (e.g. "30s", "5m").
-                            Defaults to the connector's built-in default when not set.
+                            reading the response body (e.g. "30s", "5m"). Must be a positive whole
+                            number of seconds. For the postgres and sqlite connectors, "0s" disables
+                            the statement execution cap; "0s" is not valid for other connectors.
+                            Only supported under flightService.connectors; rejected for restService
+                            connectors. Defaults to the connector's built-in default when not set.
                           type: string
                       required:
                       - name
@@ -2563,7 +2571,9 @@ spec:
                         connectionTimeout:
                           description: |-
                             connectionTimeout is the maximum duration to wait when establishing
-                            a connection to the data source (e.g. "5s", "30s", "1m").
+                            a connection to the data source (e.g. "5s", "30s", "1m"). Must be a
+                            positive whole number of seconds. Only supported under
+                            flightService.connectors; rejected for restService connectors.
                             Defaults to the connector's built-in default when not set.
                           type: string
                         enabled:
@@ -2586,14 +2596,19 @@ spec:
                         readTimeout:
                           description: |-
                             readTimeout is the maximum duration allowed between successful reads from
-                            the response (e.g. "30s", "1m").
-                            Defaults to the connector's built-in default when not set.
+                            the response (e.g. "30s", "1m"). Must be a positive whole number of
+                            seconds. Only supported under flightService.connectors; rejected for
+                            restService connectors. Defaults to the connector's built-in default
+                            when not set.
                           type: string
                         requestTimeout:
                           description: |-
                             requestTimeout is the maximum duration for a complete request, including
-                            reading the response body (e.g. "30s", "5m").
-                            Defaults to the connector's built-in default when not set.
+                            reading the response body (e.g. "30s", "5m"). Must be a positive whole
+                            number of seconds. For the postgres and sqlite connectors, "0s" disables
+                            the statement execution cap; "0s" is not valid for other connectors.
+                            Only supported under flightService.connectors; rejected for restService
+                            connectors. Defaults to the connector's built-in default when not set.
                           type: string
                       required:
                       - name
