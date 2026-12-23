@@ -582,21 +582,24 @@ func (r *DataConnectServiceReconciler) setCustomConnectorDegradedCondition(cr *d
 }
 
 // registerCustomFlightServices registers every customConnectors entry whose
-// deployment is ready, so one entry's broken deployment cannot block the
-// others or the built-in flight service. Reconciliation errors are not
-// per-entry: the caller skips the whole call when custom reconciliation
+// deployment is ready. Deployment readiness and registration failures are
+// per-entry: one entry's broken deployment or failed registration cannot
+// block the others or the built-in flight service. Registration failures are
+// collected and returned as one joined error, so the caller can degrade the
+// instance after every ready entry was attempted. Reconciliation errors are
+// not per-entry: the caller skips the whole call when custom reconciliation
 // failed, so a render or apply error stops registration for every entry
-// until the spec applies cleanly again. Entries that are not ready are
-// skipped; the deployment watch re-triggers registration once they recover.
-// A conflict is treated as idempotent success: the registration (name,
-// namespace) pair is deterministic, so a stale row from a previous
-// incarnation of the same entry points at the same URL. Removing an entry
-// unregisters its flight service by name; see deleteRemovedCustomConnectors.
+// until the spec applies cleanly again. A conflict is treated as idempotent
+// success: the registration (name, namespace) pair is deterministic, so a
+// stale row from a previous incarnation of the same entry points at the same
+// URL. Removing an entry unregisters its flight service by name; see
+// deleteRemovedCustomConnectors.
 func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.Context, cr *dchv1alpha1.DataConnectService, ready map[string]bool) error {
 	if r.FlightServiceClient == nil {
 		return nil
 	}
 	log := logf.FromContext(ctx)
+	var regErrs []error
 
 	for i := range cr.Spec.CustomConnectors {
 		entry := &cr.Spec.CustomConnectors[i]
@@ -623,17 +626,15 @@ func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.
 					"entry", entry.Name, "instance", instanceName, "provider", customConnectorRoutingKey(entry))
 				continue
 			}
-			if errors.Is(err, ErrServiceUnavailable) {
-				log.Info("Custom connector: REST service unavailable for registration, requeuing",
-					"entry", entry.Name, "instance", instanceName, "provider", customConnectorRoutingKey(entry))
-				return err
-			}
-			return fmt.Errorf("registering custom connector flight service %s: %w", instanceName, err)
+			log.Error(err, "Custom connector: failed to register flight service",
+				"entry", entry.Name, "instance", instanceName, "provider", customConnectorRoutingKey(entry))
+			regErrs = append(regErrs, fmt.Errorf("registering custom connector flight service %s: %w", instanceName, err))
+			continue
 		}
 		log.Info("Custom connector: registered flight service",
 			"entry", entry.Name, "instance", instanceName, "provider", customConnectorRoutingKey(entry))
 	}
-	return nil
+	return errors.Join(regErrs...)
 }
 
 // deleteRemovedCustomConnectors deletes the resources and InitDataConnectionType

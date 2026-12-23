@@ -50,7 +50,9 @@ pending or failed, `CustomConnectorError` when its resources failed to
 reconcile, and `FlightRegistrationError` when its registration failed. A
 reconciliation error stops flight service registration for every custom entry
 until the spec applies cleanly again; once reconciliation succeeds, each entry
-registers independently, gated only on its own deployment readiness. Successful
+registers independently, gated only on its own deployment readiness, and one
+entry's failed registration does not stop the others — the per-entry failures
+are aggregated into the `FlightRegistrationError` condition. Successful
 recovery clears the degradation. `ProvisioningSucceeded=True` means manifests
 were applied, not that the application is usable. Database connectivity is not
 probed by the controller: an unreachable database is reflected through workload

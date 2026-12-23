@@ -60,10 +60,12 @@ type mockFlightServiceClient struct {
 }
 
 func (m *mockFlightServiceClient) RegisterFlightService(ctx context.Context, tenantID string, fs FlightServiceRegistration) error {
-	m.registrations = append(m.registrations, fs)
 	if m.registerFn != nil {
-		return m.registerFn(ctx, tenantID, fs)
+		if err := m.registerFn(ctx, tenantID, fs); err != nil {
+			return err
+		}
 	}
+	m.registrations = append(m.registrations, fs)
 	return nil
 }
 
@@ -94,6 +96,9 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 		entryName    = testCustomConnectorEntryName
 		entryImage   = "quay.io/example/my-connector:v1.2.3"
 		instanceName = crName + "-" + entryName
+
+		entryName2    = "my-connector-2"
+		instanceName2 = crName + "-" + entryName2
 	)
 
 	ctx := context.Background()
@@ -186,6 +191,9 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			np + instanceName,
 			np + instanceName + "-config",
 			np + instanceName + "-sa",
+			np + instanceName2,
+			np + instanceName2 + "-config",
+			np + instanceName2 + "-sa",
 		} {
 			_ = k8sClient.Delete(ctx, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
 			_ = k8sClient.Delete(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}})
@@ -209,6 +217,7 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			np + "kube-rbac-proxy-auth-review",
 			np + crName + "-flight" + "-auth-delegator",
 			np + instanceName + "-auth-delegator",
+			np + instanceName2 + "-auth-delegator",
 		} {
 			_ = k8sClient.Delete(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}})
 		}
@@ -686,6 +695,61 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			Expect(degraded).NotTo(BeNil())
 			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
 			Expect(degraded.Reason).To(Equal("FlightRegistrationError"))
+		})
+
+		It("should register later entries when an earlier entry's registration fails", func() {
+			second := customEntry()
+			second.Name = entryName2
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			cr.Spec.CustomConnectors = []dchv1alpha1.CustomConnector{customEntry(), second}
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+			mock := &mockFlightServiceClient{
+				registerFn: func(_ context.Context, _ string, fs FlightServiceRegistration) error {
+					if fs.Name == instanceName {
+						return ErrServiceUnavailable
+					}
+					return nil
+				},
+			}
+
+			req := reconcile.Request{NamespacedName: crKey}
+			for range 10 {
+				_, err := newReconciler(mock).Reconcile(ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+
+				updated := &dchv1alpha1.DataConnectService{}
+				Expect(k8sClient.Get(ctx, crKey, updated)).To(Succeed())
+				if updated.Status.Phase == conditionTypeReady {
+					break
+				}
+				for _, name := range []string{
+					np + nameRestService,
+					np + crName + "-flight",
+					np + instanceName,
+					np + instanceName2,
+				} {
+					if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, &appsv1.Deployment{}); err == nil {
+						simulateDeploymentReady(name)
+					}
+				}
+			}
+
+			// The failing entry degrades without blocking the built-in
+			// flight service or the later healthy entry.
+			Expect(mock.registered(crName+"-flight")).NotTo(BeNil(), "expected the default flight service to be registered")
+			Expect(mock.registered(instanceName)).To(BeNil(), "expected the failing entry to remain unregistered")
+			Expect(mock.registered(instanceName2)).NotTo(BeNil(), "expected the later healthy entry to be registered")
+
+			updated := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, updated)).To(Succeed())
+			Expect(updated.Status.Phase).To(Equal(conditionTypeReady))
+			degraded := meta.FindStatusCondition(updated.Status.Conditions, conditionTypeDegraded)
+			Expect(degraded).NotTo(BeNil())
+			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+			Expect(degraded.Reason).To(Equal("FlightRegistrationError"))
+			Expect(degraded.Message).To(ContainSubstring(instanceName))
 		})
 
 		It("should not create an InitDataConnectionType when connectionType is omitted", func() {
