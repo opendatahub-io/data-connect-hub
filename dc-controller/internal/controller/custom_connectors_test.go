@@ -720,17 +720,16 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			deleteCR()
 		})
 
-		It("should reject the spec before any custom connector resources are created", func() {
-			r := newReconciler(nil)
-			var degraded *metav1.Condition
+		It("should reject the spec without blocking built-in registration", func() {
+			mock := &mockFlightServiceClient{}
+			r := newReconciler(mock)
 			for range 10 {
 				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
 				Expect(err).NotTo(HaveOccurred())
 
 				updated := &dchv1alpha1.DataConnectService{}
 				Expect(k8sClient.Get(ctx, crKey, updated)).To(Succeed())
-				if meta.IsStatusConditionTrue(updated.Status.Conditions, conditionTypeDegraded) {
-					degraded = meta.FindStatusCondition(updated.Status.Conditions, conditionTypeDegraded)
+				if updated.Status.Phase == conditionTypeReady {
 					break
 				}
 				for _, name := range []string{np + nameRestService, np + crName + "-flight"} {
@@ -739,9 +738,21 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 					}
 				}
 			}
+
+			updated := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, updated)).To(Succeed())
+			Expect(updated.Status.Phase).To(Equal(conditionTypeReady))
+
+			// The rejected spec degrades only the custom connector path.
+			degraded := meta.FindStatusCondition(updated.Status.Conditions, conditionTypeDegraded)
 			Expect(degraded).NotTo(BeNil(), "expected a degraded condition for the oversized connector name")
+			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
 			Expect(degraded.Reason).To(Equal("CustomConnectorError"))
 			Expect(degraded.Message).To(ContainSubstring("shorten either name"))
+
+			// Built-in flight service registration is not blocked by the
+			// rejected custom connector spec.
+			Expect(mock.registered(crName+"-flight")).NotTo(BeNil(), "expected the default flight service to be registered")
 
 			err := k8sClient.Get(ctx, types.NamespacedName{
 				Name:      np + crName + "-" + longEntryName,
