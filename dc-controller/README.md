@@ -53,7 +53,9 @@ until the spec applies cleanly again; once reconciliation succeeds, each entry
 registers independently, gated only on its own deployment readiness, and one
 entry's failed registration does not stop the others — the per-entry failures
 are aggregated into the `FlightRegistrationError` condition. Successful
-recovery clears the degradation. `ProvisioningSucceeded=True` means manifests
+recovery clears the degradation. Removing an entry unregisters its flight
+service and refreshes connection-type statuses; the refresh is retried with
+the removal until it completes. `ProvisioningSucceeded=True` means manifests
 were applied, not that the application is usable. Database connectivity is not
 probed by the controller: an unreachable database is reflected through workload
 readiness, not attributed to a database-specific error without evidence.

@@ -500,8 +500,11 @@ pub async fn delete_flight_service_by_name(
         service
             .evict_flight_client(deleted.resource.internal_url.as_str())
             .await;
-        audit_data_connection_types(service.as_ref()).await?;
     }
+    // The audit also runs on the idempotent no-op path: a delete that
+    // committed but whose audit failed must complete that audit on retry,
+    // or connection types keep describing the removed service.
+    audit_data_connection_types(service.as_ref()).await?;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -709,15 +712,22 @@ mod tests {
     }
 
     /// deleted_flight_services records by-name unregister calls so tests can
-    /// assert which tenant's delete actually removed a row.
+    /// assert which tenant's delete actually removed a row. audit_runs counts
+    /// get_all_data_connection_types calls, which the connection-type audit
+    /// always issues, so tests can assert the audit ran.
     #[derive(Default)]
     struct StubMetaStore {
         deleted_flight_services: Mutex<Vec<String>>,
+        audit_runs: Mutex<u32>,
     }
 
     impl StubMetaStore {
         fn deleted_flight_services(&self) -> Vec<String> {
             self.deleted_flight_services.lock().unwrap().clone()
+        }
+
+        fn audit_runs(&self) -> u32 {
+            *self.audit_runs.lock().unwrap()
         }
 
         fn tenant_flight_service(&self) -> commons::api::flight_discovery::FlightServiceResource {
@@ -1026,6 +1036,7 @@ mod tests {
         async fn get_all_data_connection_types(
             &self,
         ) -> Result<ResourceList<DataConnectionTypeResource>, commons::api::errors::MetaStoreError> {
+            *self.audit_runs.lock().unwrap() += 1;
             Ok(ResourceList {
                 total_count: 0,
                 items: vec![],
@@ -2474,6 +2485,37 @@ mod tests {
         assert!(
             store.deleted_flight_services().is_empty(),
             "a caller from another tenant must not unregister a foreign flight service"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_delete_flight_service_by_name_audits_when_nothing_matched() {
+        let store = Arc::new(StubMetaStore::default());
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(ApiService::new(
+                    store.clone(),
+                    Arc::new(StubSecretStore::new()),
+                    None,
+                    None,
+                )))
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        // A retry after a committed delete whose audit failed finds no row;
+        // it must still run the connection-type audit before reporting 204.
+        let req = test::TestRequest::delete()
+            .uri(&discovery_path("/flights?name=already-removed"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 204);
+        assert!(store.deleted_flight_services().is_empty());
+        assert_eq!(
+            store.audit_runs(),
+            1,
+            "an idempotent delete must still run the connection-type audit"
         );
     }
 
