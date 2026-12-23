@@ -1,0 +1,8 @@
+# Files allowed to override the FIPS clippy lints (clippy::disallowed_methods,
+# clippy::disallowed_types, or the clippy::all / clippy::style groups that
+# contain them). `make check-fips-lint` fails on an override in any other
+# file, and on an entry here whose file no longer has one.
+libs/fips-utils/src/lib.rs
+libs/test-support/src/lib.rs
+services/flight/src/lib.rs
+services/flight/src/tls_tests.rs

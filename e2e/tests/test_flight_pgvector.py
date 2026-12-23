@@ -98,6 +98,22 @@ class TestFlightPgvector:
         with pytest.raises(DCHQueryError, match=r"(?i)read-only"):
             dch_client.read(f"DELETE FROM {TABLE}", pgvector_connection)
 
+    @pytest.mark.parametrize("type_name", ["vector", "halfvec", "sparsevec"])
+    def test_vector_array_is_rejected(
+        self, dch_client: DataConnectClient, pgvector_connection: str, type_name: str
+    ) -> None:
+        """Only arrays of scalar types map to Arrow lists; an array of vectors fails with the cast hint."""
+        literal = "{1:1}/3" if type_name == "sparsevec" else "[1,2,3]"
+        with pytest.raises(
+            DCHQueryError, match=rf'column "vs" has unsupported PostgreSQL type (\S+\.)?{type_name}\[\];'
+        ) as excinfo:
+            dch_client.read(f"SELECT ARRAY['{literal}'::{type_name}] AS vs", pgvector_connection)
+        assert "cast it to text in the query" in str(excinfo.value)
+
+        table = dch_client.read(f"SELECT (ARRAY['{literal}'::{type_name}])::text AS vs", pgvector_connection)
+        assert table.column("vs").type == pa.string()
+        assert table.column("vs").to_pylist()[0].startswith("{")
+
     def test_get_tables_schema(self, dch_client: DataConnectClient, pgvector_connection: str) -> None:
         table = dch_client.get_tables(pgvector_connection, table_name_filter="embeddings", include_schema=True)
         assert table.num_rows == 1
