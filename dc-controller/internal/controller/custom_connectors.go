@@ -582,13 +582,16 @@ func (r *DataConnectServiceReconciler) setCustomConnectorDegradedCondition(cr *d
 }
 
 // registerCustomFlightServices registers every customConnectors entry whose
-// deployment is ready, so one broken entry cannot block the others or the
-// built-in flight service. Entries that are not ready are skipped; the
-// deployment watch re-triggers registration once they recover. A conflict is
-// treated as idempotent success: the registration (name, namespace) pair is
-// deterministic, so a stale row from a previous incarnation of the same entry
-// points at the same URL. Removing an entry unregisters its flight service by
-// name; see deleteRemovedCustomConnectors.
+// deployment is ready, so one entry's broken deployment cannot block the
+// others or the built-in flight service. Reconciliation errors are not
+// per-entry: the caller skips the whole call when custom reconciliation
+// failed, so a render or apply error stops registration for every entry
+// until the spec applies cleanly again. Entries that are not ready are
+// skipped; the deployment watch re-triggers registration once they recover.
+// A conflict is treated as idempotent success: the registration (name,
+// namespace) pair is deterministic, so a stale row from a previous
+// incarnation of the same entry points at the same URL. Removing an entry
+// unregisters its flight service by name; see deleteRemovedCustomConnectors.
 func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.Context, cr *dchv1alpha1.DataConnectService, ready map[string]bool) error {
 	if r.FlightServiceClient == nil {
 		return nil

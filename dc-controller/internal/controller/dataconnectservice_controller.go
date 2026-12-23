@@ -495,8 +495,10 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		})
 	}
 	// Phase 5b: Register each custom connector whose own deployment is ready.
-	// Failures degrade the instance without blocking built-in readiness; the
-	// deployment watch re-triggers registration once the entry recovers.
+	// Reconciliation errors are not per-entry: they skip registration for
+	// every entry until the spec applies cleanly again. Registration
+	// failures degrade the instance without blocking built-in readiness, and
+	// the deployment watch re-triggers registration once the entry recovers.
 	if customState.reconcileErr == nil {
 		if err := r.registerCustomFlightServices(ctx, &cr, customState.ready); err != nil {
 			customState.registrationErr = err
