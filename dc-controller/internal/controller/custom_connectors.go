@@ -494,13 +494,102 @@ func buildCustomConnectorIDCTSpec(entry *dchv1alpha1.CustomConnector) dchv1alpha
 	return spec
 }
 
-// registerCustomFlightServices registers every custom connector deployment
-// with the REST service. A conflict is treated as idempotent success: the
-// registration (name, namespace) pair is deterministic, so a stale row from a
-// previous incarnation of the same entry points at the same URL. Removing an
-// entry unregisters its flight service by name; see
-// deleteRemovedCustomConnectors.
-func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.Context, cr *dchv1alpha1.DataConnectService) error {
+// customConnectorState carries the custom connector path's health through a
+// reconcile so the built-in path never depends on it.
+type customConnectorState struct {
+	// reconcileErr is set when rendering or applying custom connector
+	// resources failed.
+	reconcileErr error
+	// registrationErr is set when registering a custom flight service with
+	// the REST service failed.
+	registrationErr error
+	// ready maps each customConnectors entry name to its deployment
+	// readiness and gates per-entry flight service registration.
+	ready map[string]bool
+	// pending and failed list entry deployments that are not ready and
+	// deployments that reported a terminal failure, respectively.
+	pending, failed []string
+}
+
+// assessCustomConnectors reconciles the custom connector resources and
+// reports their deployment readiness. Failures are folded into the returned
+// state so the built-in path never depends on the custom connector path.
+func (r *DataConnectServiceReconciler) assessCustomConnectors(ctx context.Context, cr *dchv1alpha1.DataConnectService, platCfg *platformConfig) customConnectorState {
+	log := logf.FromContext(ctx)
+	state := customConnectorState{}
+	if err := r.reconcileCustomConnectors(ctx, cr, platCfg); err != nil {
+		state.reconcileErr = err
+		log.Error(err, "Custom connector: failed to reconcile")
+		return state
+	}
+	ready, pending, failed, err := r.customConnectorDeploymentReadiness(ctx, cr)
+	if err != nil {
+		state.reconcileErr = fmt.Errorf("checking custom connector deployments: %w", err)
+		log.Error(state.reconcileErr, "Custom connector: failed to check deployment readiness")
+		return state
+	}
+	state.ready, state.pending, state.failed = ready, pending, failed
+	return state
+}
+
+// customConnectorDeploymentReadiness reports, per customConnectors entry,
+// whether its deployment is ready. Entries whose deployment is missing or not
+// yet ready are returned as pending; failed marks deployments that reported a
+// terminal condition, for example an image pull failure.
+func (r *DataConnectServiceReconciler) customConnectorDeploymentReadiness(ctx context.Context, cr *dchv1alpha1.DataConnectService) (ready map[string]bool, pending, failed []string, err error) {
+	names := make([]string, 0, len(cr.Spec.CustomConnectors))
+	for i := range cr.Spec.CustomConnectors {
+		names = append(names, "dch-"+customConnectorResourceName(cr.Name, cr.Spec.CustomConnectors[i].Name))
+	}
+	pending, failed, err = r.pendingDeployments(ctx, cr, names)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	notReady := make(map[string]bool, len(pending))
+	for _, name := range pending {
+		notReady[name] = true
+	}
+	ready = make(map[string]bool, len(cr.Spec.CustomConnectors))
+	for i := range cr.Spec.CustomConnectors {
+		name := "dch-" + customConnectorResourceName(cr.Name, cr.Spec.CustomConnectors[i].Name)
+		ready[cr.Spec.CustomConnectors[i].Name] = !notReady[name]
+	}
+	return ready, pending, failed, nil
+}
+
+// setCustomConnectorDegradedCondition overlays custom connector failures on
+// the Degraded condition without touching built-in readiness. Call it after
+// the built-in condition writes, and only where the built-in services are not
+// themselves degraded, so the built-in message keeps precedence. While the
+// built-in deployments are still starting (builtinReady is false), a merely
+// pending custom deployment is normal startup and does not degrade.
+func (r *DataConnectServiceReconciler) setCustomConnectorDegradedCondition(cr *dchv1alpha1.DataConnectService, custom customConnectorState, builtinReady bool) {
+	reason, message := "", ""
+	switch {
+	case custom.reconcileErr != nil:
+		reason, message = "CustomConnectorError", custom.reconcileErr.Error()
+	case custom.registrationErr != nil:
+		reason, message = "FlightRegistrationError", custom.registrationErr.Error()
+	case len(custom.failed) > 0:
+		reason, message = "CustomConnectorUnavailable", fmt.Sprintf("Custom connector deployments failed: %v", custom.failed)
+	case builtinReady && len(custom.pending) > 0:
+		reason, message = "CustomConnectorUnavailable", fmt.Sprintf("Waiting for custom connector deployments: %v", custom.pending)
+	}
+	if reason == "" {
+		return
+	}
+	r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, reason, message)
+}
+
+// registerCustomFlightServices registers every customConnectors entry whose
+// deployment is ready, so one broken entry cannot block the others or the
+// built-in flight service. Entries that are not ready are skipped; the
+// deployment watch re-triggers registration once they recover. A conflict is
+// treated as idempotent success: the registration (name, namespace) pair is
+// deterministic, so a stale row from a previous incarnation of the same entry
+// points at the same URL. Removing an entry unregisters its flight service by
+// name; see deleteRemovedCustomConnectors.
+func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.Context, cr *dchv1alpha1.DataConnectService, ready map[string]bool) error {
 	if r.FlightServiceClient == nil {
 		return nil
 	}
@@ -508,6 +597,11 @@ func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.
 
 	for i := range cr.Spec.CustomConnectors {
 		entry := &cr.Spec.CustomConnectors[i]
+		if !ready[entry.Name] {
+			log.Info("Custom connector: skipping flight service registration, deployment not ready",
+				"entry", entry.Name)
+			continue
+		}
 		instanceName := customConnectorResourceName(cr.Name, entry.Name)
 		flightFQDN := fmt.Sprintf("dch-%s.%s.svc", instanceName, cr.Namespace)
 		internalURL := fmt.Sprintf("https://%s:8443", flightFQDN)

@@ -423,22 +423,24 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		}
 	}
 
-	// Phase 2b: Render and apply custom connector deployments
-	if err := r.reconcileCustomConnectors(ctx, &cr, &platCfg); err != nil {
-		log.Error(err, "Custom connector: failed to reconcile")
-		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
-			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "CustomConnectorError", err.Error())
-			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "CustomConnectorError", err.Error())
-			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionTrue, "ProvisioningComplete", "Manifests applied successfully")
-		})
+	// Phase 2b: Render and apply custom connector deployments and assess
+	// their readiness. A failure here degrades only the custom connector
+	// path: the built-in services below must still reconcile, register, and
+	// report Ready.
+	customState := r.assessCustomConnectors(ctx, &cr, &platCfg)
+
+	// Phase 3: Ensure InitDataConnectionType CRs exist in the DCS namespace.
+	// Built-in types are independent of the custom connector path; custom
+	// types are only ensured for a spec that passed custom reconciliation.
+	r.ensureInitDataConnectionTypes(ctx, &cr)
+	if customState.reconcileErr == nil {
+		r.ensureCustomConnectorIDCTs(ctx, &cr)
 	}
 
-	// Phase 3: Ensure InitDataConnectionType CRs exist in the DCS namespace
-	r.ensureInitDataConnectionTypes(ctx, &cr)
-	r.ensureCustomConnectorIDCTs(ctx, &cr)
-
-	// Phase 4: Check all deployments are ready before declaring Ready
-	pendingDeployments, failedDeployments, err := r.pendingDeployments(ctx, &cr)
+	// Phase 4: Check the built-in deployments are ready before registering
+	// flight services. Custom connector deployments do not gate this: a broken
+	// custom connector must not block built-in registration.
+	pendingDeployments, failedDeployments, err := r.pendingBuiltinDeployments(ctx, &cr)
 	if err != nil {
 		log.Error(err, "failed to check deployment readiness")
 		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
@@ -466,6 +468,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 				r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "DeploymentsUnavailable", msg)
 			} else {
 				r.setCondition(cr, conditionTypeDegraded, metav1.ConditionFalse, "WaitingForDeployments", "Deployments are starting")
+				r.setCustomConnectorDegradedCondition(cr, customState, false)
 			}
 			r.checkGRPCGatewaySupport(ctx, cr, &platCfg)
 		})
@@ -479,7 +482,9 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		return result, nil
 	}
 
-	// Phase 5: Register flight service instances
+	// Phase 5: Register the built-in flight service as soon as the built-in
+	// deployments are ready, regardless of custom connector health, so OOB
+	// connector discovery and connection-type audit are never blocked.
 	if err := r.registerFlightService(ctx, &cr); err != nil {
 		log.Error(err, "failed to register flight service")
 		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
@@ -489,16 +494,18 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionTrue, "ProvisioningComplete", "Manifests applied successfully")
 		})
 	}
-	if err := r.registerCustomFlightServices(ctx, &cr); err != nil {
-		log.Error(err, "Custom connector: failed to register flight services")
-		return r.updateStatus(ctx, req, &platCfg, "Error", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
-			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, "FlightRegistrationError", err.Error())
-			r.setCondition(cr, conditionTypeReady, metav1.ConditionFalse, "FlightRegistrationError", err.Error())
-			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionTrue, "ProvisioningComplete", "Manifests applied successfully")
-		})
+	// Phase 5b: Register each custom connector whose own deployment is ready.
+	// Failures degrade the instance without blocking built-in readiness; the
+	// deployment watch re-triggers registration once the entry recovers.
+	if customState.reconcileErr == nil {
+		if err := r.registerCustomFlightServices(ctx, &cr, customState.ready); err != nil {
+			customState.registrationErr = err
+			log.Error(err, "Custom connector: failed to register flight services")
+		}
 	}
 
-	// All ready
+	// All built-in deployments are ready; custom connector failures degrade
+	// the instance without blocking built-in readiness.
 	var gatewayErr error
 	result, err = r.updateStatus(ctx, req, &platCfg, "Ready", cr.Generation, func(cr *dchv1alpha1.DataConnectService) {
 		r.setGlobalTenants(cr, globalNamespaces)
@@ -506,6 +513,7 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 		r.setCondition(cr, conditionTypeReady, metav1.ConditionTrue, "Ready", "All resources reconciled and ready")
 		r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionTrue, "ProvisioningComplete", "Manifests applied successfully")
 		r.setCondition(cr, conditionTypeDegraded, metav1.ConditionFalse, "Reconciled", "No errors")
+		r.setCustomConnectorDegradedCondition(cr, customState, true)
 		r.checkGRPCGatewaySupport(ctx, cr, &platCfg)
 	})
 	if err != nil {
@@ -518,9 +526,13 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	return result, nil
 }
 
+// deploymentsDegraded reports whether the built-in deployments themselves are
+// degraded: a deployment reported a terminal failure, or built-in health was
+// lost after the instance was Ready. A Degraded condition owned by custom
+// connector failures does not count, so a broken custom connector cannot
+// flip a merely progressing built-in rollout into an error phase.
 func deploymentsDegraded(cr *dchv1alpha1.DataConnectService, failed []string) bool {
-	return len(failed) > 0 || meta.IsStatusConditionTrue(cr.Status.Conditions, conditionTypeReady) ||
-		meta.IsStatusConditionTrue(cr.Status.Conditions, conditionTypeDegraded)
+	return len(failed) > 0 || meta.IsStatusConditionTrue(cr.Status.Conditions, conditionTypeReady)
 }
 
 func (r *DataConnectServiceReconciler) finalizeApplication(ctx context.Context, cr *dchv1alpha1.DataConnectService, selected bool) error {
@@ -1344,17 +1356,21 @@ func gatewayStatusAddress(gw *unstructured.Unstructured) string {
 	return ""
 }
 
-// pendingDeployments checks both expected operands, not just the deployments
-// that happen to be present in the cache. Status counters must satisfy the
+// pendingBuiltinDeployments gates the reconcile on the built-in operands
+// (REST service and default Flight service). Custom connector deployments are
+// checked separately so a broken custom connector cannot block built-in
+// reconciliation or flight registration.
+func (r *DataConnectServiceReconciler) pendingBuiltinDeployments(ctx context.Context, cr *dchv1alpha1.DataConnectService) (pending, failed []string, err error) {
+	return r.pendingDeployments(ctx, cr, []string{
+		"dch-" + nameRestService,
+		"dch-" + flightServiceResourceName(cr.Name),
+	})
+}
+
+// pendingDeployments checks the named deployments, not just the ones that
+// happen to be present in the cache. Status counters must satisfy the
 // desired replica count, so an observed deployment with zero pods is not ready.
-func (r *DataConnectServiceReconciler) pendingDeployments(ctx context.Context, cr *dchv1alpha1.DataConnectService) (pending, failed []string, err error) {
-	names := make([]string, 0, 2+len(cr.Spec.CustomConnectors))
-	names = append(names, "dch-"+nameRestService, "dch-"+flightServiceResourceName(cr.Name))
-	// Custom connector entries get a dedicated flight-service deployment each;
-	// they gate readiness the same way as the main services.
-	for i := range cr.Spec.CustomConnectors {
-		names = append(names, "dch-"+customConnectorResourceName(cr.Name, cr.Spec.CustomConnectors[i].Name))
-	}
+func (r *DataConnectServiceReconciler) pendingDeployments(ctx context.Context, cr *dchv1alpha1.DataConnectService, names []string) (pending, failed []string, err error) {
 	for _, name := range names {
 		var d appsv1.Deployment
 		if err := r.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: name}, &d); err != nil {

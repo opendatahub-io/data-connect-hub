@@ -374,10 +374,11 @@ func sampleCustomConnectorEntry(image string) dchv1alpha1.CustomConnector {
 
 // addCustomConnectorEntries creates the TLS secrets the custom Flight
 // deployments mount, patches the DataConnectService with the entries, and
-// waits until it reports Ready, which includes every custom connector
-// deployment. Re-adding an entry whose resources were removed before is
-// supported: the registration and connection type idempotently resolve to
-// conflict on the REST side.
+// waits until it reports Ready. Ready reflects the built-in services; the
+// custom connector deployments register independently, so the specs that
+// follow poll for per-entry readiness and registration. Re-adding an entry
+// whose resources were removed before is supported: the registration and
+// connection type idempotently resolve to conflict on the REST side.
 func (e *E2EFixture) addCustomConnectorEntries(entries ...dchv1alpha1.CustomConnector) *dchv1alpha1.DataConnectService {
 	for i := range entries {
 		e.createCustomConnectorTLS(entries[i].Name)

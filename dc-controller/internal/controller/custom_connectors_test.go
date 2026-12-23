@@ -575,8 +575,9 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			reconcileUntilReady(newReconciler(mock))
 		})
 
-		It("should only become Ready when the custom connector deployment is ready", func() {
-			r := newReconciler(nil)
+		It("should register built-in services and stay degraded while the custom connector deployment is not ready", func() {
+			mock := &mockFlightServiceClient{}
+			r := newReconciler(mock)
 			req := reconcile.Request{NamespacedName: crKey}
 
 			_, err := r.Reconcile(ctx, req)
@@ -585,16 +586,35 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			simulateDeploymentReady(np + nameRestService)
 			simulateDeploymentReady(np + crName + "-flight")
 
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
 			cr := &dchv1alpha1.DataConnectService{}
 			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
-			Expect(cr.Status.Phase).To(Equal("Progressing"))
+			// Built-in readiness and registration are not blocked by the
+			// not-yet-ready custom connector deployment.
+			Expect(cr.Status.Phase).To(Equal(conditionTypeReady))
+			ready := meta.FindStatusCondition(cr.Status.Conditions, conditionTypeReady)
+			Expect(ready).NotTo(BeNil())
+			Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+			Expect(mock.registered(crName+"-flight")).NotTo(BeNil(), "expected the default flight service to be registered")
+			Expect(mock.registered(instanceName)).To(BeNil(), "expected the custom connector to be skipped")
+
+			degraded := meta.FindStatusCondition(cr.Status.Conditions, conditionTypeDegraded)
+			Expect(degraded).NotTo(BeNil())
+			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+			Expect(degraded.Reason).To(Equal("CustomConnectorUnavailable"))
+			Expect(degraded.Message).To(ContainSubstring(np + instanceName))
 
 			simulateDeploymentReady(np + instanceName)
 			_, err = r.Reconcile(ctx, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
-			Expect(cr.Status.Phase).To(Equal(conditionTypeReady))
+			Expect(mock.registered(instanceName)).NotTo(BeNil())
+			degraded = meta.FindStatusCondition(cr.Status.Conditions, conditionTypeDegraded)
+			Expect(degraded).NotTo(BeNil())
+			Expect(degraded.Status).To(Equal(metav1.ConditionFalse))
 		})
 
 		It("should delete the custom connector resources when the entry is removed", func() {
@@ -629,7 +649,7 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("should degrade when the REST service is unavailable for custom connector registration", func() {
+		It("should stay Ready but degraded when the REST service is unavailable for custom connector registration", func() {
 			mock := &mockFlightServiceClient{
 				registerFn: func(_ context.Context, _ string, fs FlightServiceRegistration) error {
 					if fs.Name == instanceName {
@@ -650,7 +670,11 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 
 			cr := &dchv1alpha1.DataConnectService{}
 			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
-			Expect(cr.Status.Phase).To(Equal("Error"))
+			Expect(cr.Status.Phase).To(Equal(conditionTypeReady))
+
+			ready := meta.FindStatusCondition(cr.Status.Conditions, conditionTypeReady)
+			Expect(ready).NotTo(BeNil())
+			Expect(ready.Status).To(Equal(metav1.ConditionTrue))
 
 			var degraded *metav1.Condition
 			for i := range cr.Status.Conditions {
