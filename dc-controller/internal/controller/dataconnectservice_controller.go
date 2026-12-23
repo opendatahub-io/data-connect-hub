@@ -529,12 +529,24 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 }
 
 // deploymentsDegraded reports whether the built-in deployments themselves are
-// degraded: a deployment reported a terminal failure, or built-in health was
-// lost after the instance was Ready. A Degraded condition owned by custom
-// connector failures does not count, so a broken custom connector cannot
-// flip a merely progressing built-in rollout into an error phase.
+// degraded: a deployment reported a terminal failure, built-in health was lost
+// after the instance was Ready, or a built-in outage is still in progress. The
+// DeploymentsUnavailable reason keeps degradation sticky across passes while
+// built-in deployments remain pending, even without a terminal failure
+// condition; custom-owned Degraded reasons do not count, so a broken custom
+// connector cannot flip a merely progressing built-in rollout into an error
+// phase.
 func deploymentsDegraded(cr *dchv1alpha1.DataConnectService, failed []string) bool {
-	return len(failed) > 0 || meta.IsStatusConditionTrue(cr.Status.Conditions, conditionTypeReady)
+	if len(failed) > 0 {
+		return true
+	}
+	if meta.IsStatusConditionTrue(cr.Status.Conditions, conditionTypeReady) {
+		return true
+	}
+	cond := meta.FindStatusCondition(cr.Status.Conditions, conditionTypeDegraded)
+	return cond != nil &&
+		cond.Status == metav1.ConditionTrue &&
+		cond.Reason == "DeploymentsUnavailable"
 }
 
 func (r *DataConnectServiceReconciler) finalizeApplication(ctx context.Context, cr *dchv1alpha1.DataConnectService, selected bool) error {

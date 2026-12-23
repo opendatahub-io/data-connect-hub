@@ -435,3 +435,41 @@ func TestSetCustomConnectorDegradedCondition(t *testing.T) {
 		})
 	}
 }
+
+func TestDeploymentsDegraded(t *testing.T) {
+	r := &DataConnectServiceReconciler{}
+	withDegraded := func(reason string) *dchv1alpha1.DataConnectService {
+		cr := applicationTestService("infra", "instance")
+		r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, reason, "message")
+		return cr
+	}
+	previouslyReady := func() *dchv1alpha1.DataConnectService {
+		cr := applicationTestService("infra", "instance")
+		r.setCondition(cr, conditionTypeReady, metav1.ConditionTrue, "Ready", "All resources reconciled and ready")
+		return cr
+	}
+
+	for _, tc := range []struct {
+		name   string
+		cr     *dchv1alpha1.DataConnectService
+		failed []string
+		want   bool
+	}{
+		{name: "failed deployments", cr: applicationTestService("infra", "instance"), failed: []string{testRestDeploymentName}, want: true},
+		{name: "previously ready", cr: previouslyReady(), want: true},
+		{name: "sticky built-in outage", cr: withDegraded("DeploymentsUnavailable"), want: true},
+		{name: "custom connector unavailable does not count", cr: withDegraded("CustomConnectorUnavailable"), want: false},
+		{name: "custom connector error does not count", cr: withDegraded("CustomConnectorError"), want: false},
+		{name: "flight registration error does not count", cr: withDegraded("FlightRegistrationError"), want: false},
+		{name: "cleared degradation", cr: func() *dchv1alpha1.DataConnectService {
+			cr := applicationTestService("infra", "instance")
+			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionFalse, "Reconciled", "No errors")
+			return cr
+		}(), want: false},
+		{name: "clean", cr: applicationTestService("infra", "instance"), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, deploymentsDegraded(tc.cr, tc.failed))
+		})
+	}
+}

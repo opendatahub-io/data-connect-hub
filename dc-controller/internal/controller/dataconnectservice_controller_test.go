@@ -413,6 +413,14 @@ var _ = Describe("DataConnectService Controller", func() {
 			Expect(cr.Status.Conditions).To(ContainElement(And(
 				HaveField("Type", conditionTypeDegraded), HaveField("Status", metav1.ConditionTrue))))
 
+			By("staying degraded on the next pass while the outage continues")
+			_, err = reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, crKey, &cr)).To(Succeed())
+			Expect(cr.Status.Phase).To(Equal("Error"))
+			Expect(cr.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", conditionTypeDegraded), HaveField("Status", metav1.ConditionTrue))))
+
 			simulateDeploymentReady(key.Name)
 			_, err = reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
 			Expect(err).NotTo(HaveOccurred())
