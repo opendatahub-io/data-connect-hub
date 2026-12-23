@@ -113,6 +113,7 @@ type ReleaseStatus struct {
 type ConnectorConfig struct {
 	// name is the connector provider name (e.g. "postgres", "sqlite", "s3", "elasticsearch", "neo4j", "milvus")
 	// +required
+	// +kubebuilder:validation:MaxLength=63
 	Name string `json:"name"`
 
 	// enabled controls whether this connector is available for use.
@@ -126,6 +127,8 @@ type ConnectorConfig struct {
 	// flightService.connectors; rejected for restService connectors.
 	// Defaults to the connector's built-in default when not set.
 	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=32
 	ConnectionTimeout *metav1.Duration `json:"connectionTimeout,omitempty"`
 
 	// requestTimeout is the maximum duration for a complete request, including
@@ -135,6 +138,8 @@ type ConnectorConfig struct {
 	// Only supported under flightService.connectors; rejected for restService
 	// connectors. Defaults to the connector's built-in default when not set.
 	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=32
 	RequestTimeout *metav1.Duration `json:"requestTimeout,omitempty"`
 
 	// readTimeout is the maximum duration allowed between successful reads from
@@ -143,6 +148,8 @@ type ConnectorConfig struct {
 	// restService connectors. Defaults to the connector's built-in default
 	// when not set.
 	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=32
 	ReadTimeout *metav1.Duration `json:"readTimeout,omitempty"`
 
 	// maxBinaryResponseBytes is the maximum size in bytes of a single binary

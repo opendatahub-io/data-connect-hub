@@ -265,6 +265,7 @@ spec:
                                   positive whole number of seconds. Only supported under
                                   flightService.connectors; rejected for restService connectors.
                                   Defaults to the connector's built-in default when not set.
+                                maxLength: 32
                                 type: string
                               enabled:
                                 description: |-
@@ -283,6 +284,7 @@ spec:
                                 description: name is the connector provider name (e.g.
                                   "postgres", "sqlite", "s3", "elasticsearch", "neo4j",
                                   "milvus")
+                                maxLength: 63
                                 type: string
                               readTimeout:
                                 description: |-
@@ -291,6 +293,7 @@ spec:
                                   seconds. Only supported under flightService.connectors; rejected for
                                   restService connectors. Defaults to the connector's built-in default
                                   when not set.
+                                maxLength: 32
                                 type: string
                               requestTimeout:
                                 description: |-
@@ -300,6 +303,7 @@ spec:
                                   the statement execution cap; "0s" is not valid for other connectors.
                                   Only supported under flightService.connectors; rejected for restService
                                   connectors. Defaults to the connector's built-in default when not set.
+                                maxLength: 32
                                 type: string
                             required:
                             - name
@@ -424,6 +428,7 @@ spec:
                             positive whole number of seconds. Only supported under
                             flightService.connectors; rejected for restService connectors.
                             Defaults to the connector's built-in default when not set.
+                          maxLength: 32
                           type: string
                         enabled:
                           description: |-
@@ -441,6 +446,7 @@ spec:
                         name:
                           description: name is the connector provider name (e.g. "postgres",
                             "sqlite", "s3", "elasticsearch", "neo4j", "milvus")
+                          maxLength: 63
                           type: string
                         readTimeout:
                           description: |-
@@ -449,6 +455,7 @@ spec:
                             seconds. Only supported under flightService.connectors; rejected for
                             restService connectors. Defaults to the connector's built-in default
                             when not set.
+                          maxLength: 32
                           type: string
                         requestTimeout:
                           description: |-
@@ -458,6 +465,7 @@ spec:
                             the statement execution cap; "0s" is not valid for other connectors.
                             Only supported under flightService.connectors; rejected for restService
                             connectors. Defaults to the connector's built-in default when not set.
+                          maxLength: 32
                           type: string
                       required:
                       - name
@@ -2889,6 +2897,7 @@ spec:
                             positive whole number of seconds. Only supported under
                             flightService.connectors; rejected for restService connectors.
                             Defaults to the connector's built-in default when not set.
+                          maxLength: 32
                           type: string
                         enabled:
                           description: |-
@@ -2906,6 +2915,7 @@ spec:
                         name:
                           description: name is the connector provider name (e.g. "postgres",
                             "sqlite", "s3", "elasticsearch", "neo4j", "milvus")
+                          maxLength: 63
                           type: string
                         readTimeout:
                           description: |-
@@ -2914,6 +2924,7 @@ spec:
                             seconds. Only supported under flightService.connectors; rejected for
                             restService connectors. Defaults to the connector's built-in default
                             when not set.
+                          maxLength: 32
                           type: string
                         requestTimeout:
                           description: |-
@@ -2923,6 +2934,7 @@ spec:
                             the statement execution cap; "0s" is not valid for other connectors.
                             Only supported under flightService.connectors; rejected for restService
                             connectors. Defaults to the connector's built-in default when not set.
+                          maxLength: 32
                           type: string
                       required:
                       - name
