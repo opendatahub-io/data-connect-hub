@@ -1235,9 +1235,13 @@ def sample_connection_type(
     if not sample_connector_enabled:
         pytest.skip("DCH_SAMPLE_CONNECTOR_ENABLED not set (sample connector not deployed)")
 
+    deadline = time.monotonic() + 120.0
     ct = _find_connection_type(rest_client.list_connection_types(), sample_type_name, sample_provider)
+    while ct is None and time.monotonic() < deadline:
+        time.sleep(2.0)
+        ct = _find_connection_type(rest_client.list_connection_types(), sample_type_name, sample_provider)
     if ct is None:
-        pytest.skip(f"sample connection type '{sample_type_name}' is not registered")
+        pytest.fail(f"sample connection type '{sample_type_name}' was not registered after 120s")
 
     return _wait_for_connection_type_ready(rest_client, ct.id)
 
