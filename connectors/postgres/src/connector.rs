@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-    StringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
-};
-use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::array::ArrayRef;
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use commons::api::connections::DataConnectionResource;
 use commons::api::connector::{DataReader, QueryOutput, TableInfo};
@@ -18,7 +15,7 @@ use commons::api::connector::FlightConnector;
 use commons::utils::config::ConnectorConfig;
 use moka::future::Cache;
 use sqlx::Acquire;
-use sqlx::postgres::{PgConnectOptions, PgRow, PgSslMode};
+use sqlx::postgres::{PgColumn, PgConnectOptions, PgRow, PgSslMode};
 use sqlx::{AssertSqlSafe, SqlSafeStr};
 use sqlx::{Column, Executor, PgPool, Row, Statement, TypeInfo};
 use sqlx_fips as sqlx;
@@ -27,7 +24,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use tracing::info;
 
-use crate::pgvector;
+use crate::types;
 
 const PG_READ_ONLY_SQL_TRANSACTION: &str = "25006";
 const PG_QUERY_CANCELED: &str = "57014";
@@ -212,8 +209,12 @@ impl DataReader for PgReader {
         let fields: Vec<Field> = statement
             .columns()
             .iter()
-            .map(|col| Field::new(col.name(), pg_type_to_arrow(col.type_info().name()), true))
-            .collect();
+            .map(|col| {
+                column_arrow_type(col)
+                    .map(|data_type| Field::new(col.name(), data_type, true))
+                    .ok_or_else(|| types::unsupported_type_error(col.name(), col.type_info().name()))
+            })
+            .collect::<Result<_, _>>()?;
 
         Ok(Arc::new(Query::new(query.to_owned(), Arc::new(Schema::new(fields)))))
     }
@@ -317,10 +318,12 @@ impl DataReader for PgReader {
                     .await
                     .map_err(map_sqlx_error)?;
 
+                // Listing must not fail on one unreadable column; Utf8 is what
+                // the column becomes once the user casts it to text.
                 let fields: Vec<Field> = statement
                     .columns()
                     .iter()
-                    .map(|col| Field::new(col.name(), pg_type_to_arrow(col.type_info().name()), true))
+                    .map(|col| Field::new(col.name(), column_arrow_type(col).unwrap_or(DataType::Utf8), true))
                     .collect();
                 Schema::new(fields)
             } else {
@@ -341,318 +344,24 @@ impl DataReader for PgReader {
     }
 }
 
+fn column_arrow_type(col: &PgColumn) -> Option<DataType> {
+    types::resolve(col.type_info()).arrow_type()
+}
+
 fn rows_to_batch(schema: &Arc<Schema>, rows: &[PgRow]) -> Result<RecordBatch, ConnectorError> {
-    let columns = rows[0].columns();
-    let arrays: Vec<ArrayRef> = (0..columns.len())
-        .map(|col_idx| {
-            let col = &columns[col_idx];
-            build_array(col.type_info().name(), rows, col_idx)
-        })
+    let arrays: Vec<ArrayRef> = rows[0]
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(col_idx, col)| types::resolve(col.type_info()).build_array(rows, col_idx))
         .collect::<Result<_, _>>()?;
 
     RecordBatch::try_new(Arc::clone(schema), arrays).map_err(|e| ConnectorError::SQLError(e.to_string()))
 }
 
-/// Strip the schema qualifier and identifier quotes from a type name.
-///
-/// sqlx names extension types via `oid::regtype::text`, which is
-/// schema-qualified (e.g. `ext.vector`, `"my schema".vector`) when the
-/// type's schema is not on the session `search_path`. Built-in names never
-/// contain a dot, so they pass through unchanged. Only a schema qualifier is
-/// stripped; a quoted identifier that itself contains a dot (e.g. `"a.b"`)
-/// is not supported.
-fn unqualified_type_name(pg_type: &str) -> &str {
-    pg_type
-        .rsplit_once('.')
-        .map_or(pg_type, |(_, name)| name)
-        .trim_matches('"')
-}
-
-fn pg_type_to_arrow(pg_type: &str) -> DataType {
-    match unqualified_type_name(pg_type) {
-        "BOOL" => DataType::Boolean,
-        "INT2" | "SMALLINT" | "SMALLSERIAL" => DataType::Int16,
-        "INT4" | "INT" | "INTEGER" | "SERIAL" => DataType::Int32,
-        "INT8" | "BIGINT" | "BIGSERIAL" => DataType::Int64,
-        "FLOAT4" | "REAL" => DataType::Float32,
-        "FLOAT8" | "DOUBLE PRECISION" => DataType::Float64,
-        "BYTEA" => DataType::Binary,
-        "TIMESTAMP" => DataType::Timestamp(TimeUnit::Microsecond, None),
-        "TIMESTAMPTZ" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-        "DATE" => DataType::Date32,
-        "TIME" => DataType::Time64(TimeUnit::Microsecond),
-        "NUMERIC" => DataType::Utf8,
-        "UUID" | "JSON" | "JSONB" => DataType::Utf8,
-        // pgvector extension types. Dimension lives in the column typmod,
-        // which sqlx does not expose, so a variable-size list is used.
-        pgvector::VECTOR | pgvector::HALFVEC => pgvector::list_type(),
-        pgvector::SPARSEVEC => DataType::Utf8,
-        _ => DataType::Utf8,
-    }
-}
-
-fn timestamp_to_micros(dt: chrono::NaiveDateTime) -> i64 {
-    dt.and_utc().timestamp_micros()
-}
-
-fn timestamptz_to_micros(dt: chrono::DateTime<chrono::Utc>) -> i64 {
-    dt.timestamp_micros()
-}
-
-fn date_to_days(d: chrono::NaiveDate) -> i32 {
-    d.signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
-        .num_days() as i32
-}
-
-fn time_to_micros(t: chrono::NaiveTime) -> i64 {
-    use chrono::Timelike;
-    t.num_seconds_from_midnight() as i64 * 1_000_000 + t.nanosecond() as i64 / 1_000
-}
-
-fn build_array(pg_type: &str, rows: &[PgRow], col_idx: usize) -> Result<ArrayRef, ConnectorError> {
-    let err = map_sqlx_error;
-    match unqualified_type_name(pg_type) {
-        "BOOL" => {
-            let vals: Vec<Option<bool>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            Ok(Arc::new(BooleanArray::from(vals)))
-        },
-        "INT2" | "SMALLINT" | "SMALLSERIAL" => {
-            let vals: Vec<Option<i16>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            Ok(Arc::new(Int16Array::from(vals)))
-        },
-        "INT4" | "INT" | "INTEGER" | "SERIAL" => {
-            let vals: Vec<Option<i32>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            Ok(Arc::new(Int32Array::from(vals)))
-        },
-        "INT8" | "BIGINT" | "BIGSERIAL" => {
-            let vals: Vec<Option<i64>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            Ok(Arc::new(Int64Array::from(vals)))
-        },
-        "FLOAT4" | "REAL" => {
-            let vals: Vec<Option<f32>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            Ok(Arc::new(Float32Array::from(vals)))
-        },
-        "FLOAT8" | "DOUBLE PRECISION" => {
-            let vals: Vec<Option<f64>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            Ok(Arc::new(Float64Array::from(vals)))
-        },
-        "BYTEA" => {
-            let vals: Vec<Option<Vec<u8>>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            let vals: Vec<Option<&[u8]>> = vals.iter().map(|v| v.as_deref()).collect();
-            Ok(Arc::new(BinaryArray::from(vals)))
-        },
-        "TIMESTAMP" => {
-            let vals: Vec<Option<chrono::NaiveDateTime>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            let micros: Vec<Option<i64>> = vals.iter().map(|v| v.map(timestamp_to_micros)).collect();
-            Ok(Arc::new(TimestampMicrosecondArray::from(micros)))
-        },
-        "TIMESTAMPTZ" => {
-            let vals: Vec<Option<chrono::DateTime<chrono::Utc>>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            let micros: Vec<Option<i64>> = vals.iter().map(|v| v.map(timestamptz_to_micros)).collect();
-            Ok(Arc::new(TimestampMicrosecondArray::from(micros).with_timezone("UTC")))
-        },
-        "DATE" => {
-            let vals: Vec<Option<chrono::NaiveDate>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            let days: Vec<Option<i32>> = vals.iter().map(|v| v.map(date_to_days)).collect();
-            Ok(Arc::new(Date32Array::from(days)))
-        },
-        "TIME" => {
-            let vals: Vec<Option<chrono::NaiveTime>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            let micros: Vec<Option<i64>> = vals.iter().map(|v| v.map(time_to_micros)).collect();
-            Ok(Arc::new(Time64MicrosecondArray::from(micros)))
-        },
-        "UUID" => {
-            let vals: Vec<Option<uuid::Uuid>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            let strs: Vec<Option<String>> = vals.iter().map(|v| v.map(|u| u.to_string())).collect();
-            Ok(Arc::new(StringArray::from(strs)))
-        },
-        "JSON" | "JSONB" => {
-            let vals: Vec<Option<serde_json::Value>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            let strs: Vec<Option<String>> = vals.into_iter().map(|v| v.map(|j| j.to_string())).collect();
-            Ok(Arc::new(StringArray::from(strs)))
-        },
-        "NUMERIC" => {
-            let vals: Vec<Option<bigdecimal::BigDecimal>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            let strs: Vec<Option<String>> = vals.into_iter().map(|v| v.map(|d| d.to_string())).collect();
-            Ok(Arc::new(StringArray::from(strs)))
-        },
-        pgvector::VECTOR => pgvector::build_vector_array(rows, col_idx),
-        pgvector::HALFVEC => pgvector::build_halfvec_array(rows, col_idx),
-        pgvector::SPARSEVEC => pgvector::build_sparsevec_array(rows, col_idx),
-        _ => {
-            let vals: Vec<Option<String>> = rows
-                .iter()
-                .map(|r| r.try_get(col_idx))
-                .collect::<Result<_, _>>()
-                .map_err(err)?;
-            Ok(Arc::new(StringArray::from(vals)))
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_pg_type_to_arrow_bool() {
-        assert_eq!(pg_type_to_arrow("BOOL"), DataType::Boolean);
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_int16() {
-        assert_eq!(pg_type_to_arrow("INT2"), DataType::Int16);
-        assert_eq!(pg_type_to_arrow("SMALLINT"), DataType::Int16);
-        assert_eq!(pg_type_to_arrow("SMALLSERIAL"), DataType::Int16);
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_int32() {
-        assert_eq!(pg_type_to_arrow("INT4"), DataType::Int32);
-        assert_eq!(pg_type_to_arrow("INT"), DataType::Int32);
-        assert_eq!(pg_type_to_arrow("INTEGER"), DataType::Int32);
-        assert_eq!(pg_type_to_arrow("SERIAL"), DataType::Int32);
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_int64() {
-        assert_eq!(pg_type_to_arrow("INT8"), DataType::Int64);
-        assert_eq!(pg_type_to_arrow("BIGINT"), DataType::Int64);
-        assert_eq!(pg_type_to_arrow("BIGSERIAL"), DataType::Int64);
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_float32() {
-        assert_eq!(pg_type_to_arrow("FLOAT4"), DataType::Float32);
-        assert_eq!(pg_type_to_arrow("REAL"), DataType::Float32);
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_float64() {
-        assert_eq!(pg_type_to_arrow("FLOAT8"), DataType::Float64);
-        assert_eq!(pg_type_to_arrow("DOUBLE PRECISION"), DataType::Float64);
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_binary() {
-        assert_eq!(pg_type_to_arrow("BYTEA"), DataType::Binary);
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_timestamp() {
-        assert_eq!(
-            pg_type_to_arrow("TIMESTAMP"),
-            DataType::Timestamp(TimeUnit::Microsecond, None)
-        );
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_timestamptz() {
-        assert_eq!(
-            pg_type_to_arrow("TIMESTAMPTZ"),
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
-        );
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_date() {
-        assert_eq!(pg_type_to_arrow("DATE"), DataType::Date32);
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_time() {
-        assert_eq!(pg_type_to_arrow("TIME"), DataType::Time64(TimeUnit::Microsecond));
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_pgvector() {
-        assert_eq!(pg_type_to_arrow("vector"), pgvector::list_type());
-        assert_eq!(pg_type_to_arrow("halfvec"), pgvector::list_type());
-        assert_eq!(pg_type_to_arrow("sparsevec"), DataType::Utf8);
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_pgvector_schema_qualified() {
-        assert_eq!(pg_type_to_arrow("public.vector"), pgvector::list_type());
-        assert_eq!(pg_type_to_arrow("ext.halfvec"), pgvector::list_type());
-        assert_eq!(pg_type_to_arrow("\"my schema\".vector"), pgvector::list_type());
-        assert_eq!(pg_type_to_arrow("\"My.Schema\".halfvec"), pgvector::list_type());
-    }
-
-    #[test]
-    fn test_unqualified_type_name() {
-        assert_eq!(unqualified_type_name("INT4"), "INT4");
-        assert_eq!(unqualified_type_name("DOUBLE PRECISION"), "DOUBLE PRECISION");
-        assert_eq!(unqualified_type_name("vector"), "vector");
-        assert_eq!(unqualified_type_name("public.vector"), "vector");
-        assert_eq!(unqualified_type_name("\"my schema\".vector"), "vector");
-    }
-
-    #[test]
-    fn test_pg_type_to_arrow_fallback() {
-        assert_eq!(pg_type_to_arrow("TEXT"), DataType::Utf8);
-        assert_eq!(pg_type_to_arrow("VARCHAR"), DataType::Utf8);
-        assert_eq!(pg_type_to_arrow("UUID"), DataType::Utf8);
-        assert_eq!(pg_type_to_arrow("JSON"), DataType::Utf8);
-        assert_eq!(pg_type_to_arrow("JSONB"), DataType::Utf8);
-        assert_eq!(pg_type_to_arrow("NUMERIC"), DataType::Utf8);
-    }
 
     #[test]
     fn test_pg_connector_new() {
@@ -903,63 +612,5 @@ mod tests {
             "syntax error at or near \"FROM\"",
         ))));
         assert!(matches!(error, ConnectorError::SQLError(_)));
-    }
-
-    #[test]
-    fn test_timestamp_to_micros() {
-        let dt = chrono::NaiveDate::from_ymd_opt(2025, 6, 15)
-            .unwrap()
-            .and_hms_micro_opt(10, 30, 0, 123_456)
-            .unwrap();
-        assert_eq!(timestamp_to_micros(dt), 1_749_983_400_123_456);
-    }
-
-    #[test]
-    fn test_timestamp_to_micros_epoch() {
-        let dt = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap();
-        assert_eq!(timestamp_to_micros(dt), 0);
-    }
-
-    #[test]
-    fn test_timestamp_to_micros_before_epoch() {
-        let dt = chrono::NaiveDate::from_ymd_opt(1969, 12, 31)
-            .unwrap()
-            .and_hms_opt(23, 59, 59)
-            .unwrap();
-        assert_eq!(timestamp_to_micros(dt), -1_000_000);
-    }
-
-    #[test]
-    fn test_timestamptz_to_micros() {
-        use chrono::TimeZone;
-        let dt = chrono::Utc.with_ymd_and_hms(2025, 6, 15, 10, 30, 0).unwrap();
-        assert_eq!(timestamptz_to_micros(dt), 1_749_983_400_000_000);
-    }
-
-    #[test]
-    fn test_date_to_days() {
-        let d = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        assert_eq!(date_to_days(d), 0);
-
-        let d = chrono::NaiveDate::from_ymd_opt(2025, 6, 15).unwrap();
-        assert_eq!(date_to_days(d), 20_254);
-
-        let d = chrono::NaiveDate::from_ymd_opt(1969, 12, 31).unwrap();
-        assert_eq!(date_to_days(d), -1);
-    }
-
-    #[test]
-    fn test_time_to_micros() {
-        let t = chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap();
-        assert_eq!(time_to_micros(t), 0);
-
-        let t = chrono::NaiveTime::from_hms_micro_opt(13, 45, 30, 123_456).unwrap();
-        assert_eq!(time_to_micros(t), 49_530_123_456);
-
-        let t = chrono::NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999).unwrap();
-        assert_eq!(time_to_micros(t), 86_399_999_999);
     }
 }
