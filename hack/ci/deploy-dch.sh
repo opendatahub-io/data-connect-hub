@@ -436,13 +436,12 @@ assert_deployment_image \
     "$CI_REST_IMAGE"
 
 # ===================================================================
-# Sample custom connector (user-guide flow)
+# Sample custom connector (built from the checked-out sources)
 # ===================================================================
 
-# Mirrors docs/user-guide/custom-connector.md: build the sample image with
-# make container-sample (skeleton copy, git-dependency rewrite, Containerfile
-# derived from services/flight/Containerfile), then register it on the
-# DataConnectService with the connection type documented in the user guide.
+# Builds the sample image from this checkout with make container-sample (the
+# Containerfile is derived from services/flight/Containerfile), then registers
+# it on the DataConnectService with the connection type documented in the guide.
 if [[ "${CI_SAMPLE_CONNECTOR_ENABLED}" == "true" ]]; then
     echo "=== Deploying sample custom connector ==="
 

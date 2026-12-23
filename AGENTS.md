@@ -30,7 +30,7 @@ make container-all  # build all container images
 make build-samples  # build the custom-connector sample
 make lint-samples   # clippy + fmt check the custom-connector sample
 make test-samples   # run the custom-connector sample unit tests
-make container-sample # build the sample connector image (user-guide flow, run in CI)
+make container-sample # build the sample connector image from this checkout (CI)
 ```
 
 Run a single test:
@@ -161,13 +161,13 @@ make container-all      # both service images
 ```
 
 The custom-connector sample deliberately ships **no** `Containerfile`
-of its own. `services/flight/Containerfile` is the source of truth;
-the user guide derives a sample `Containerfile` from it with a few
-documented sed edits. `make container-sample` copies the skeleton,
-applies the user-guide sed transformations (including deriving the
-Containerfile from `services/flight/Containerfile`), and builds the
-image; CI runs this so the documented flow cannot drift from the
-flight Containerfile.
+of its own. `services/flight/Containerfile` is the source of truth.
+`make container-sample` derives a sample Containerfile from it and builds
+the image from this checkout with locked path dependencies, so CI exercises
+the DCH code under test. The user guide separately documents the standalone
+builder flow with dependencies pinned to the matching DCH release. Containerfile
+assertions make changes to the maintained flight Containerfile visible so the
+recipe and user-guide instructions can be reviewed together.
 
 The dc-controller has its own `Containerfile.konflux`
 and is built from its own Makefile:
@@ -184,7 +184,7 @@ Workflows under `.github/workflows/`:
   to `main`. Build, clippy, rustfmt check, unit tests,
   rustdoc warnings, and the custom-connector sample
   image build (`sample-container` job, replicates the
-  user-guide flow). Uses
+  PR source build). Uses
   `Swatinem/rust-cache` for dependency caching.
 - **`supply-chain.yaml`** — runs on every PR and push to
   `main`.

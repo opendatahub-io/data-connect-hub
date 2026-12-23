@@ -345,7 +345,7 @@ SAMPLES_DIR := samples/custom-connector
 SAMPLE_BUILD_DIR := .local/sample-connector-build
 
 build-samples:
-	cargo build --manifest-path $(SAMPLES_DIR)/Cargo.toml
+	cargo build --locked --manifest-path $(SAMPLES_DIR)/Cargo.toml
 
 lint-samples:
 	cargo clippy --manifest-path $(SAMPLES_DIR)/Cargo.toml --all-targets -- -D warnings
@@ -354,57 +354,44 @@ lint-samples:
 test-samples:
 	cargo test --manifest-path $(SAMPLES_DIR)/Cargo.toml $(_NOCAPTURE)
 
-# Replicates the user-guide flow: copy the skeleton out of the repo, point
-# the DCH dependencies at git, rename the crate, derive the Containerfile
-# from services/flight/Containerfile (the maintained source of truth), and
-# build the image from the copied crate root. Each Containerfile edit is a
-# separate sed followed by an assertion, so CI fails loudly if
-# services/flight/Containerfile changes shape. Keep the sed replacements
-# in sync with docs/user-guide/custom-connector.md.
+# Build the sample image from this checkout so CI compiles the DCH crates under
+# test, using the sample's locked path dependencies. Derive the Containerfile
+# from services/flight/Containerfile (the maintained source of truth). Each
+# Containerfile edit is followed by an assertion so CI fails loudly if that
+# file changes shape; keep the standalone builder instructions in
+# docs/user-guide/custom-connector.md aligned with the resulting build flow.
 container-sample: | require-container-engine
 	rm -rf "$(SAMPLE_BUILD_DIR)"
 	mkdir -p "$(SAMPLE_BUILD_DIR)"
-	cp -r $(SAMPLES_DIR)/. "$(SAMPLE_BUILD_DIR)"
-	rm -rf "$(SAMPLE_BUILD_DIR)/target"
-	cp rust-toolchain.toml services/flight/Containerfile "$(SAMPLE_BUILD_DIR)"
-	mkdir -p "$(SAMPLE_BUILD_DIR)/config/openssl"
-	cp config/openssl/fips.cnf "$(SAMPLE_BUILD_DIR)/config/openssl/"
-	sed -i \
-		-e 's|name = "custom-connector"|name = "sample-flight-service"|' \
-		-e 's|{ path = "../../libs/commons" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
-		-e 's|{ path = "../../services/flight", default-features = false }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git", default-features = false }|' \
-		-e 's|{ path = "../../libs/fips-utils" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
-		-e 's|{ path = "../../libs/kube-utils" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
-		-e 's|{ path = "../../libs/pg-meta-store" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
-		"$(SAMPLE_BUILD_DIR)/Cargo.toml"
-	
-	sed -i 's|^COPY libs/ ./libs/$$|COPY src/ ./src/|' "$(SAMPLE_BUILD_DIR)/Containerfile"
-	grep -q '^COPY src/ ./src/$$' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
-		{ echo "ERROR: COPY libs/ was not rewritten to COPY src/ — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
-	
-	sed -i '/^COPY connectors\//d' "$(SAMPLE_BUILD_DIR)/Containerfile"
-	! grep -q '^COPY connectors/' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
-		{ echo "ERROR: COPY connectors/ line was not deleted — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
-	
-	sed -i '/^COPY services\//d' "$(SAMPLE_BUILD_DIR)/Containerfile"
-	! grep -q '^COPY services/' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
-		{ echo "ERROR: COPY services/ line was not deleted — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
-	
-	sed -i 's|cargo build --release -p flight-service|cargo build --release|' "$(SAMPLE_BUILD_DIR)/Containerfile"
-	! grep -q -- '-p flight-service' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
-		{ echo "ERROR: cargo build -p flight-service was not rewritten — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
-	
-	sed -i 's|flight-service|sample-flight-service|g' "$(SAMPLE_BUILD_DIR)/Containerfile"
+	cp services/flight/Containerfile "$(SAMPLE_BUILD_DIR)/Containerfile"
+	cp .dockerignore "$(SAMPLE_BUILD_DIR)/Containerfile.dockerignore"
+	printf '%s\n' '**/target/' 'dc-controller/' 'e2e/' 'sdk/' 'sample-connector/' 'sample-connector.0/' 'client.crt' 'client.csr' 'client.key' 'ingress-ca.crt' >> "$(SAMPLE_BUILD_DIR)/Containerfile.dockerignore"
+	sed -i '/^COPY services\/ \.\/services\//a\COPY samples/ ./samples/' "$(SAMPLE_BUILD_DIR)/Containerfile"
+	grep -q '^COPY samples/ ./samples/$$' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
+		{ echo "ERROR: COPY samples/ was not added after COPY services/ — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
+
+	sed -i 's|target=/src/target|target=/src/samples/custom-connector/target|' "$(SAMPLE_BUILD_DIR)/Containerfile"
+	grep -q 'target=/src/samples/custom-connector/target' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
+		{ echo "ERROR: sample Cargo target cache path was not set — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
+
+	sed -i 's|cargo build --release -p flight-service|cargo build --release --locked --manifest-path samples/custom-connector/Cargo.toml|' "$(SAMPLE_BUILD_DIR)/Containerfile"
+	grep -q 'cargo build --release --locked --manifest-path samples/custom-connector/Cargo.toml' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
+		{ echo "ERROR: sample build command was not installed — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
+
+	sed -i 's|cp target/release/flight-service /usr/local/bin/flight-service|cp samples/custom-connector/target/release/custom-connector /usr/local/bin/custom-connector|' "$(SAMPLE_BUILD_DIR)/Containerfile"
+	grep -q 'cp samples/custom-connector/target/release/custom-connector /usr/local/bin/custom-connector' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
+		{ echo "ERROR: sample binary copy was not updated — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
+
+	sed -i 's|flight-service|custom-connector|g' "$(SAMPLE_BUILD_DIR)/Containerfile"
 	! grep -qE '(^|[^-])flight-service' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
 		{ echo "ERROR: flight-service binary was not renamed everywhere — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
-	
-	grep -q '^ENTRYPOINT \["sample-flight-service"\]$$' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
-		{ echo "ERROR: ENTRYPOINT does not reference the renamed binary — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
-	
+
 	sed -i 's|Flight Service (gRPC/Arrow Flight)|custom connector Flight service|' "$(SAMPLE_BUILD_DIR)/Containerfile"
 	grep -q 'custom connector Flight service' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
 		{ echo "ERROR: LABEL description was not rewritten — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
-	"$(CONTAINER_ENGINE)" build -t "$(IMAGE)-sample-connector:$(VERSION)" -f "$(SAMPLE_BUILD_DIR)/Containerfile" "$(SAMPLE_BUILD_DIR)"
+	grep -q '^ENTRYPOINT \["custom-connector"\]$$' "$(SAMPLE_BUILD_DIR)/Containerfile" || \
+		{ echo "ERROR: ENTRYPOINT does not reference custom-connector — services/flight/Containerfile changed; update this recipe and docs/user-guide/custom-connector.md"; exit 1; }
+	"$(CONTAINER_ENGINE)" build -t "$(IMAGE)-sample-connector:$(VERSION)" -f "$(SAMPLE_BUILD_DIR)/Containerfile" .
 
 # -------------------------------------------------------------------
 # Python SDK
@@ -614,7 +601,7 @@ help:
 	@echo "  build-samples       build the custom-connector sample"
 	@echo "  lint-samples        clippy + rustfmt check the custom-connector sample"
 	@echo "  test-samples        run the custom-connector sample unit tests"
-	@echo "  container-sample    build the custom-connector sample image (user-guide flow)"
+	@echo "  container-sample    build the custom-connector sample image from this checkout"
 	@echo ""
 	@echo "Python SDK:"
 	@echo "  sdk-install          install SDK in editable mode with dev deps"

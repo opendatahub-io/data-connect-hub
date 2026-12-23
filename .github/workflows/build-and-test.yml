@@ -70,9 +70,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Replicates the custom-connector user guide (copy skeleton, switch to
-      # git dependencies, derive the Containerfile from
-      # services/flight/Containerfile, build the image) so the documented
-      # transformation cannot drift from the maintained flight Containerfile.
+      # Builds the sample from this checkout so the image exercises this PR's
+      # DCH crates. The Makefile derives the Containerfile from the maintained
+      # services/flight/Containerfile and asserts the expected transformations.
       - name: Build sample connector image
         run: make container-sample

@@ -515,11 +515,10 @@ func (e *E2EFixture) assertCustomConnectorDeployment(entryName, image string) {
 }
 
 // assertSampleConnectorCryptoBootstrapped verifies the deployed sample image
-// installs the OpenSSL-backed rustls provider. The sample image is built from
-// the container-sample derivation (path dependencies rewritten to git), so
-// this proves end to end that the derived binary bootstraps the same FIPS
-// crypto provider as the default flight service: the startup log records the
-// provider the process installed.
+// installs the OpenSSL-backed rustls provider. The image is built from the
+// checked-out repository sources, so this proves end to end that the sample
+// binary bootstraps the same FIPS crypto provider as the default flight
+// service: the startup log records the provider the process installed.
 func (e *E2EFixture) assertSampleConnectorCryptoBootstrapped(entryName string) {
 	By("verifying the sample flight service bootstraps the OpenSSL-backed crypto provider")
 	deployment := "deployment/dch-" + customConnectorInstanceName(entryName)
