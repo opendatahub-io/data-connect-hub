@@ -274,22 +274,27 @@ func (r *DataConnectServiceReconciler) reconcileCustomConnectors(
 
 	log := logf.FromContext(ctx)
 
-	manifestPath := filepath.Join(r.ManifestsPath, "base")
-	if r.openShiftMonitoringAvailable(ctx) {
-		manifestPath = filepath.Join(r.ManifestsPath, "overlays", "openshift")
-	}
+	var manifestPath string
+	var tlsProfileSpec configv1.TLSProfileSpec
+	var gw dchv1alpha1.Gateway
+	if len(cr.Spec.CustomConnectors) > 0 {
+		manifestPath = filepath.Join(r.ManifestsPath, "base")
+		if r.openShiftMonitoringAvailable(ctx) {
+			manifestPath = filepath.Join(r.ManifestsPath, "overlays", "openshift")
+		}
 
-	tlsProfile, err := platformtls.LoadWithAdherence(ctx, r.Client)
-	if err != nil {
-		return fmt.Errorf("resolving cluster TLS profile: %w", err)
+		tlsProfile, err := platformtls.LoadWithAdherence(ctx, r.Client)
+		if err != nil {
+			return fmt.Errorf("resolving cluster TLS profile: %w", err)
+		}
+		tlsProfileSpec = tlsProfile.Spec
+		gw = r.resolveGateway(cr, platCfg)
 	}
-
-	gw := r.resolveGateway(cr, platCfg)
 
 	for i := range cr.Spec.CustomConnectors {
 		entry := &cr.Spec.CustomConnectors[i]
 
-		resources, routes, err := r.renderCustomConnectorResources(ctx, cr, platCfg, gw, entry, manifestPath, tlsProfile.Spec)
+		resources, routes, err := r.renderCustomConnectorResources(ctx, cr, platCfg, gw, entry, manifestPath, tlsProfileSpec)
 		if err != nil {
 			return fmt.Errorf("rendering custom connector %s: %w", entry.Name, err)
 		}

@@ -18,12 +18,14 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	configv1 "github.com/openshift/api/config/v1"
 	toml "github.com/pelletier/go-toml/v2"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -82,6 +84,19 @@ func (m *mockFlightServiceClient) registered(name string) *FlightServiceRegistra
 func (m *mockFlightServiceClient) DeleteFlightService(_ context.Context, _, name string) error {
 	m.deletions = append(m.deletions, name)
 	return nil
+}
+
+type rejectTLSProfileReadClient struct {
+	client.Client
+	apiServerReads int
+}
+
+func (c *rejectTLSProfileReadClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*configv1.APIServer); ok {
+		c.apiServerReads++
+		return errors.New("unexpected APIServer TLS profile read")
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }
 
 var _ = Describe("DataConnectService Controller custom connectors", func() {
@@ -260,6 +275,59 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 		ExpectWithOffset(1, k8sClient.Get(ctx, crKey, cr)).To(Succeed())
 		ExpectWithOffset(1, cr.Status.Phase).To(Equal(conditionTypeReady))
 	}
+
+	Context("When no custom connectors are configured", func() {
+		BeforeEach(func() {
+			createCR()
+		})
+
+		AfterEach(func() {
+			instance := np + customConnectorResourceName(crName, "removed-connector")
+			_ = k8sClient.Delete(ctx, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: instance, Namespace: testNamespace}})
+			_ = k8sClient.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: instance + "-config", Namespace: testNamespace}})
+			_ = k8sClient.Delete(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: instance + "-sa", Namespace: testNamespace}})
+			cleanupCustomConnectorResources()
+			deleteCR()
+		})
+
+		It("skips the TLS profile read and still removes stale connector resources", func() {
+			const removedEntry = "removed-connector"
+			instance := customConnectorResourceName(crName, removedEntry)
+			labels := map[string]string{labelCustomConnector: removedEntry}
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: np + instance, Namespace: testNamespace, Labels: labels},
+				Spec: appsv1.DeploymentSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": instance}},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": instance}},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: nameFlightServiceContainer, Image: entryImage}}},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, deployment)).To(Succeed())
+			Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: np + instance + "-config", Namespace: testNamespace, Labels: labels},
+			})).To(Succeed())
+			Expect(k8sClient.Create(ctx, &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: np + instance + "-sa", Namespace: testNamespace, Labels: labels},
+			})).To(Succeed())
+
+			mock := &mockFlightServiceClient{}
+			r := newReconciler(mock)
+			guardedClient := &rejectTLSProfileReadClient{Client: k8sClient}
+			r.Client = guardedClient
+
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			Expect(r.reconcileCustomConnectors(ctx, cr, &platformConfig{})).To(Succeed())
+			Expect(guardedClient.apiServerReads).To(Equal(0))
+			Expect(mock.deletions).To(ContainElement(instance))
+
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: np + instance, Namespace: testNamespace}, &appsv1.Deployment{}))).To(BeTrue())
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: np + instance + "-config", Namespace: testNamespace}, &corev1.ConfigMap{}))).To(BeTrue())
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: np + instance + "-sa", Namespace: testNamespace}, &corev1.ServiceAccount{}))).To(BeTrue())
+		})
+	})
 
 	Context("When reconciling with a custom connector", func() {
 		BeforeEach(func() {
