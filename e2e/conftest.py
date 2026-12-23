@@ -1213,6 +1213,8 @@ def _wait_for_connection_type_ready(client: DataConnectClient, type_id: str, tim
     while not ct.status.flight_ready and time.monotonic() < deadline:
         time.sleep(2.0)
         ct = client.get_connection_type(type_id)
+    if not ct.status.flight_ready:
+        pytest.fail(f"connection type '{type_id}' not flight_ready after {timeout:.0f}s")
     return ct
 
 
