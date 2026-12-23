@@ -27,6 +27,16 @@ echo "--- Building dc-controller ---"
 # build (config/ is baked into the image) so the working tree stays clean —
 # envtest (make test) renders config/ from disk and asserts the committed
 # pull policies.
+restore_manifests() {
+    for service in flight-service rest-service; do
+        manifest="$CI_REPO_ROOT/config/base/$service/deployment.yaml"
+        if [[ -f "$manifest.ci-orig" ]]; then
+            mv -f "$manifest.ci-orig" "$manifest"
+        fi
+    done
+}
+trap restore_manifests EXIT
+
 cp "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml" \
     "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml.ci-orig"
 cp "$CI_REPO_ROOT/config/base/rest-service/deployment.yaml" \
@@ -38,10 +48,7 @@ sed -E -i 's/^([[:space:]]*imagePullPolicy:).*/\1 IfNotPresent/' \
 docker build \
     --build-arg "RUNTIME_BASE_IMAGE=${CI_E2E_RUNTIME_BASE_IMAGE}" \
     -t "$CI_CONTROLLER_IMAGE" -f "$CI_REPO_ROOT/dc-controller/Containerfile.konflux" "$CI_REPO_ROOT"
-mv "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml.ci-orig" \
-    "$CI_REPO_ROOT/config/base/flight-service/deployment.yaml"
-mv "$CI_REPO_ROOT/config/base/rest-service/deployment.yaml.ci-orig" \
-    "$CI_REPO_ROOT/config/base/rest-service/deployment.yaml"
+restore_manifests
 
 # ===================================================================
 # Load images into kind
