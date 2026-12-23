@@ -77,7 +77,7 @@ func (m *mockFlightServiceClient) registered(name string) *FlightServiceRegistra
 	return nil
 }
 
-func (m *mockFlightServiceClient) DeleteFlightService(_ context.Context, _, name, _ string) error {
+func (m *mockFlightServiceClient) DeleteFlightService(_ context.Context, _, name string) error {
 	m.deletions = append(m.deletions, name)
 	return nil
 }

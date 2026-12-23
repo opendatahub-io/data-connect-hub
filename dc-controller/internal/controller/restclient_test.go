@@ -186,8 +186,8 @@ func TestDeleteFlightService(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodDelete, r.Method)
 		assert.Equal(t, "/api/v1alpha1/data/flights", r.URL.Path)
-		assert.Equal(t, "test-ns", r.URL.Query().Get("namespace"))
 		assert.Equal(t, "test-name", r.URL.Query().Get("name"))
+		assert.Empty(t, r.URL.Query().Get("namespace"), "the endpoint is tenant-scoped via the header, not the query string")
 		assert.Equal(t, "test-ns", r.Header.Get("x-tenant-id"))
 
 		w.WriteHeader(http.StatusNoContent)
@@ -195,7 +195,7 @@ func TestDeleteFlightService(t *testing.T) {
 	defer server.Close()
 
 	client := NewHTTPFlightServiceClient(func() (string, error) { return server.URL, nil })
-	err := client.DeleteFlightService(context.Background(), "test-ns", "test-name", "test-ns")
+	err := client.DeleteFlightService(context.Background(), "test-ns", "test-name")
 	assert.NoError(t, err)
 }
 
@@ -209,7 +209,7 @@ func TestDeleteFlightServiceRejectsNotFound(t *testing.T) {
 	defer server.Close()
 
 	client := NewHTTPFlightServiceClient(func() (string, error) { return server.URL, nil })
-	err := client.DeleteFlightService(context.Background(), "test-ns", "test-name", "test-ns")
+	err := client.DeleteFlightService(context.Background(), "test-ns", "test-name")
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrServiceUnavailable)
 	assert.Contains(t, err.Error(), "unexpected status 404")
@@ -222,7 +222,7 @@ func TestDeleteFlightServiceUnavailable(t *testing.T) {
 	defer server.Close()
 
 	client := NewHTTPFlightServiceClient(func() (string, error) { return server.URL, nil })
-	err := client.DeleteFlightService(context.Background(), "test-ns", "test-name", "test-ns")
+	err := client.DeleteFlightService(context.Background(), "test-ns", "test-name")
 	assert.ErrorIs(t, err, ErrServiceUnavailable)
 }
 

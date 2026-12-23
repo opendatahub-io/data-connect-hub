@@ -479,18 +479,22 @@ pub async fn delete_flight_service(
 #[derive(Deserialize)]
 pub struct DeleteFlightServiceQuery {
     pub name: String,
-    pub namespace: String,
 }
 
 pub async fn delete_flight_service_by_name(
     service: web::Data<ApiService>,
+    ctx: web::ReqData<ApiContext>,
     query: web::Query<DeleteFlightServiceQuery>,
 ) -> Result<HttpResponse, RestErrorResponse> {
+    // The lookup is scoped to the authenticated tenant: kube-rbac-proxy
+    // authorized this delete for the namespace carried in the x-tenant-id
+    // header, so the request must not be able to reach flight services
+    // registered in another namespace.
     let flights = service.meta_store.get_all_flight_services().await?;
     if let Some(flight) = flights
         .items
         .into_iter()
-        .find(|flight| flight.resource.name == query.name && flight.resource.namespace == query.namespace)
+        .find(|flight| flight.resource.name == query.name && flight.resource.namespace == ctx.tenant_id)
     {
         let deleted = service.meta_store.delete_flight_service(&flight.metadata.id).await?;
         service
@@ -693,7 +697,7 @@ mod tests {
     use commons::api::storage::MetaStoreReader;
     use commons::api::storage::SecretStore;
     use std::collections::HashMap;
-    use std::sync::RwLock;
+    use std::sync::{Mutex, RwLock};
 
     use super::*;
     use crate::rest::API_VERSION;
@@ -704,7 +708,38 @@ mod tests {
         format!("/api/{API_VERSION}/data{path}")
     }
 
-    struct StubMetaStore;
+    /// deleted_flight_services records by-name unregister calls so tests can
+    /// assert which tenant's delete actually removed a row.
+    #[derive(Default)]
+    struct StubMetaStore {
+        deleted_flight_services: Mutex<Vec<String>>,
+    }
+
+    impl StubMetaStore {
+        fn deleted_flight_services(&self) -> Vec<String> {
+            self.deleted_flight_services.lock().unwrap().clone()
+        }
+
+        fn tenant_flight_service(&self) -> commons::api::flight_discovery::FlightServiceResource {
+            commons::api::flight_discovery::FlightServiceResource {
+                metadata: commons::api::ResourceMetadata {
+                    id: "fs-2".to_string(),
+                    tenant_id: None,
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                resource: commons::api::flight_discovery::FlightService {
+                    name: "flight-2".to_string(),
+                    namespace: "test-tenant".to_string(),
+                    external_url: "http://flight:50051".to_string(),
+                    internal_url: "http://flight:50051".to_string(),
+                    supported_connectors: vec![],
+                    connector_capabilities: Default::default(),
+                    status: Default::default(),
+                },
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl MetaStoreReader for StubMetaStore {
@@ -823,8 +858,8 @@ mod tests {
             commons::api::errors::MetaStoreError,
         > {
             Ok(commons::api::ResourceList {
-                total_count: 0,
-                items: vec![],
+                total_count: 1,
+                items: vec![self.tenant_flight_service()],
             })
         }
         async fn get_flight_service_by_connector(
@@ -887,6 +922,10 @@ mod tests {
             id: &str,
         ) -> Result<commons::api::flight_discovery::FlightServiceResource, commons::api::errors::MetaStoreError>
         {
+            if id == "fs-2" {
+                self.deleted_flight_services.lock().unwrap().push(id.to_string());
+                return Ok(self.tenant_flight_service());
+            }
             self.get_flight_service(id).await
         }
     }
@@ -1165,7 +1204,7 @@ mod tests {
 
     fn test_service() -> web::Data<ApiService> {
         web::Data::new(ApiService::new(
-            Arc::new(StubMetaStore),
+            Arc::new(StubMetaStore::default()),
             Arc::new(StubSecretStore::new()),
             None,
             None,
@@ -1214,8 +1253,13 @@ mod tests {
 
     fn test_service_with_authorizer(authorizer: Arc<StubAuthorizer>) -> web::Data<ApiService> {
         web::Data::new(
-            ApiService::new(Arc::new(StubMetaStore), Arc::new(StubSecretStore::new()), None, None)
-                .with_authorizer(authorizer),
+            ApiService::new(
+                Arc::new(StubMetaStore::default()),
+                Arc::new(StubSecretStore::new()),
+                None,
+                None,
+            )
+            .with_authorizer(authorizer),
         )
     }
 
@@ -2279,6 +2323,7 @@ mod tests {
                 ))
                 .wrap(actix_web::middleware::from_fn(crate::rest::middleware::trace_request))
                 .route("/flights", web::post().to(create_flight_service))
+                .route("/flights", web::delete().to(delete_flight_service_by_name))
                 .route("/flights/{id}", web::delete().to(delete_flight_service))
                 .route("/flights/{id}", web::patch().to(patch_flight_service)),
         );
@@ -2372,6 +2417,64 @@ mod tests {
         let resp = test::call_service(&app, req).await;
 
         assert_eq!(resp.status(), 204);
+    }
+
+    #[actix_web::test]
+    async fn test_delete_flight_service_by_name() {
+        let store = Arc::new(StubMetaStore::default());
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(ApiService::new(
+                    store.clone(),
+                    Arc::new(StubSecretStore::new()),
+                    None,
+                    None,
+                )))
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::delete()
+            .uri(&discovery_path("/flights?name=flight-2"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 204);
+        assert_eq!(
+            store.deleted_flight_services(),
+            vec!["fs-2".to_string()],
+            "expected the matching flight service to be unregistered"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_delete_flight_service_by_name_is_scoped_to_the_caller_tenant() {
+        let store = Arc::new(StubMetaStore::default());
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(ApiService::new(
+                    store.clone(),
+                    Arc::new(StubSecretStore::new()),
+                    None,
+                    None,
+                )))
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        // The caller is authorized in other-tenant only: the flight service
+        // registered in test-tenant must not be reachable through the query
+        // string.
+        let req = test::TestRequest::delete()
+            .uri(&discovery_path("/flights?name=flight-2"))
+            .insert_header(("x-tenant-id", "other-tenant"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 204);
+        assert!(
+            store.deleted_flight_services().is_empty(),
+            "a caller from another tenant must not unregister a foreign flight service"
+        );
     }
 
     #[actix_web::test]

@@ -672,7 +672,7 @@ func (r *DataConnectServiceReconciler) deleteRemovedCustomConnectors(ctx context
 	if r.FlightServiceClient != nil {
 		for entryName := range removed {
 			instanceName := customConnectorResourceName(cr.Name, entryName)
-			if err := r.FlightServiceClient.DeleteFlightService(ctx, cr.Namespace, instanceName, cr.Namespace); err != nil {
+			if err := r.FlightServiceClient.DeleteFlightService(ctx, cr.Namespace, instanceName); err != nil {
 				return fmt.Errorf("unregistering custom connector flight service %s: %w", instanceName, err)
 			}
 			log.Info("Custom connector: unregistered flight service", "entry", entryName, "instance", instanceName)

@@ -64,9 +64,12 @@ type ConnectionMigrationClient interface {
 }
 
 // FlightServiceClient abstracts REST calls for flight service registration.
+// The delete is scoped to the caller's tenant: the REST service only
+// unregisters flight services whose namespace matches the x-tenant-id header,
+// which kube-rbac-proxy has already authorized.
 type FlightServiceClient interface {
 	RegisterFlightService(ctx context.Context, tenantID string, fs FlightServiceRegistration) error
-	DeleteFlightService(ctx context.Context, tenantID, name, namespace string) error
+	DeleteFlightService(ctx context.Context, tenantID, name string) error
 }
 
 // FlightServiceRegistration is the payload for POST /flights.
@@ -428,12 +431,15 @@ func (c *httpConnectionTypeClient) RegisterFlightService(ctx context.Context, te
 	return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(respBody))
 }
 
-func (c *httpConnectionTypeClient) DeleteFlightService(ctx context.Context, tenantID, name, namespace string) error {
+// DeleteFlightService unregisters the named flight service. The REST service
+// scopes the lookup to the tenant carried in the x-tenant-id header, so the
+// call can only remove a flight service registered in tenantID's namespace.
+func (c *httpConnectionTypeClient) DeleteFlightService(ctx context.Context, tenantID, name string) error {
 	url, err := c.baseURL()
 	if err != nil {
 		return ErrServiceUnavailable
 	}
-	endpoint := restDataURL(url, flightsResource) + "?name=" + neturl.QueryEscape(name) + "&namespace=" + neturl.QueryEscape(namespace)
+	endpoint := restDataURL(url, flightsResource) + "?name=" + neturl.QueryEscape(name)
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
 		return fmt.Errorf("creating request: %w", err)
