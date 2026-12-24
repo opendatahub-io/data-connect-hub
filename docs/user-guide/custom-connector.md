@@ -745,7 +745,7 @@ The responsibilities for `FlightConnector` are:
       - `Arc<Query>`: `Query` contains the input `query`, and `arrow::datatypes::Schema` which is basically an ordered list of data field with name and data type. How to obtain the fields can also be different for different connectors:
         - Postgres, sqlite: from a prepared statement of the query.
         - s3: Depending if the file format is Json, Csv, JsonLines, Parquet, fetch footer only, sample data, or entire object, and returns one set of fields out of any of the four formats.
-        - uri: fetches the entire repsonse. Depending if the file format is Json, Csv, JsonLines, Parquet, returns one set of fields out of any of the four formats.
+        - uri: fetches the entire response. Depending if the file format is Json, Csv, JsonLines, Parquet, returns one set of fields out of any of the four formats.
 3. `read_tabular`:
 4. `can_read_binary`: given a path, returns whether a binary read of the path is allowed. Implement this function only if the data source supports reading binary. 
     - Input: `self`, `query: Arc<BinaryQuery>`. 
@@ -769,7 +769,7 @@ The responsibilities for `FlightConnector` are:
        - `table_name_filter: Option<&str>`: the Flight SQL CommandGetTables. table_name_filter_pattern — an optional SQL LIKE-style pattern (% = any run of chars, _ = one char) that narrows which tables are returned. None means list everything.
        - `include_schema: bool`. If `include_schema: true`, each `TableInfo` carries a `table_schema` - the table's column layout. In postgres, list_tables obtains it by preparing SELECT * FROM <table> LIMIT 0 and reusing the same pg_type_to_arrow mapping that schema().
   
-    - Output: `Vector<TableInfo>` containing catalog/schema/table name/type. If not implmement, empty vec is returned.
+    - Output: `Vector<TableInfo>` containing catalog/schema/table name/type. If not implemented, empty vec is returned.
     - x
 
    
