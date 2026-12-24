@@ -9,7 +9,7 @@ working with code in this repository.
 - OpenSSL 3.2+ (required at build time by the `ossl` FIPS fork; the Makefile
   falls back to a conda/Homebrew prefix when the system OpenSSL is older)
 - `cargo-audit` and `cargo-deny` (supply chain checks, used by `make audit`)
-- Go 1.23+ (for dc-controller)
+- Go 1.27.5+ (for dc-controller)
 - Python 3.11+ (for SDK)
 - PostgreSQL (for integration testing)
 - Docker or Podman (for container builds)
