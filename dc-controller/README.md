@@ -47,15 +47,17 @@ connector discovery and connection-type audit always run. Once the built-in
 services are ready, an unhealthy custom connector reports `Ready=True` with
 `Degraded=True` — reason `CustomConnectorUnavailable` while its deployment is
 pending or failed, `CustomConnectorError` when its resources failed to
-reconcile, and `FlightRegistrationError` when its registration failed. A
-reconciliation error stops flight service registration for every custom entry
-until the spec applies cleanly again; once reconciliation succeeds, each entry
-registers independently, gated only on its own deployment readiness, and one
-entry's failed registration does not stop the others — the per-entry failures
-are aggregated into the `FlightRegistrationError` condition. Successful
-recovery clears the degradation. Removing an entry unregisters its flight
-service and refreshes connection-type statuses; the refresh is retried with
-the removal until it completes. `ProvisioningSucceeded=True` means manifests
+reconcile, and `FlightRegistrationError` when its registration failed.
+Reconciliation failures are isolated per entry: partial resources and any
+existing flight-service registration for the failed entry are cleaned up,
+while later entries continue. Successfully reconciled entries are assessed and
+registered independently, gated on their own deployment readiness. Failed
+entries and cleanup failures are aggregated into the `CustomConnectorError`
+condition; one entry's failed registration does not stop the others, and those
+failures are aggregated into the `FlightRegistrationError` condition.
+Successful recovery clears the degradation. Removing an entry unregisters its
+flight service and refreshes connection-type statuses; the refresh is retried
+with the removal until it completes. `ProvisioningSucceeded=True` means manifests
 were applied, not that the application is usable. Database connectivity is not
 probed by the controller: an unreachable database is reflected through workload
 readiness, not attributed to a database-specific error without evidence.

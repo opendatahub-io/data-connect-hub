@@ -429,13 +429,9 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 	// report Ready.
 	customState := r.assessCustomConnectors(ctx, &cr, &platCfg)
 
-	// Phase 3: Ensure InitDataConnectionType CRs exist in the DCS namespace.
-	// Built-in types are independent of the custom connector path; custom
-	// types are only ensured for a spec that passed custom reconciliation.
+	// Phase 3: Ensure built-in InitDataConnectionType CRs exist in the DCS
+	// namespace. Custom types are ensured per entry after its resources apply.
 	r.ensureInitDataConnectionTypes(ctx, &cr)
-	if customState.reconcileErr == nil {
-		r.ensureCustomConnectorIDCTs(ctx, &cr)
-	}
 
 	// Phase 4: Check the built-in deployments are ready before registering
 	// flight services. Custom connector deployments do not gate this: a broken
@@ -494,17 +490,14 @@ func (r *DataConnectServiceReconciler) reconcileApplication(ctx context.Context,
 			r.setCondition(cr, conditionTypeProvisioningSucceeded, metav1.ConditionTrue, "ProvisioningComplete", "Manifests applied successfully")
 		})
 	}
-	// Phase 5b: Register each custom connector whose own deployment is ready.
-	// Reconciliation errors are not per-entry: they skip registration for
-	// every entry until the spec applies cleanly again. Registration
-	// failures are per-entry and aggregated: they degrade the instance
+	// Phase 5b: Register each custom connector whose resources reconciled and
+	// whose own deployment is ready. Reconciliation and registration failures
+	// are per-entry and aggregated: they degrade the instance
 	// without blocking built-in readiness or the remaining ready entries,
 	// and the periodic requeue retries the failing entries.
-	if customState.reconcileErr == nil {
-		if err := r.registerCustomFlightServices(ctx, &cr, customState.ready); err != nil {
-			customState.registrationErr = err
-			log.Error(err, "Custom connector: failed to register flight services")
-		}
+	if err := r.registerCustomFlightServices(ctx, &cr, customState.ready); err != nil {
+		customState.registrationErr = err
+		log.Error(err, "Custom connector: failed to register flight services")
 	}
 
 	// All built-in deployments are ready; custom connector failures degrade

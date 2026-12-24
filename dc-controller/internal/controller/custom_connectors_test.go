@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -51,6 +52,7 @@ const (
 	testCustomConnectorEntryImg  = "example.com/my-connector:1"
 	testCustomConnectorTag       = "custom"
 	testCustomConnectorProvider  = "foodb-v2"
+	testAppLabel                 = "app"
 )
 
 // mockFlightServiceClient captures RegisterFlightService calls so tests can
@@ -97,6 +99,19 @@ func (c *rejectTLSProfileReadClient) Get(ctx context.Context, key client.ObjectK
 		return errors.New("unexpected APIServer TLS profile read")
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+type rejectCustomConnectorDeploymentPatchClient struct {
+	client.Client
+	deploymentName string
+}
+
+func (c *rejectCustomConnectorDeploymentPatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	deployment, ok := obj.(*unstructured.Unstructured)
+	if ok && deployment.GetKind() == kindDeployment && deployment.GetName() == c.deploymentName {
+		return errors.New("injected custom connector deployment apply failure")
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
 }
 
 var _ = Describe("DataConnectService Controller custom connectors", func() {
@@ -319,7 +334,9 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 
 			cr := &dchv1alpha1.DataConnectService{}
 			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
-			Expect(r.reconcileCustomConnectors(ctx, cr, &platformConfig{})).To(Succeed())
+			reconciled, err := r.reconcileCustomConnectors(ctx, cr, &platformConfig{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reconciled).To(BeEmpty())
 			Expect(guardedClient.apiServerReads).To(Equal(0))
 			Expect(mock.deletions).To(ContainElement(instance))
 
@@ -818,6 +835,90 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
 			Expect(degraded.Reason).To(Equal("FlightRegistrationError"))
 			Expect(degraded.Message).To(ContainSubstring(instanceName))
+		})
+
+		It("should clean up a failed entry and still reconcile and register later entries", func() {
+			second := customEntry()
+			second.Name = entryName2
+			removedName := "removed-connector"
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			cr.Spec.CustomConnectors = []dchv1alpha1.CustomConnector{customEntry(), second}
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+
+			removedDeploymentName := np + customConnectorResourceName(crName, removedName)
+			removedDeployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      removedDeploymentName,
+					Namespace: testNamespace,
+					Labels:    map[string]string{labelCustomConnector: removedName},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{testAppLabel: removedName}},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{testAppLabel: removedName}},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: nameFlightServiceContainer, Image: entryImage}}},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, removedDeployment)).To(Succeed())
+
+			mock := &mockFlightServiceClient{}
+			r := newReconciler(mock)
+			r.Client = &rejectCustomConnectorDeploymentPatchClient{
+				Client:         k8sClient,
+				deploymentName: np + instanceName,
+			}
+			req := reconcile.Request{NamespacedName: crKey}
+			for range 10 {
+				_, err := r.Reconcile(ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				for _, name := range []string{np + nameRestService, np + crName + "-flight", np + instanceName2} {
+					if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, &appsv1.Deployment{}); err == nil {
+						simulateDeploymentReady(name)
+					}
+				}
+				updated := &dchv1alpha1.DataConnectService{}
+				Expect(k8sClient.Get(ctx, crKey, updated)).To(Succeed())
+				if updated.Status.Phase == conditionTypeReady && mock.registered(instanceName2) != nil {
+					break
+				}
+			}
+
+			Expect(mock.registered(crName + "-flight")).NotTo(BeNil())
+			Expect(mock.registered(instanceName)).To(BeNil())
+			Expect(mock.registered(instanceName2)).NotTo(BeNil())
+			Expect(mock.deletions).To(ContainElement(instanceName))
+			Expect(mock.deletions).To(ContainElement(customConnectorResourceName(crName, removedName)))
+
+			for _, name := range []string{
+				np + instanceName,
+				np + instanceName + "-config",
+				np + instanceName + "-sa",
+			} {
+				var obj client.Object
+				switch {
+				case strings.HasSuffix(name, "-config"):
+					obj = &corev1.ConfigMap{}
+				case strings.HasSuffix(name, "-sa"):
+					obj = &corev1.ServiceAccount{}
+				default:
+					obj = &appsv1.Deployment{}
+				}
+				Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, obj))).To(BeTrue(), "expected failed entry resource %s to be cleaned up", name)
+			}
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, &corev1.Service{}))).To(BeTrue())
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: np + instanceName, Namespace: testNamespace}, &networkingv1.NetworkPolicy{}))).To(BeTrue())
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: removedDeploymentName, Namespace: testNamespace}, &appsv1.Deployment{}))).To(BeTrue())
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: instanceName, Namespace: testNamespace}, &dchv1alpha1.InitDataConnectionType{}))).To(BeTrue())
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: instanceName2, Namespace: testNamespace}, &dchv1alpha1.InitDataConnectionType{})).To(Succeed())
+
+			updated := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, updated)).To(Succeed())
+			degraded := meta.FindStatusCondition(updated.Status.Conditions, conditionTypeDegraded)
+			Expect(degraded).NotTo(BeNil())
+			Expect(degraded.Reason).To(Equal("CustomConnectorError"))
+			Expect(degraded.Message).To(ContainSubstring(entryName))
 		})
 
 		It("should not create an InitDataConnectionType when connectionType is omitted", func() {
