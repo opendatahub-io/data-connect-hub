@@ -111,6 +111,21 @@ CI_SSL_ENABLED="${CI_SSL_ENABLED:-true}"
 # has_connector <name> — true if <name> is in CI_ENABLED_CONNECTORS.
 has_connector() { [[ " $CI_ENABLED_CONNECTORS " == *" $1 "* ]]; }
 
+# tenant_es_uri — in-cluster URI of the tenant Elasticsearch service.
+tenant_es_uri() {
+    local scheme=http
+    [[ "$CI_SSL_ENABLED" == "true" ]] && scheme=https
+    echo "${scheme}://${CI_TENANT_ES_HELM_RELEASE}-master.${CI_TENANT_NAMESPACE}.svc:9200"
+}
+
+# dump_flight_logs — print all logs of the current Flight pod. A rollout
+# replaces the pod and discards them, before dump_cluster can collect them.
+dump_flight_logs() {
+    echo ""
+    echo "--- deployment/${CI_FLIGHT_SERVICE_NAME} logs ---"
+    kubectl logs "deployment/${CI_FLIGHT_SERVICE_NAME}" -n "$CI_SVC_NAMESPACE" --all-containers --prefix 2>&1 || true
+}
+
 # ---------------------------------------------------------------------------
 # dump_cluster — print diagnostics for the given namespaces.
 # Usage: dump_cluster ns1 ns2 ...

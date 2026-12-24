@@ -31,7 +31,7 @@ credentials_fields:
     type: string
   - name: AWS_DEFAULT_REGION
     label: Region
-    description: Region (defaults to us-east-1)
+    description: Region (defaults to the region in an AWS endpoint such as s3.us-east-2.amazonaws.com, otherwise us-east-1)
     required: false
     type: string
   - name: AWS_S3_CA_CERT

@@ -49,6 +49,10 @@ impl SigV4Signer {
         Self { credentials, region }
     }
 
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
     /// Signs a request and returns every header to send, including `host`,
     /// the `x-amz-*` headers this adds, and `Authorization`. Header names are
     /// lowercased here, so the caller's casing does not affect the result.

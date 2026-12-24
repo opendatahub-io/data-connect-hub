@@ -1642,6 +1642,7 @@ dependencies = [
  "milvus-connector",
  "neo4j-connector",
  "opentelemetry",
+ "opentelemetry_sdk",
  "parquet",
  "pg-meta-store",
  "postgres-connector",

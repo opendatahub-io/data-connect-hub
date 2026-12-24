@@ -12,6 +12,7 @@ ENDPOINT=""
 PASSWORD=""
 NAMESPACE=""
 INDEX="dch_e2e_cities"
+STREAM="${DCH_ES_SEED_STREAM:-false}"
 
 usage() {
     echo "Usage: $0 -e <elasticsearch-uri> [-n namespace] [-p password]"
@@ -75,6 +76,8 @@ spec:
           value: "${PASSWORD}"
         - name: INDEX
           value: "${INDEX}"
+        - name: STREAM
+          value: "${STREAM}"
       command:
         - /bin/sh
         - -ceu
@@ -138,6 +141,31 @@ curl -ksf ${AUTH} -X POST "${ES_URI}/${INDEX}/_bulk" \
 
 # Refresh index to make data searchable immediately
 curl -ksf ${AUTH} -X POST "${ES_URI}/${INDEX}/_refresh" >/dev/null
+
+# About 128 MiB. Socket, gateway, and gRPC buffers between Flight and the client
+# absorbed a 16 MiB index, so the stream finished instead of stalling. A local
+# Kind run stalled only after about 44 MiB, so keep a wide margin.
+if [ "${STREAM}" = "true" ]; then
+  STREAM_INDEX=dch_e2e_stream
+  curl -ksf ${AUTH} -X DELETE "${ES_URI}/${STREAM_INDEX}" >/dev/null 2>&1 || true
+  curl -ksf ${AUTH} -X PUT "${ES_URI}/${STREAM_INDEX}" \
+    -H 'Content-Type: application/json' \
+    -d '{
+  "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+  "mappings": {"properties": {"n": {"type": "integer"}, "data": {"type": "keyword", "index": false, "doc_values": false}}}
+}' >/dev/null || { echo 'Failed to create stream index' >&2; exit 1; }
+  pad=$(printf '%16384s' '' | tr ' ' x)
+  for chunk in $(seq 0 7); do
+    : > /tmp/stream.ndjson
+    for i in $(seq $((chunk * 1000 + 1)) $((chunk * 1000 + 1000))); do
+      printf '{"index":{"_id":"%s"}}\n{"n":%s,"data":"%s"}\n' "$i" "$i" "$pad" >> /tmp/stream.ndjson
+    done
+    curl -ksf ${AUTH} -X POST "${ES_URI}/${STREAM_INDEX}/_bulk" \
+      -H 'Content-Type: application/x-ndjson' \
+      --data-binary @/tmp/stream.ndjson | grep -q '"errors":false' || { echo 'Failed to insert stream data' >&2; exit 1; }
+  done
+  curl -ksf ${AUTH} -X POST "${ES_URI}/${STREAM_INDEX}/_refresh" >/dev/null
+fi
 
 echo 'Elasticsearch seed data inserted successfully'
 SEED

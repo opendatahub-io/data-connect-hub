@@ -385,6 +385,11 @@ class FlightClient:
 
             for batch in client.read_batches("SELECT ...", "conn-1"):
                 process(batch)
+
+        If processing pauses long enough to fill the transport buffers and
+        exceed the connector's ``readTimeout`` (default 30 seconds), iteration
+        can raise :class:`DCHTimeoutError` after yielding partial results.
+        Close the generator if you stop reading early.
         """
         return self._iter_batches(sql, connection_id)
 
