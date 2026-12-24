@@ -145,7 +145,7 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = [
     # failing OTLP connection is completely silent.
     "internal-logs",
 ] }
-tracing-opentelemetry = "0.33"
+tracing-opentelemetry = "0.34"
 
 # Both crates are consumed from upstream at a pinned commit carrying fixes
 # rustls-ossl 0.0.2 and ossl 1.5.5 need on RHEL 9 in FIPS mode, where libcrypto 3.5 is paired
