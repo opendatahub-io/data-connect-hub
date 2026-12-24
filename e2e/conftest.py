@@ -119,6 +119,34 @@ def service_namespace() -> str:
     return os.environ.get("DCH_SERVICE_NAMESPACE", "")
 
 
+def _flight_service_name(service_namespace: str) -> str:
+    # The controller names Flight resources after the FlightService entry, so
+    # the generic app.kubernetes.io/name=flight-service label does not match.
+    configured_name = os.environ.get("DCH_FLIGHT_SERVICE_NAME")
+    if configured_name:
+        return configured_name
+
+    services_result = subprocess.run(
+        [
+            "kubectl",
+            "get",
+            "service",
+            "--namespace",
+            service_namespace,
+            '--output=jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    flight_services = [name for name in services_result.stdout.splitlines() if name.endswith("-flight")]
+    if len(flight_services) == 1:
+        return flight_services[0]
+
+    pytest.fail(f"could not uniquely identify the Flight service in {service_namespace!r}")
+
+
 @pytest.fixture(scope="session")
 def metrics_from_pod(service_namespace: str) -> Callable[[str], str] | None:
     """Return a function that scrapes a service from an allowed monitoring namespace."""
@@ -231,29 +259,7 @@ def metrics_from_pod(service_namespace: str) -> Callable[[str], str] | None:
 
     def _service_name(service: str) -> str:
         if service == "flight-service":
-            configured_name = os.environ.get("DCH_FLIGHT_SERVICE_NAME")
-            if configured_name:
-                return configured_name
-
-            services_result = subprocess.run(
-                [
-                    "kubectl",
-                    "get",
-                    "service",
-                    "--namespace",
-                    service_namespace,
-                    '--output=jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            flight_services = [name for name in services_result.stdout.splitlines() if name.endswith("-flight")]
-            if len(flight_services) == 1:
-                return flight_services[0]
-
-            pytest.fail(f"could not uniquely identify the Flight service in {service_namespace!r}")
+            return _flight_service_name(service_namespace)
 
         service_result = subprocess.run(
             [
@@ -532,14 +538,15 @@ def milvus_fips_e2e(service_namespace: str) -> bool:
     if not service_namespace:
         pytest.fail("DCH_SERVICE_NAMESPACE is required for the Milvus FIPS E2E test")
 
+    flight_name = _flight_service_name(service_namespace)
     result = subprocess.run(
         [
             "kubectl",
             "get",
-            "deployments",
+            "deployment",
+            flight_name,
             "--namespace",
             service_namespace,
-            "--selector=app.kubernetes.io/name=flight-service",
             "--output=json",
         ],
         check=True,
@@ -547,11 +554,9 @@ def milvus_fips_e2e(service_namespace: str) -> bool:
         text=True,
         timeout=10,
     )
-    deployments = json.loads(result.stdout).get("items", [])
-    if len(deployments) != 1:
-        pytest.fail(f"expected exactly one Flight deployment in {service_namespace!r}, found {len(deployments)}")
+    deployment = json.loads(result.stdout)
 
-    containers = deployments[0].get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+    containers = deployment.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
     flight_containers = [container for container in containers if container.get("name") == "flight-server"]
     if len(flight_containers) != 1:
         pytest.fail("expected exactly one flight-server container in the Flight deployment")
