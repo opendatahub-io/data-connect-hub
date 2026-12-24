@@ -425,15 +425,6 @@ func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 		return nil, nil, fmt.Errorf("flight Service not found in rendered resources")
 	}
 
-	// The default Flight service of this DataConnectService discovers the
-	// registered custom Flight services without a tenant header, so its
-	// ServiceAccount is the identity the custom config must exempt.
-	discoveryServiceAccount := flightServiceAccountName(cr.Name)
-
-	if err := setConfigMapDiscoveryIdentity(filtered, cr.Namespace, discoveryServiceAccount, instanceName); err != nil {
-		return nil, nil, fmt.Errorf("setting discovery service account: %w", err)
-	}
-
 	if err := allowDiscoveryIngress(filtered, cr.Namespace, cr.Name); err != nil {
 		return nil, nil, fmt.Errorf("allowing discovery ingress: %w", err)
 	}

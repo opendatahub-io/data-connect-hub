@@ -548,14 +548,11 @@ func (e *E2EFixture) assertCustomConnectorConfig(entryName string) {
 	Expect(e.k8sClient.Get(e.ctx, key, config)).To(Succeed())
 
 	var parsed struct {
-		Auth                  map[string]any            `toml:"auth"`
 		GlobalConnectionTypes map[string]any            `toml:"global-connection-types"`
 		Connectors            map[string]map[string]any `toml:"connectors"`
 	}
 	Expect(toml.Unmarshal([]byte(config.Data["config.toml"]), &parsed)).To(Succeed())
 
-	Expect(parsed.Auth["discovery_service_account"]).
-		To(Equal(fmt.Sprintf("system:serviceaccount:%s:dch-%s-flight-sa", applicationNamespace, dcsName)))
 	Expect(parsed.GlobalConnectionTypes["tenant-ids"]).To(ContainElement(applicationNamespace))
 
 	// Built-in connectors are disabled so the registration claims none of the
@@ -577,13 +574,10 @@ func (e *E2EFixture) assertSampleCustomConnectorConfig(entryName string) {
 	Expect(e.k8sClient.Get(e.ctx, key, config)).To(Succeed())
 
 	var parsed struct {
-		Auth                  map[string]any            `toml:"auth"`
 		GlobalConnectionTypes map[string]any            `toml:"global-connection-types"`
 		Connectors            map[string]map[string]any `toml:"connectors"`
 	}
 	Expect(toml.Unmarshal([]byte(config.Data["config.toml"]), &parsed)).To(Succeed())
-	Expect(parsed.Auth["discovery_service_account"]).To(Equal(
-		fmt.Sprintf("system:serviceaccount:%s:dch-%s-flight-sa", applicationNamespace, dcsName)))
 	Expect(parsed.GlobalConnectionTypes["tenant-ids"]).To(ContainElement(applicationNamespace))
 	Expect(parsed.Connectors).To(HaveKey("default"))
 }

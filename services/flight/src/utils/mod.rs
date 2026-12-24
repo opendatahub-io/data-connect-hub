@@ -42,8 +42,6 @@ pub struct AuthConfig {
     pub cache_ttl_secs: u64,
     #[serde(default = "default_token_review_audiences")]
     pub token_review_audiences: Vec<String>,
-    #[serde(default)]
-    pub discovery_service_account: String,
 }
 
 fn default_auth_enabled() -> bool {
@@ -65,7 +63,6 @@ impl Default for AuthConfig {
             enabled: default_auth_enabled(),
             cache_ttl_secs: default_cache_ttl_secs(),
             token_review_audiences: vec![],
-            discovery_service_account: String::new(),
         }
     }
 }

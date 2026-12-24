@@ -582,31 +582,6 @@ port = 8080
 	}
 }
 
-func TestSetConfigMapDiscoveryServiceAccount(t *testing.T) {
-	configMap := configMapWithTOML(`[auth]
-enabled = true
-discovery_service_account = "old-identity"
-`)
-	configMap.SetName("dch-default-dcs-flight-config")
-	serviceAccount := &unstructured.Unstructured{Object: map[string]any{
-		testKindKey: kindServiceAccount,
-		"metadata": map[string]any{
-			resourceNameField: "dch-rest-service-sa",
-		},
-	}}
-
-	if err := setConfigMapDiscoveryServiceAccount([]*unstructured.Unstructured{serviceAccount, configMap}, "test-namespace", "default-dcs-flight"); err != nil {
-		t.Fatal(err)
-	}
-	auth, ok := parsedConfigMapTOML(t, configMap)["auth"].(map[string]any)
-	if !ok {
-		t.Fatal("expected [auth] table")
-	}
-	if got, want := auth["discovery_service_account"], "system:serviceaccount:test-namespace:dch-rest-service-sa"; got != want {
-		t.Errorf("discovery_service_account = %v, want %q", got, want)
-	}
-}
-
 func TestSetConfigMapAudiences(t *testing.T) {
 	configMap := configMapWithTOML(`[auth]
 enabled = true

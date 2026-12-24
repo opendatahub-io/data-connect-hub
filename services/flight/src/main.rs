@@ -144,7 +144,6 @@ async fn main() -> Result<()> {
         .with_flight_discovery(meta_store)
         .with_flight_discovery_client(FlightDiscoveryClientConfig {
             ca_cert_path: "/etc/tls/ca/service-ca.crt".to_string(),
-            token_path: "/var/run/secrets/kubernetes.io/serviceaccount/token".to_string(),
             timeout: std::time::Duration::from_secs(5),
             concurrency: 8,
         })

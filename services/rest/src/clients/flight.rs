@@ -176,6 +176,14 @@ impl FlightClient {
             .await
             .cloned()
     }
+
+    fn get_supported_connectors_request(
+        context: &FlightRequestContext,
+    ) -> Result<tonic::Request<Action>, tonic::Status> {
+        let mut request = Self::traced_request(Action::new("GetSupportedConnectors", ""));
+        Self::attach_context_headers(request.metadata_mut(), context)?;
+        Ok(request)
+    }
 }
 
 #[async_trait::async_trait]
@@ -185,11 +193,7 @@ impl FlightDataClient for FlightClient {
         context: &FlightRequestContext,
     ) -> Result<Vec<SupportedConnector>, tonic::Status> {
         let mut client = self.client().await?;
-        let mut request = Self::traced_request(Action::new("GetSupportedConnectors", ""));
-        let sa_token = self.read_sa_token().await?;
-        let metadata = request.metadata_mut();
-        Self::attach_header(metadata, AUTHORIZATION, &sa_token)?;
-        Self::attach_context_headers(metadata, context)?;
+        let request = Self::get_supported_connectors_request(context)?;
 
         let mut stream = client.do_action(request).await?.into_inner();
         let result = stream
@@ -422,5 +426,19 @@ mod tests {
         FlightClient::attach_context_headers(&mut metadata, &context).unwrap();
 
         assert!(metadata.get(X_REMOTE_USER).is_none());
+    }
+
+    #[test]
+    fn test_discovery_request_does_not_forward_service_account_token() {
+        let context = FlightRequestContext {
+            tenant_id: "tenant".to_string(),
+            identity: None,
+            request_id: "request-id".to_string(),
+        };
+
+        let request = FlightClient::get_supported_connectors_request(&context).unwrap();
+
+        assert!(request.metadata().get(AUTHORIZATION).is_none());
+        assert_eq!(request.metadata().get(X_TENANT_ID).unwrap(), "tenant");
     }
 }

@@ -1,5 +1,6 @@
 use crate::flight::QueryContext;
 use crate::flight::audit::{AuditContext, PendingAudit, action_operation};
+use crate::flight::auth::UnauthenticatedAction;
 use crate::flight::errors::map_connector_error;
 use crate::flight::service::DataIngestionService;
 use crate::flight::service::FlightDiscoveryClientConfig;
@@ -22,7 +23,6 @@ use futures::stream::{self, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use tonic::metadata::MetadataValue;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -75,11 +75,15 @@ impl DataIngestionService {
         let action = request.get_ref().r#type.clone();
         let (resource, audit_action) = action_operation(&action);
         let mut audit = PendingAudit::new(self.audit, context.clone(), resource, audit_action, started);
-        let result = match action.as_str() {
-            ACTION_CHECK_DATA_CONNECTION => self.action_check_connection(&request).await,
-            ACTION_GET_SUPPORTED_CONNECTORS => self.action_get_supported_connectors().await,
-            ACTION_CHECK_CREDENTIALS => self.action_check_credentials(&request).await,
-            _ => Err(Status::invalid_argument(format!("Unknown action: {action}"))),
+        let result = if !unauthenticated_action_allowed(&request, &action) {
+            Err(Status::unauthenticated("authentication required"))
+        } else {
+            match action.as_str() {
+                ACTION_GET_SUPPORTED_CONNECTORS => self.action_get_supported_connectors().await,
+                ACTION_CHECK_DATA_CONNECTION => self.action_check_connection(&request).await,
+                ACTION_CHECK_CREDENTIALS => self.action_check_credentials(&request).await,
+                _ => Err(Status::invalid_argument(format!("Unknown action: {action}"))),
+            }
         };
         match result {
             Ok(response) => {
@@ -204,7 +208,6 @@ impl DataIngestionService {
             match discovery.get_all_flight_services().await {
                 Ok(services) => {
                     if let Some(config) = &self.flight_discovery_client {
-                        let token = tokio::fs::read_to_string(&config.token_path).await.ok();
                         let ca_cert = tokio::fs::read(&config.ca_cert_path).await.ok();
                         let registered_services: Vec<FlightServiceResource> = services
                             .items
@@ -212,9 +215,7 @@ impl DataIngestionService {
                             .filter(|service| contributes_new_connectors(service, &local_names))
                             .collect();
                         let results = stream::iter(registered_services)
-                            .map(|service| {
-                                discover_registered_service(service, token.clone(), ca_cert.clone(), config.clone())
-                            })
+                            .map(|service| discover_registered_service(service, ca_cert.clone(), config.clone()))
                             .buffer_unordered(config.concurrency.max(1))
                             .collect::<Vec<_>>()
                             .await;
@@ -273,17 +274,18 @@ impl DataIngestionService {
     }
 }
 
+fn unauthenticated_action_allowed(request: &Request<Action>, action: &str) -> bool {
+    request.extensions().get::<UnauthenticatedAction>().is_none() || action == ACTION_GET_SUPPORTED_CONNECTORS
+}
+
 async fn discover_registered_service(
     service: FlightServiceResource,
-    token: Option<String>,
     ca_cert: Option<Vec<u8>>,
     config: FlightDiscoveryClientConfig,
 ) -> Option<Vec<SupportedConnectorRow>> {
     let url = service.resource.internal_url.clone();
-    // The probe below sends this pod's service-account token to the URL, so
-    // only the Service host derived from the registration's own name and
-    // namespace is acceptable (CWE-522). Rows registered before this check
-    // existed are skipped rather than probed.
+    // Probe only the Service derived from the registration's name and
+    // namespace. Rows registered before this check existed are skipped.
     if let Err(reason) = service.resource.validate_internal_url() {
         return warn_none(&url, "internal URL rejected", reason);
     }
@@ -309,15 +311,7 @@ async fn discover_registered_service(
         Err(error) => return warn_none(&url, "connect failed", error),
     };
 
-    let mut request = tonic::Request::new(Action::new("GetSupportedConnectors", ""));
-    if let Some(token) = token.filter(|value| !value.trim().is_empty()) {
-        match MetadataValue::try_from(format!("Bearer {}", token.trim())) {
-            Ok(value) => {
-                request.metadata_mut().insert("authorization", value);
-            },
-            Err(error) => return warn_none(&url, "invalid bearer token", error),
-        }
-    }
+    let request = tonic::Request::new(Action::new("GetSupportedConnectors", ""));
     // The deadline must cover the first body message, not just the call: a
     // registered service that returns headers and then stalls would pin this
     // probe (and the aggregate waiting on it) forever. tonic's per-request
@@ -571,5 +565,24 @@ mod tests {
             &local
         ));
         assert!(!contributes_new_connectors(&service("empty", true, &[]), &local));
+    }
+
+    #[test]
+    fn only_connector_discovery_is_available_without_authentication() {
+        let mut request = Request::new(Action::new(ACTION_GET_SUPPORTED_CONNECTORS, ""));
+        request.extensions_mut().insert(UnauthenticatedAction);
+        assert!(unauthenticated_action_allowed(
+            &request,
+            ACTION_GET_SUPPORTED_CONNECTORS
+        ));
+        assert!(!unauthenticated_action_allowed(&request, ACTION_CHECK_DATA_CONNECTION));
+        assert!(!unauthenticated_action_allowed(&request, ACTION_CHECK_CREDENTIALS));
+        assert!(!unauthenticated_action_allowed(&request, "unknown"));
+
+        let authenticated_request = Request::new(Action::new(ACTION_CHECK_CREDENTIALS, ""));
+        assert!(unauthenticated_action_allowed(
+            &authenticated_request,
+            ACTION_CHECK_CREDENTIALS
+        ));
     }
 }

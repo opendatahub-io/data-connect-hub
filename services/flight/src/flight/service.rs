@@ -117,7 +117,7 @@ impl DataIngestionService {
         self
     }
 
-    /// Enables bounded, authenticated discovery calls to registered Flight services.
+    /// Enables bounded, tokenless discovery calls to registered Flight services.
     pub fn with_flight_discovery_client(mut self, config: FlightDiscoveryClientConfig) -> Self {
         self.flight_discovery_client = Some(config);
         self
@@ -577,7 +577,6 @@ impl DataIngestionService {
 #[derive(Clone)]
 pub struct FlightDiscoveryClientConfig {
     pub ca_cert_path: String,
-    pub token_path: String,
     pub timeout: Duration,
     pub concurrency: usize,
 }

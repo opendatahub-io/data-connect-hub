@@ -828,53 +828,6 @@ func reconcileAuditEnv(resources []*unstructured.Unstructured, audit *dchv1alpha
 	return updated
 }
 
-func setConfigMapDiscoveryServiceAccount(resources []*unstructured.Unstructured, namespace, flightName string) error {
-	return setConfigMapDiscoveryIdentity(resources, namespace, findRestServiceAccount(resources), flightName)
-}
-
-// findRestServiceAccount returns the rendered REST service account name, or an
-// empty string when the render does not include it.
-func findRestServiceAccount(resources []*unstructured.Unstructured) string {
-	for _, obj := range resources {
-		if obj.GetKind() == kindServiceAccount && strings.HasSuffix(obj.GetName(), nameRestService+"-sa") {
-			return obj.GetName()
-		}
-	}
-	return ""
-}
-
-// setConfigMapDiscoveryIdentity writes the exempt discovery caller identity
-// into the auth section of the flight ConfigMaps whose name matches
-// flightName.
-func setConfigMapDiscoveryIdentity(resources []*unstructured.Unstructured, namespace, discoveryServiceAccount, flightName string) error {
-	if discoveryServiceAccount == "" {
-		return nil
-	}
-
-	identity := fmt.Sprintf("system:serviceaccount:%s:%s", namespace, discoveryServiceAccount)
-	for _, obj := range resources {
-		if obj.GetKind() != kindConfigMap || !strings.Contains(obj.GetName(), flightName) {
-			continue
-		}
-		config, data, err := parseConfigMapTOML(obj)
-		if err != nil {
-			return fmt.Errorf("flight-service ConfigMap %q: %w", obj.GetName(), err)
-		}
-		if config == nil {
-			continue
-		}
-		auth, ok := config["auth"].(map[string]any)
-		if !ok {
-			continue
-		}
-		auth["discovery_service_account"] = identity
-		if err := setConfigMapTOML(obj, config, data); err != nil {
-			return fmt.Errorf("updating flight-service ConfigMap %q: %w", obj.GetName(), err)
-		}
-	}
-	return nil
-}
-
 // allowDiscoveryIngress appends an ingress rule to the rendered NetworkPolicies
 // admitting the DataConnectService's default Flight service pods, so their
 // connector discovery DoAction calls reach the custom Flight service. The base

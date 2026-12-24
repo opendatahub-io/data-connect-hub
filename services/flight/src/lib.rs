@@ -296,11 +296,7 @@ pub async fn start_server(
             auth.token_review_audiences.clone(),
         )
         .await?;
-        tower::util::Either::Left(AuthLayer::new(
-            Arc::new(kube_auth),
-            auth.discovery_service_account.clone(),
-            audit,
-        ))
+        tower::util::Either::Left(AuthLayer::new(Arc::new(kube_auth), audit))
     } else {
         tracing::warn!("Auth is DISABLED — all requests are unauthenticated");
         tower::util::Either::Right(tower::layer::util::Identity::new())

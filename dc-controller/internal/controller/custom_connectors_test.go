@@ -425,10 +425,6 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			var cfg map[string]any
 			Expect(toml.Unmarshal([]byte(cm.Data["config.toml"]), &cfg)).To(Succeed())
 
-			auth, ok := cfg["auth"].(map[string]any)
-			Expect(ok).To(BeTrue(), "expected [auth] section in custom connector config")
-			Expect(auth["discovery_service_account"]).To(Equal("system:serviceaccount:" + testNamespace + ":" + flightServiceAccountName(crName)))
-
 			global, ok := cfg["global-connection-types"].(map[string]any)
 			Expect(ok).To(BeTrue(), "expected [global-connection-types] section in custom connector config")
 			Expect(global["tenant-ids"]).To(Equal([]any{testNamespace}))

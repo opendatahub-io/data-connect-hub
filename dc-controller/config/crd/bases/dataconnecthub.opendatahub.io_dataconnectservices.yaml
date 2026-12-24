@@ -288,11 +288,12 @@ spec:
                                 type: string
                               readTimeout:
                                 description: |-
-                                  readTimeout is the maximum duration allowed between successful reads from
-                                  the response (e.g. "30s", "1m"). Must be a positive whole number of
-                                  seconds. Only supported under flightService.connectors; rejected for
-                                  restService connectors. Defaults to the connector's built-in default
-                                  when not set.
+                                  readTimeout limits how long Flight waits for the downstream transport to
+                                  request the next message of a tabular query or binary download. It excludes
+                                  time spent fetching data from the connector. HTTP connectors also apply
+                                  this limit between upstream reads. Use a positive whole number of seconds
+                                  (e.g. "30s", "1m"). Defaults to 30s. Only flightService.connectors accepts
+                                  this setting. The controller rejects it under restService.connectors.
                                 maxLength: 32
                                 type: string
                               requestTimeout:

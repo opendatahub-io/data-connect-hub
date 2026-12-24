@@ -20,20 +20,18 @@ const BEARER_PREFIX: &str = "Bearer ";
 const DATA_STORE_RESOURCE: &str = "data-store";
 const DATA_STORE_VERB: &str = "get";
 
+#[derive(Clone, Copy)]
+pub(crate) struct UnauthenticatedAction;
+
 #[derive(Clone)]
 pub struct AuthLayer {
     auth_service: Arc<KubeAuthClient>,
-    discovery_service_account: String,
     audit: AuditConfig,
 }
 
 impl AuthLayer {
-    pub fn new(auth_service: Arc<KubeAuthClient>, discovery_service_account: String, audit: AuditConfig) -> Self {
-        Self {
-            auth_service,
-            discovery_service_account,
-            audit,
-        }
+    pub fn new(auth_service: Arc<KubeAuthClient>, audit: AuditConfig) -> Self {
+        Self { auth_service, audit }
     }
 }
 
@@ -44,7 +42,6 @@ impl<S> Layer<S> for AuthLayer {
         AuthMiddleware {
             inner,
             auth_service: self.auth_service.clone(),
-            discovery_service_account: self.discovery_service_account.clone(),
             audit: self.audit,
         }
     }
@@ -54,7 +51,6 @@ impl<S> Layer<S> for AuthLayer {
 pub struct AuthMiddleware<S> {
     inner: S,
     auth_service: Arc<KubeAuthClient>,
-    discovery_service_account: String,
     audit: AuditConfig,
 }
 
@@ -78,7 +74,6 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let auth_service = self.auth_service.clone();
-        let discovery_service_account = self.discovery_service_account.clone();
         let audit = self.audit;
 
         Box::pin(async move {
@@ -92,6 +87,21 @@ where
             let token = match extract_bearer_token(&req) {
                 Some(t) => t.to_string(),
                 None => {
+                    if allows_tokenless_request(path) {
+                        authentication_audit.transfer_to_stream();
+                        let mut req = req;
+                        let identity = CallerIdentity {
+                            actor: "anonymous".to_string(),
+                            caller_principal: "anonymous".to_string(),
+                            parent_request_id: None,
+                        };
+                        if let Some(state) = req.extensions().get::<Arc<crate::flight::audit::RpcAuditState>>() {
+                            state.set_identity(identity.clone());
+                        }
+                        req.extensions_mut().insert(UnauthenticatedAction);
+                        req.extensions_mut().insert(identity);
+                        return inner.call(req).await;
+                    }
                     warn!("Invalid or missing Authorization header");
                     let status = Status::unauthenticated("invalid or missing bearer token");
                     authentication_audit.complete(Some(&status));
@@ -114,14 +124,14 @@ where
                     return Ok(grpc_error_response(status));
                 },
             };
-            let identity = caller_identity(&req, &auth_info.username, &discovery_service_account);
+            let identity = caller_identity(&req, &auth_info.username, "");
             if let Some(state) = req.extensions().get::<Arc<crate::flight::audit::RpcAuditState>>() {
                 state.set_identity(identity.clone());
             }
             authentication_audit.transfer_to_stream();
             let mut authorization_audit = pending_auth_audit(audit, &req, Some(&auth_info.username), started);
 
-            if tenant_id.is_none() && (path != DO_ACTION_PATH || auth_info.username != discovery_service_account) {
+            if tenant_id.is_none() {
                 let status = Status::permission_denied("x-tenant-id header is required");
                 authorization_audit.complete(Some(&status));
                 return Ok(grpc_error_response(status));
@@ -206,6 +216,10 @@ fn is_audited_path(path: &str) -> bool {
     matches!(path, DO_ACTION_PATH | "/arrow.flight.protocol.FlightService/DoGet")
 }
 
+fn allows_tokenless_request(path: &str) -> bool {
+    path == DO_ACTION_PATH
+}
+
 fn extract_bearer_token<B>(req: &http::Request<B>) -> Option<&str> {
     req.headers()
         .get(AUTHORIZATION)?
@@ -275,6 +289,21 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_discovery_does_not_use_forwarded_identity_headers() {
+        let request = http::Request::builder()
+            .header(X_REMOTE_USER, "spoofed-user")
+            .header(X_REQUEST_ID, uuid::Uuid::new_v4().to_string())
+            .body(())
+            .unwrap();
+
+        let identity = caller_identity(&request, "anonymous", "");
+
+        assert_eq!(identity.actor, "anonymous");
+        assert_eq!(identity.caller_principal, "anonymous");
+        assert_eq!(identity.parent_request_id, None);
+    }
+
+    #[test]
     fn trusted_principal_ignores_invalid_parent_request_id() {
         let request = http::Request::builder()
             .header(X_REQUEST_ID, "not-a-uuid")
@@ -294,5 +323,17 @@ mod tests {
         assert!(!is_audited_path("/arrow.flight.protocol.FlightService/GetFlightInfo"));
         assert!(!is_audited_path("/arrow.flight.protocol.FlightService/ListActions"));
         assert!(!is_audited_path("/grpc.health.v1.Health/Check"));
+    }
+
+    #[test]
+    fn only_do_action_can_reach_action_level_authentication_without_a_token() {
+        assert!(allows_tokenless_request(DO_ACTION_PATH));
+        assert!(!allows_tokenless_request("/arrow.flight.protocol.FlightService/DoGet"));
+        assert!(!allows_tokenless_request(
+            "/arrow.flight.protocol.FlightService/GetFlightInfo"
+        ));
+        assert!(!allows_tokenless_request(
+            "/arrow.flight.protocol.FlightService/ListActions"
+        ));
     }
 }
