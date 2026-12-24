@@ -23,6 +23,9 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     - [Summary](#summary)
   - [Building Custom Connector](#building-custom-connector)
     - [`main.rs`](#mainrs)
+    - [`connector.rs`](#connectorrs)
+      - [`FlightConnector`](#flightconnector)
+      - [`DataReader`](#datareader)
   - [Maintaining Custom Connector](#maintaining-custom-connector)
     - [Updating Names](#updating-names)
     - [CI Workflows](#ci-workflows)
@@ -54,6 +57,7 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     ```console
     NAME                         PHASE   AGE
     default-dataconnectservice   Ready   3d22h
+    ```
 
 ## Set variables
 
@@ -91,7 +95,8 @@ export CONNECTOR_IMAGE=data-connect-hub-sample-connector:0.1.0
 
 - Clone DCH repo:
   ```bash
-  git clone git@github.com:opendatahub-io/data-connect-hub.git
+  DCH_GIT_REF=3.7  # Use the DCH release branch matching your cluster.
+  git clone --branch "$DCH_GIT_REF" git@github.com:opendatahub-io/data-connect-hub.git
   ```
 
 - Copy the sample connector from the DCH repo:
@@ -101,21 +106,23 @@ export CONNECTOR_IMAGE=data-connect-hub-sample-connector:0.1.0
   cd sample-connector
   ```
 
-- Run the following to point the DCH dependencies at the git repository since the sample connector's local `path` dependencies only resolve inside a DCH
-  clone:
+- Run the following to point the DCH dependencies at the matching release branch. The sample connector's local `path` dependencies only resolve inside a DCH clone:
   ```bash
+  DCH_GIT_REF="${DCH_GIT_REF:-3.7}"
   sed -i \
     -e 's|name = "custom-connector"|name = "sample-flight-service"|' \
-    -e 's|{ path = "../../libs/commons" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
-    -e 's|{ path = "../../services/flight", default-features = false }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git", default-features = false }|' \
-    -e 's|{ path = "../../libs/fips-utils" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
-    -e 's|{ path = "../../libs/kube-utils" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
-    -e 's|{ path = "../../libs/pg-meta-store" }|{ git = "https://github.com/opendatahub-io/data-connect-hub.git" }|' \
+    -e "s|{ path = \"../../libs/commons\" }|{ git = \"https://github.com/opendatahub-io/data-connect-hub.git\", branch = \"${DCH_GIT_REF}\" }|" \
+    -e "s|{ path = \"../../services/flight\", default-features = false }|{ git = \"https://github.com/opendatahub-io/data-connect-hub.git\", branch = \"${DCH_GIT_REF}\", default-features = false }|" \
+    -e "s|{ path = \"../../libs/fips-utils\" }|{ git = \"https://github.com/opendatahub-io/data-connect-hub.git\", branch = \"${DCH_GIT_REF}\" }|" \
+    -e "s|{ path = \"../../libs/kube-utils\" }|{ git = \"https://github.com/opendatahub-io/data-connect-hub.git\", branch = \"${DCH_GIT_REF}\" }|" \
+    -e "s|{ path = \"../../libs/pg-meta-store\" }|{ git = \"https://github.com/opendatahub-io/data-connect-hub.git\", branch = \"${DCH_GIT_REF}\" }|" \
     Cargo.toml
   ```
 
   **Notes:**
   - Updating `custom-connector` to `sample-flight-service` is deliberate so you can recall to update to a suitable name.
+  - Use the DCH release branch matching your cluster (for example, `3.7`). If your release has a Git tag, prefer a tag and use `tag = "<tag>"` instead of `branch = "${DCH_GIT_REF}"` in each dependency. `git clone --branch` accepts either a branch or tag.
+  - Run `cargo build` once to generate a lockfile for the pinned DCH source, commit `Cargo.lock`, and use `cargo build --locked` for subsequent builds.
   - `default-features = false` in flight service turns **off** all built-in
   connectors (postgres, sqlite, s3, milvus, elasticsearch, neo4j,
   uri, etc ...), so the binary contains only the sample connector.
@@ -172,7 +179,7 @@ export CONNECTOR_IMAGE=data-connect-hub-sample-connector:0.1.0
     -e 's|^COPY libs/ ./libs/$|COPY src/ ./src/|' \
     -e '/^COPY connectors\//d' \
     -e '/^COPY services\//d' \
-    -e 's|cargo build --release -p flight-service|cargo build --release|' \
+    -e 's|cargo build --release -p flight-service|cargo build --release --locked|' \
     -e 's|flight-service|sample-flight-service|g' \
     -e 's|Flight Service (gRPC/Arrow Flight)|custom connector Flight service|' \
     Containerfile
@@ -654,7 +661,7 @@ The following code is similar to that in [Getting Started Guide](https://github.
   **Notes:**
   - The sample connector has sample code for `logging` and `audit`.
   
-  To build a real connector, refer to [Custom Connector Guide](#custom-connector-guide) for guidance. During connector development, you will refer back to this section to build, deploy, test.
+  To build a real connector, refer to [Building Custom Connector](#building-custom-connector) for guidance. During connector development, you will refer back to this section to build, deploy, test.
 
 ### Connector Log
   Examine sample connector log:
@@ -695,10 +702,8 @@ You should see similar to:
   - Once a custom connection type is created, it won't be automatically updated or deleted by the DCH controller.
 
 
-## Building Custom Connector
-A connector has two main source files:
-- `src/connector.rs` implements DCH's `FlightConnector` and `DataReader` interfaces, allowing the data source to plug into DCH's Flight SQL service. The service exposes the standard Apache Arrow Flight SQL API, including `CommandStatementQuery` for SQL queries and `CommandGetTables` for table discovery.
-- `src/main.rs` creates the service, configures shared infrastructure, and registers the connector.
+## Building Custom Connector [WIP]
+A connector has two main source files `main.rs` and `connector.rs`:
 
 ### `main.rs`
 `main.rs` responsibilities (with relevant code annotations) are as follows. As a connector developer, this is just for your information:
@@ -714,6 +719,60 @@ As a connector developer, there are only few instances when you need to touch `m
 1. Registering your connector - by swapping out `SampleConnector`.
 2. Renaming so traces/logs identify your service - by updating `init_tracing_json("custom-connector", ...)`.
 3. Porting upstream sample updates — when `samples/custom-connector/src/main.rs` changes, mirror it.
+
+### `connector.rs`
+`connector.rs` implements DCH's `FlightConnector` and `DataReader` interfaces, allowing the data source to plug into DCH's Flight SQL service. These interfaces are described below:
+#### `FlightConnector`
+The responsibilities for `FlightConnector` are:
+1. Providing identity in simple self-explained functions `provider`, `description`, `supported_formats`.
+2. Returning a reader for actual data access in `get_reader`.
+   - Inputs:
+     - `data_connection`: This contains connection information such as connection id, tenant_id, data connection type id, format, credentials_ref.
+     - `credentials_resolver`: As shown in the sample connector, this is used to fetch credentials such as `URI/CA_CERT` for Postgres, `KEY_URI` for Sqlite - from the secret behind `credentials_ref`. These credentials then can be used for connections for example with `sqlx::postgres::PgConnectionOptions` for Postgres, with `sqlx::SqlitePool` for Sqlite.
+   - Outputs:
+     - A struct implements `DataReader` (described below). The struct should contain a connection client such as `PgPool` for Postgres, `SqlitePool` for Sqlite - built from the inputs.
+
+#### `DataReader`
+`DataReader` is the per-connection data-access part. It holds the established client/pool and does the actual query work. Its methods are:
+1. `provider`: returns the connection type provider name (used in tracing/logging).
+     - Input: `self`
+     - Output: `String` - the connection type provider name
+2. `schema`: given a query string, this function describes the query without executing the query. It prepares/plans the query against the source and return the query text plus its Arrow `Schema` (columns and types). This function is called by Flight SQL command `CommandStatementQuery`.
+    - Input:
+      - `self`
+      - `query: &str`: This can be different for different connectors. For example, SQL for Postres and Sqlite, S3 object key for S3, request spec (URL + options) for uri, JSON request spec for Milvus and Elasticsearch, Cypher for neo4j. 
+    - Output:
+      - `Arc<Query>`: `Query` contains the input `query`, and `arrow::datatypes::Schema` which is basically an ordered list of data field with name and data type. How to obtain the fields can also be different for different connectors:
+        - Postgres, sqlite: from a prepared statement of the query.
+        - s3: Depending if the file format is Json, Csv, JsonLines, Parquet, fetch footer only, sample data, or entire object, and returns one set of fields out of any of the four formats.
+        - uri: fetches the entire repsonse. Depending if the file format is Json, Csv, JsonLines, Parquet, returns one set of fields out of any of the four formats.
+3. `read_tabular`:
+4. `can_read_binary`: given a path, returns whether a binary read of the path is allowed. Implement this function only if the data source supports reading binary. 
+    - Input: `self`, `query: Arc<BinaryQuery>`. 
+    - Output: `Ok(())` if can read binary at `query.path`, else `ConnectionError`. 
+    - The function simply checks whether a binary read of `query.path` is allowed (e.g., S3/URI validate the path/size before the actual download). Example:
+       - Uri: `reqwest::Client.request(reqwest::Method::HEAD, &query.path)` 
+5. `read_binary`: [TODO] given a path, returns a stream of data pointed to by the path. Implement this function only if the data source supports reading binary. 
+   - Input: `self`, `query: Arc<BinaryQuery>`
+   - Output: `QueryOutput` (defined in `libs/commons/src/api/connector.rs`) which is a boxed stream of batches of `arrow::record_batch::RecordBatch`.
+   - Stream raw bytes of a file/object as single-column Binary RecordBatches (used by the REST GET .../binary download route)
+6. `check_connection`: Checks liveness/readiness probe for a data source. This function used by connection readiness audits.
+   - Input: `self`.
+   - Output: `Ok(())` if successful, else `ConnectionError`.
+   - Check by making calls to check data source. Examples:
+      - Sqlite: `sqlx::query("SELECT 1")`
+      - Uri: `reqwest::Client.request(reqwest::Method::HEAD, "")`
+  
+7. `list_tables`: [TODO] Optional. This function is called by the Arrow Flight SQL `CommandGetTables` RPC.
+     - Input:
+       - `self`
+       - `table_name_filter: Option<&str>`: the Flight SQL CommandGetTables. table_name_filter_pattern — an optional SQL LIKE-style pattern (% = any run of chars, _ = one char) that narrows which tables are returned. None means list everything.
+       - `include_schema: bool`. If `include_schema: true`, each `TableInfo` carries a `table_schema` - the table's column layout. In postgres, list_tables obtains it by preparing SELECT * FROM <table> LIMIT 0 and reusing the same pg_type_to_arrow mapping that schema().
+  
+    - Output: `Vector<TableInfo>` containing catalog/schema/table name/type. If not implmement, empty vec is returned.
+    - x
+
+   
 
 ## Maintaining Custom Connector
 
@@ -744,6 +803,17 @@ then it's easiest if you follow this sequence:
 1. Delete the connection type by UUID (GET /connection-types → DELETE /connection-types/{id}) — by ID only, no delete-by-name.
 1. Re-add the entry to the CR with new names.
 
+### Upgrading the Connector Image
+DCH stores the connector list your image advertises when the flight service is first registered. It does not refresh that list while the entry exists: a later registration is treated as already registered. If an upgraded image changes its advertised connectors, the stored registration keeps the old list. Connection types for newly advertised connectors can remain `not ready`, and types for removed connectors can remain ready.
+
+To refresh the stored list, use the same remove-and-re-add approach:
+1. Remove the entry from the CR.
+1. Wait for the controller to finish removing it before re-adding it. For example, verify that the entry's Deployment is gone or check the controller log for `Custom connector: unregistered flight service`. If you remove and re-add the entry before the controller processes the removal, the existing registration may remain.
+1. If the provider or connection type name also changed, delete each **connection** referencing the old type, then delete the connection type by UUID as described in [Updating Names](#updating-names).
+1. Re-add the entry. The new registration probes the upgraded image and stores its advertised connector list.
+
+If only the image changed and the names stayed the same, deleting connections and the connection type is unnecessary; remove, wait for removal, and re-add the entry.
+
 ### CI Workflows
 There are several useful CI workflows on DCH repo that you should consider to copy and adapt if you were to have your custom connectors in a repo. The number of CI workflows on DCH repo increases overtime so make sure to review:
 - Build/lint/unit test (from `build-and-test.yml`).
@@ -764,7 +834,7 @@ You should regularly check for changes in upstream DCH, update your custom conne
            always diff the freshly derived version against yours — if
            upstream added lines the sed does not transform (e.g. a new
            COPY config/... line), the sed list itself needs extending.
-- `Cargo.lock`: copy again when upstream changes.
+- `Cargo.lock`: after changing the DCH release ref or dependencies, regenerate it with `cargo build`, review the resolved revisions, and commit the updated lockfile.
 
 You should version-tag custom images, for example according to DCH repo branches such as `3.7`, `3.8`, `main`.
 
