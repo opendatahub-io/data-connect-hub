@@ -48,6 +48,7 @@ const (
 
 var (
 	ErrConflict           = errors.New("resource already exists")
+	ErrConnectorConflict  = errors.New("connector name already registered")
 	ErrServiceUnavailable = errors.New("rest service unavailable")
 	ErrNotFound           = errors.New("resource not found")
 )
@@ -418,10 +419,10 @@ func (c *httpConnectionTypeClient) RegisterFlightService(ctx context.Context, te
 		return ErrConflict
 	}
 
-	// connectors_already_exists means the flight service (or one with the
-	// same connectors) is already registered — treat as idempotent success.
+	// connectors_already_exists is a connector-name collision, not proof that
+	// this flight service registration already exists.
 	if resp.StatusCode == http.StatusBadRequest && bytes.Contains(respBody, []byte("connectors_already_exists")) {
-		return ErrConflict
+		return fmt.Errorf("%w: %s", ErrConnectorConflict, strings.TrimSpace(string(respBody)))
 	}
 
 	if resp.StatusCode >= 500 {

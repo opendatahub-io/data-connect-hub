@@ -171,6 +171,25 @@ func TestCreateConnectionTypeConflict(t *testing.T) {
 	assert.ErrorIs(t, err, ErrConflict)
 }
 
+func TestRegisterFlightServiceConnectorConflict(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/api/v1alpha1/data/flights", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":"connectors_already_exists","message":"connector is claimed"}`))
+	}))
+	defer server.Close()
+
+	client := NewHTTPFlightServiceClient(func() (string, error) { return server.URL, nil })
+	err := client.RegisterFlightService(context.Background(), "test-ns", FlightServiceRegistration{
+		Name:        "custom-flight",
+		Namespace:   "test-ns",
+		ExternalURL: "https://dch-custom-flight.test-ns.svc:8443",
+		InternalURL: "https://dch-custom-flight.test-ns.svc:8443",
+	})
+	assert.ErrorIs(t, err, ErrConnectorConflict)
+}
+
 func TestServiceUnavailable(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)

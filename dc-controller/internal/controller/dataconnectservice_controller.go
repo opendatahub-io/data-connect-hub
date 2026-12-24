@@ -821,10 +821,6 @@ func (r *DataConnectServiceReconciler) registerFlightService(ctx context.Context
 	}
 
 	if err := r.FlightServiceClient.RegisterFlightService(ctx, cr.Namespace, fs); err != nil {
-		if errors.Is(err, ErrConflict) {
-			log.V(1).Info("flight service already registered", "name", flightName)
-			return nil
-		}
 		if errors.Is(err, ErrServiceUnavailable) {
 			log.Info("REST service unavailable for flight registration, requeuing", "name", flightName)
 			return err

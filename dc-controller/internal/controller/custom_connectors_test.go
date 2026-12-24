@@ -652,17 +652,38 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			Expect(mock.registered(crName+"-flight")).NotTo(BeNil(), "expected the default flight service to be registered too")
 		})
 
-		It("should tolerate an already-registered custom connector flight service", func() {
+		It("should report a connector registration conflict as degraded", func() {
 			mock := &mockFlightServiceClient{
 				registerFn: func(_ context.Context, _ string, fs FlightServiceRegistration) error {
 					if fs.Name == instanceName {
-						return ErrConflict
+						return ErrConnectorConflict
 					}
 					return nil
 				},
 			}
 
-			reconcileUntilReady(newReconciler(mock))
+			req := reconcile.Request{NamespacedName: crKey}
+			for range 10 {
+				_, err := newReconciler(mock).Reconcile(ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				simulateDeploymentReady(np + nameRestService)
+				simulateDeploymentReady(np + crName + "-flight")
+				simulateDeploymentReady(np + instanceName)
+			}
+
+			cr := &dchv1alpha1.DataConnectService{}
+			Expect(k8sClient.Get(ctx, crKey, cr)).To(Succeed())
+			Expect(cr.Status.Phase).To(Equal(conditionTypeReady))
+			ready := meta.FindStatusCondition(cr.Status.Conditions, conditionTypeReady)
+			Expect(ready).NotTo(BeNil())
+			Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+			degraded := meta.FindStatusCondition(cr.Status.Conditions, conditionTypeDegraded)
+			Expect(degraded).NotTo(BeNil())
+			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+			Expect(degraded.Reason).To(Equal("FlightRegistrationError"))
+			Expect(degraded.Message).To(ContainSubstring(instanceName))
+			Expect(mock.registered(crName + "-flight")).NotTo(BeNil())
+			Expect(mock.registered(instanceName)).To(BeNil())
 		})
 
 		It("should register built-in services and stay degraded while the custom connector deployment is not ready", func() {

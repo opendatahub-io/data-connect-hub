@@ -642,11 +642,10 @@ func (r *DataConnectServiceReconciler) setCustomConnectorDegradedCondition(cr *d
 // collected and returned as one joined error, so the caller can degrade the
 // instance after every ready entry was attempted. Only entries whose resources
 // and routes reconciled successfully are assessed and registered, so a failed
-// entry cannot block another entry. A conflict is treated as idempotent
-// success: the registration (name, namespace) pair is deterministic, so a
-// stale row from a previous incarnation of the same entry points at the same
-// URL. Removing an entry unregisters its flight service by name; see
-// deleteRemovedCustomConnectors.
+// entry cannot block another entry. The REST endpoint treats an exact existing
+// registration as idempotent; any remaining conflict indicates a registration
+// failure, such as another Flight service claiming the connector name. Removing
+// an entry unregisters its flight service by name; see deleteRemovedCustomConnectors.
 func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.Context, cr *dchv1alpha1.DataConnectService, ready map[string]bool) error {
 	if r.FlightServiceClient == nil {
 		return nil
@@ -674,11 +673,6 @@ func (r *DataConnectServiceReconciler) registerCustomFlightServices(ctx context.
 		}
 
 		if err := r.FlightServiceClient.RegisterFlightService(ctx, cr.Namespace, fs); err != nil {
-			if errors.Is(err, ErrConflict) {
-				log.Info("Custom connector: flight service already registered",
-					"entry", entry.Name, "instance", instanceName, "provider", customConnectorRoutingKey(entry))
-				continue
-			}
 			log.Error(err, "Custom connector: failed to register flight service",
 				"entry", entry.Name, "instance", instanceName, "provider", customConnectorRoutingKey(entry))
 			regErrs = append(regErrs, fmt.Errorf("registering custom connector flight service %s: %w", instanceName, err))

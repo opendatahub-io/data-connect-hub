@@ -421,6 +421,26 @@ pub async fn create_flight_service(
         return Err(ValidationError::InvalidFlightServiceUrl(message).into());
     }
 
+    let flight_services = service.meta_store.get_all_flight_services().await?;
+    if let Some(existing) = flight_services
+        .items
+        .iter()
+        .find(|existing| existing.resource.name == flight.name && existing.resource.namespace == flight.namespace)
+    {
+        if existing.resource.internal_url == flight.internal_url
+            && existing.resource.external_url == flight.external_url
+        {
+            api_service.admit_flight_client(flight.internal_url.as_str()).await;
+            audit_data_connection_types(api_service).await?;
+            return Ok(HttpResponse::Created().json(existing));
+        }
+        return Err(commons::api::errors::MetaStoreError::Conflict(format!(
+            "flight service '{}' already exists in namespace '{}' with a different URL",
+            flight.name, flight.namespace
+        ))
+        .into());
+    }
+
     let connectors = service
         .flight_client(&flight.internal_url)
         .await
@@ -428,8 +448,6 @@ pub async fn create_flight_service(
         .await?;
 
     let connectors_names = connectors.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-
-    let flight_services = service.meta_store.get_all_flight_services().await?;
 
     let existent_connectors = flight_services
         .items
@@ -454,7 +472,26 @@ pub async fn create_flight_service(
         .collect();
     flight.supported_connectors = connectors.into_iter().map(|c| c.name).collect();
 
-    let res = api_service.meta_store.create_flight_service(&flight).await?;
+    let res = match api_service.meta_store.create_flight_service(&flight).await {
+        Ok(resource) => resource,
+        Err(error @ commons::api::errors::MetaStoreError::Conflict(_)) => {
+            // Another registration request may have inserted this same
+            // service after the initial list. Treat only that exact retry as
+            // idempotent; connector-name and identity conflicts remain errors.
+            let current = api_service.meta_store.get_all_flight_services().await?;
+            if let Some(existing) = current.items.into_iter().find(|existing| {
+                existing.resource.name == flight.name
+                    && existing.resource.namespace == flight.namespace
+                    && existing.resource.internal_url == flight.internal_url
+                    && existing.resource.external_url == flight.external_url
+            }) {
+                existing
+            } else {
+                return Err(error.into());
+            }
+        },
+        Err(error) => return Err(error.into()),
+    };
 
     // A service is live at this URL now: clear any eviction tombstone left
     // by an earlier removal so the client is cached again.
@@ -757,8 +794,8 @@ mod tests {
                 resource: commons::api::flight_discovery::FlightService {
                     name: "flight-2".to_string(),
                     namespace: "test-tenant".to_string(),
-                    external_url: "http://flight:50051".to_string(),
-                    internal_url: "http://flight:50051".to_string(),
+                    external_url: "https://dch-flight-2.test-tenant.svc:8443".to_string(),
+                    internal_url: "https://dch-flight-2.test-tenant.svc:8443".to_string(),
                     supported_connectors: vec![],
                     connector_capabilities: Default::default(),
                     status: Default::default(),
@@ -2444,6 +2481,58 @@ mod tests {
         assert_eq!(resp.status(), 403);
         let body: serde_json::Value = test::read_body_json(resp).await;
         assert_eq!(body["code"], "forbidden");
+    }
+
+    #[actix_web::test]
+    async fn test_create_flight_service_is_idempotent_for_same_name_namespace_and_url() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::post()
+            .uri(&discovery_path("/flights"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({
+                "name": "flight-2",
+                "namespace": "test-tenant",
+                "external_url": "https://dch-flight-2.test-tenant.svc:8443",
+                "internal_url": "https://dch-flight-2.test-tenant.svc:8443",
+                "status": { "ready": true }
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 201);
+    }
+
+    #[actix_web::test]
+    async fn test_create_flight_service_rejects_existing_name_with_different_url() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::post()
+            .uri(&discovery_path("/flights"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({
+                "name": "flight-2",
+                "namespace": "test-tenant",
+                "external_url": "https://dch-flight-2.test-tenant.svc:9443",
+                "internal_url": "https://dch-flight-2.test-tenant.svc:9443",
+                "status": { "ready": true }
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 409);
     }
 
     #[actix_web::test]
