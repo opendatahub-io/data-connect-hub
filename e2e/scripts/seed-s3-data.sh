@@ -208,6 +208,13 @@ EOF
           aws ${AWS_TLS_ARGS} ${AWS_ENDPOINT_ARGS} s3api delete-object --bucket '${BUCKET}' --key '${BINARY_KEY}' >/dev/null 2>&1 || true
           aws ${AWS_TLS_ARGS} ${AWS_ENDPOINT_ARGS} s3api put-object --bucket '${BUCKET}' --key '${BINARY_KEY}' --body /tmp/dch-e2e-binary.bin
 EOF
+    if [[ "${DCH_S3_SEED_STREAM:-false}" == "true" ]]; then
+        cat <<EOF
+
+          dd if=/dev/zero of=/tmp/dch-e2e-stream.bin bs=1048576 count=64
+          aws ${AWS_TLS_ARGS} ${AWS_ENDPOINT_ARGS} s3api put-object --bucket '${BUCKET}' --key 'datasets/dch-e2e-stream.bin' --body /tmp/dch-e2e-stream.bin
+EOF
+    fi
 
     if [[ -n "$CA_CERT" ]]; then
         cat <<EOF

@@ -19,8 +19,7 @@ use arrow_flight::{
 };
 use commons::api::connection_types::DataConnectionTypeResource;
 use commons::api::connections::{CredentialsRef, DataConnectionResource};
-use commons::api::connector::BinaryQuery;
-use commons::api::connector::{CredentialsResolver, FlightConnector, QueryOptions};
+use commons::api::connector::{BinaryQuery, CredentialsResolver, FlightConnector, OutputStream, QueryOptions};
 use commons::api::errors::ConnectorError;
 use commons::api::storage::MetaStoreReader;
 use commons::api::storage::{FlightDiscoveryStore, MetaStore, SecretStore};
@@ -29,8 +28,7 @@ use prost::Message;
 use prost::bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tonic::{Request, Response, Status};
 use tracing::{debug, info};
 
@@ -64,6 +62,15 @@ fn grpc_status_label(status: &Status) -> &'static str {
         tonic::Code::DataLoss => "DataLoss",
         tonic::Code::Unauthenticated => "Unauthenticated",
     }
+}
+
+enum ConnectorOutput {
+    Statement(Arc<Schema>, OutputStream),
+    Binary(OutputStream),
+}
+
+fn binary_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![Field::new("data", DataType::Binary, false)]))
 }
 
 pub struct DataIngestionService {
@@ -426,30 +433,12 @@ impl DataIngestionService {
             .await
             .map_err(map_connector_error)?;
 
-        let flight_stream = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .build(stream.map_err(|e| FlightError::ExternalError(Box::new(e))))
-            .map_err(|e| match e {
-                FlightError::ExternalError(inner) => match inner.downcast::<ConnectorError>() {
-                    Ok(ce) => map_connector_error(*ce),
-                    Err(other) => {
-                        tracing::error!(error = %other, "unexpected error during streaming");
-                        Status::internal("data source read failed")
-                    },
-                },
-                other => {
-                    tracing::error!(error = %other, "failed to encode flight data");
-                    Status::internal("failed to encode statement response")
-                },
-            });
-
-        Ok(Response::new(Box::pin(TracedStream::new_audited(
-            OPERATION_STATEMENT,
-            flight_stream,
-            self.audit,
+        Ok(self.connector_response(
+            ConnectorOutput::Statement(schema, stream),
+            self.connectors_registry.read_timeout(&connector.provider()),
             context,
             started,
-        )) as <Self as FlightService>::DoGetStream))
+        ))
     }
 
     #[tracing::instrument(skip_all)]
@@ -490,10 +479,8 @@ impl DataIngestionService {
         let ticket = Ticket::new(any.encode_to_vec());
         let endpoint = FlightEndpoint::new().with_ticket(ticket);
 
-        let schema = Arc::new(Schema::new(vec![Field::new("data", DataType::Binary, false)]));
-
         let flight_info = FlightInfo::new()
-            .try_with_schema(&schema)
+            .try_with_schema(&binary_schema())
             .map_err(|e| {
                 tracing::error!(error = %e, "failed to encode schema");
                 Status::internal("failed to encode schema")
@@ -543,8 +530,25 @@ impl DataIngestionService {
             .await
             .map_err(map_connector_error)?;
 
-        let schema = Arc::new(Schema::new(vec![Field::new("data", DataType::Binary, false)]));
+        Ok(self.connector_response(
+            ConnectorOutput::Binary(stream),
+            self.connectors_registry.read_timeout(&connector.provider()),
+            context,
+            started,
+        ))
+    }
 
+    fn connector_response(
+        &self,
+        output: ConnectorOutput,
+        read_timeout: Duration,
+        context: AuditContext,
+        started: Instant,
+    ) -> Response<<Self as FlightService>::DoGetStream> {
+        let (operation, schema, stream) = match output {
+            ConnectorOutput::Statement(schema, stream) => (OPERATION_STATEMENT, schema, stream),
+            ConnectorOutput::Binary(stream) => (OPERATION_BINARY, binary_schema(), stream),
+        };
         let flight_stream = FlightDataEncoderBuilder::new()
             .with_schema(schema)
             .build(stream.map_err(|e| FlightError::ExternalError(Box::new(e))))
@@ -562,13 +566,11 @@ impl DataIngestionService {
                 },
             });
 
-        Ok(Response::new(Box::pin(TracedStream::new_audited(
-            OPERATION_BINARY,
-            flight_stream,
-            self.audit,
-            context,
-            started,
-        )) as <Self as FlightService>::DoGetStream))
+        // A batch can span several Flight messages. Measure downstream
+        // progress after encoding so each message renews the idle timeout.
+        let stream = TracedStream::new_audited(operation, flight_stream, self.audit, context, started)
+            .with_idle_timeout(read_timeout);
+        Response::new(Box::pin(stream))
     }
 }
 

@@ -33,7 +33,7 @@ import os
 import subprocess
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypeVar
@@ -143,26 +143,76 @@ def metrics_from_pod(service_namespace: str) -> Callable[[str], str] | None:
         text=True,
         timeout=10,
     )
-    subprocess.run(
+    # Later sessions reuse the pod, e.g. run-stream-idle-test.sh after the main
+    # suite, so it outlives a single session. activeDeadlineSeconds still bounds
+    # its lifetime on a long-lived cluster; an expired pod is replaced below.
+    scraper_label = "app.kubernetes.io/managed-by=dch-e2e-metrics"
+    existing = subprocess.run(
         [
             "kubectl",
-            "run",
+            "get",
+            "pod",
             scraper_pod,
             "--namespace",
             scraper_namespace,
-            "--image=curlimages/curl:latest",
-            "--restart=Never",
-            "--command",
-            "--",
-            "sh",
-            "-c",
-            "sleep 3600",
+            "--ignore-not-found",
+            "--output=json",
         ],
-        check=False,
+        check=True,
         capture_output=True,
         text=True,
         timeout=10,
     )
+    reusable = False
+    if existing.stdout.strip():
+        pod = json.loads(existing.stdout)
+        label_key, label_value = scraper_label.split("=")
+        if pod["metadata"].get("labels", {}).get(label_key) != label_value:
+            pytest.fail(
+                f"pod {scraper_namespace}/{scraper_pod} exists but lacks the {scraper_label} label; "
+                "delete it manually if it is a leftover scraper"
+            )
+        reusable = pod["status"].get("phase") == "Running"
+        if not reusable:
+            subprocess.run(
+                [
+                    "kubectl",
+                    "delete",
+                    "pod",
+                    scraper_pod,
+                    "--namespace",
+                    scraper_namespace,
+                    "--now",
+                    "--wait=true",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+    if not reusable:
+        subprocess.run(
+            [
+                "kubectl",
+                "run",
+                scraper_pod,
+                "--namespace",
+                scraper_namespace,
+                "--image=curlimages/curl:latest",
+                "--restart=Never",
+                f"--labels={scraper_label}",
+                '--overrides={"spec": {"activeDeadlineSeconds": 10800}}',
+                "--command",
+                "--",
+                "sh",
+                "-c",
+                "while true; do sleep 3600; done",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
     subprocess.run(
         [
             "kubectl",
@@ -885,7 +935,9 @@ def flight_client_factory(
 
     _, flight_url = _build_urls(gateway_endpoint)
 
-    def _factory(connection_id: str) -> tuple[flight.FlightClient, flight.FlightCallOptions]:
+    def _factory(
+        connection_id: str, timeout: float | None = None
+    ) -> tuple[flight.FlightClient, flight.FlightCallOptions]:
         kwargs: dict = {}
         if insecure:
             kwargs["disable_server_verification"] = True
@@ -902,7 +954,7 @@ def flight_client_factory(
             (b"x-tenant-id", tenant_id.encode()),
             (b"authorization", f"Bearer {auth_token}".encode()),
         ]
-        opts = flight.FlightCallOptions(headers=headers)
+        opts = flight.FlightCallOptions(headers=headers, timeout=timeout)
         return client, opts
 
     return _factory
@@ -1129,6 +1181,22 @@ def neo4j_flight_connection(
     The K8s secret is prepared by run-e2e.sh. Neo4j data must already exist.
     Returns the connection ID. Cleans up REST resources after the module.
     """
+    with _neo4j_connection(neo4j_secret, rest_client) as connection:
+        yield connection
+
+
+@pytest.fixture(scope="module")
+def neo4j_observer_connection(
+    neo4j_secret: str | None,
+    rest_client: DataConnectClient,
+) -> str:
+    """A second Neo4j connection, so its queries use a separate Flight connection pool."""
+    with _neo4j_connection(neo4j_secret, rest_client) as connection:
+        yield connection
+
+
+@contextlib.contextmanager
+def _neo4j_connection(neo4j_secret: str | None, rest_client: DataConnectClient) -> Iterator[str]:
     if not neo4j_secret:
         pytest.skip("DCH_NEO4J_SECRET not set (set DCH_NEO4J_URI in env file)")
 

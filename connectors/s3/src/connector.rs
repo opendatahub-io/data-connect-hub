@@ -14,7 +14,7 @@ use format_readers::FileFormat;
 use futures::TryStreamExt;
 use moka::future::Cache;
 
-use crate::client::{S3Client, S3ClientConfig};
+use crate::client::{S3Client, S3ClientConfig, region_from_endpoint};
 use crate::reader::S3AsyncFileReader;
 use crate::signing::Credentials;
 
@@ -48,11 +48,15 @@ impl S3Connector {
     }
 }
 
+/// An explicit region wins; otherwise an AWS endpoint names its own region,
+/// and signing for any other region is refused.
 fn resolve_region(credentials: &HashMap<String, String>) -> String {
-    if let Some(region) = credentials.get(KEY_REGION).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+    if let Some(region) = optional(credentials, KEY_REGION) {
         return region.to_string();
     }
-    "us-east-1".to_string()
+    optional(credentials, KEY_ENDPOINT)
+        .and_then(region_from_endpoint)
+        .unwrap_or_else(|| "us-east-1".to_string())
 }
 
 fn required<'a>(credentials: &'a HashMap<String, String>, key: &str) -> Result<&'a String, ConnectorError> {
@@ -530,6 +534,69 @@ mod tests {
         assert_eq!(resolve_region(&creds), "us-east-1");
     }
 
+    #[test]
+    fn test_resolve_region_infers_from_aws_endpoint() {
+        for (endpoint, expected) in [
+            ("https://s3.us-east-2.amazonaws.com", "us-east-2"),
+            ("s3.eu-west-1.amazonaws.com", "eu-west-1"),
+            ("https://S3.AP-Southeast-2.AmazonAWS.com/", "ap-southeast-2"),
+            ("https://s3-us-west-2.amazonaws.com", "us-west-2"),
+            ("https://s3.dualstack.eu-central-1.amazonaws.com", "eu-central-1"),
+            ("https://s3-fips.us-gov-west-1.amazonaws.com", "us-gov-west-1"),
+            ("https://s3-fips-us-gov-west-1.amazonaws.com", "us-gov-west-1"),
+            ("https://s3-us-gov-west-1.amazonaws.com", "us-gov-west-1"),
+            ("https://s3-fips.dualstack.us-east-2.amazonaws.com", "us-east-2"),
+            ("https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1"),
+            ("https://s3.eusc-de-east-1.amazonaws.eu", "eusc-de-east-1"),
+            ("https://s3.dualstack.eusc-de-east-1.amazonaws.eu", "eusc-de-east-1"),
+            (
+                "https://bucket.vpce-0a1b2c3d-xyz.s3.us-east-2.vpce.amazonaws.com",
+                "us-east-2",
+            ),
+        ] {
+            let mut creds = make_credentials();
+            creds.insert(KEY_REGION.to_string(), String::new());
+            creds.insert(KEY_ENDPOINT.to_string(), endpoint.to_string());
+            assert_eq!(resolve_region(&creds), expected, "endpoint: {endpoint}");
+        }
+    }
+
+    #[test]
+    fn test_resolve_region_explicit_wins_over_endpoint() {
+        let mut creds = make_credentials();
+        creds.insert(KEY_REGION.to_string(), "eu-west-1".to_string());
+        creds.insert(
+            KEY_ENDPOINT.to_string(),
+            "https://s3.us-east-2.amazonaws.com".to_string(),
+        );
+        assert_eq!(resolve_region(&creds), "eu-west-1");
+    }
+
+    #[test]
+    fn test_resolve_region_non_aws_or_global_endpoint_falls_back() {
+        for endpoint in [
+            "https://s3.amazonaws.com",
+            "https://s3-external-1.amazonaws.com",
+            "http://seaweedfs.dch-tenant.svc:9000",
+            "https://minio.us-east-2.example.com",
+            "https://s3.us-east-2.amazonaws.com.evil.example",
+            "https://minio-0a1b2c3d4e5f6789.elb.us-east-2.amazonaws.com",
+            "https://vpce-0a1b2c3d-xyz.vpce-svc-0123456789abcdef.us-east-2.vpce.amazonaws.com",
+            "https://dualstack.minio.elb.us-east-2.amazonaws.com",
+            "https://ec2-1-2-3-4.us-east-2.compute.amazonaws.com",
+            "https://minio.us-east-2.amazonaws.com",
+            "https://minio.eusc-de-east-1.amazonaws.eu",
+            "https://s3.eusc-de-east-1.amazonaws.eu.evil.example",
+            "not a url",
+            "  ",
+        ] {
+            let mut creds = make_credentials();
+            creds.remove(KEY_REGION);
+            creds.insert(KEY_ENDPOINT.to_string(), endpoint.to_string());
+            assert_eq!(resolve_region(&creds), "us-east-1", "endpoint: {endpoint}");
+        }
+    }
+
     #[tokio::test]
     async fn test_s3_reader_detect_format() {
         let reader = reader_with(HashMap::new()).await;
@@ -864,6 +931,14 @@ mod tests {
             connection_error_message(reader.check_connection().await),
             "the request signature does not match, check the secret access key (SignatureDoesNotMatch)"
         );
+    }
+
+    #[tokio::test]
+    async fn test_check_connection_wrong_region_is_a_config_error() {
+        let reader = failing_reader("400 Bad Request", Some(s3_error_body("AuthorizationHeaderMalformed"))).await;
+        let error = reader.check_connection().await.unwrap_err();
+        assert!(matches!(error, ConnectorError::ConfigError(_)), "{error:?}");
+        assert!(error.message().contains("AWS_DEFAULT_REGION"), "{}", error.message());
     }
 
     #[tokio::test]
