@@ -8,6 +8,7 @@ use tracing::{error, info};
 
 const FLIGHT_REQUESTS_TOTAL: &str = "dch_flight_requests_total";
 const FLIGHT_REQUEST_DURATION_SECONDS: &str = "dch_flight_request_duration_seconds";
+const FLIGHT_STREAM_IDLE_TIMEOUTS_TOTAL: &str = "dch_flight_stream_idle_timeouts_total";
 const FLIGHT_REQUESTS_ACTIVE: &str = "dch_flight_requests_active";
 const REQUEST_DURATION_BUCKETS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 
@@ -41,6 +42,11 @@ pub fn install_prometheus_recorder() -> anyhow::Result<()> {
             Unit::Seconds,
             "Flight request handler duration in seconds by method/operation/status. For streaming RPCs, this measures setup time before stream consumption."
         );
+        describe_counter!(
+            FLIGHT_STREAM_IDLE_TIMEOUTS_TOTAL,
+            Unit::Count,
+            "Number of Flight streams closed after waiting too long for downstream demand"
+        );
         describe_gauge!(
             FLIGHT_REQUESTS_ACTIVE,
             Unit::Count,
@@ -71,6 +77,12 @@ pub fn observe_rpc(method: &'static str, operation: &'static str, status: &'stat
         "status" => status
     )
     .record(duration.as_secs_f64());
+}
+
+pub(crate) fn observe_stream_idle_timeout(operation: &'static str) {
+    if PROMETHEUS_HANDLE.get().is_some() {
+        counter!(FLIGHT_STREAM_IDLE_TIMEOUTS_TOTAL, "operation" => operation).increment(1);
+    }
 }
 
 pub struct InFlightGuard {
@@ -141,11 +153,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duration_metric_uses_histogram_buckets() {
+    fn flight_metrics_include_duration_buckets_and_stream_timeouts() {
         install_prometheus_recorder().unwrap();
         observe_rpc("test", "test", "OK", Duration::from_secs(1));
+        observe_stream_idle_timeout("test");
 
         let body = render_prometheus().unwrap();
+        assert!(body.contains(&format!(r#"{FLIGHT_STREAM_IDLE_TIMEOUTS_TOTAL}{{operation="test"}} 1"#)));
         assert!(body.contains(&format!("# TYPE {FLIGHT_REQUEST_DURATION_SECONDS} histogram")));
         assert!(body.contains(&format!("{FLIGHT_REQUEST_DURATION_SECONDS}_bucket{{")));
     }

@@ -107,20 +107,14 @@ fn pg_connect_options(
         },
     }
 
-    // Session-level guardrails against runaway queries: statement_timeout bounds
-    // each statement and idle_in_transaction_session_timeout drops connections
-    // whose read transaction stops making progress. Appended last so they win
-    // over any `options` in the URI; 0 disables each timeout.
-    options = options.options([
-        (
-            "statement_timeout",
-            format!("{}ms", config.request_timeout().as_millis()),
-        ),
-        (
-            "idle_in_transaction_session_timeout",
-            format!("{}ms", config.read_timeout().as_millis()),
-        ),
-    ]);
+    // Appended last so it wins over any `options` in the URI; 0 disables it.
+    // Deliberately no idle_in_transaction_session_timeout: PostgreSQL goes idle
+    // once the result tail fits in socket buffers, so it would abort readers
+    // that are still making progress. Flight's idle timeout bounds stalls.
+    options = options.options([(
+        "statement_timeout",
+        format!("{}ms", config.request_timeout().as_millis()),
+    )]);
 
     Ok(options)
 }
@@ -190,7 +184,26 @@ pub struct PgReader {
     pool: PgPool,
 }
 
-impl PgReader {}
+// SQLx pings a returned connection, which drains any pending PostgreSQL rows
+// before freeing the pool slot. Retire a read dropped with rows still in
+// flight instead. After the last row or a server error, nothing is pending.
+struct ReadGuard {
+    connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    reusable: bool,
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        if !self.reusable {
+            self.connection.close_on_drop();
+        }
+    }
+}
+
+fn read_error(reusable: &mut bool, error: sqlx::Error) -> ConnectorError {
+    *reusable = matches!(error, sqlx::Error::Database(_));
+    map_sqlx_error(error)
+}
 
 #[async_trait::async_trait]
 impl DataReader for PgReader {
@@ -227,25 +240,29 @@ impl DataReader for PgReader {
         let batch_size = options.batch_size;
 
         let stream = async_stream::try_stream! {
-            let mut conn = pool.acquire().await.map_err(|e| ConnectorError::ConnectionError(e.to_string()))?;
-            let mut tx = conn.begin().await.map_err(map_sqlx_error)?;
+            let mut guard = ReadGuard {
+                connection: pool.acquire().await.map_err(|e| ConnectorError::ConnectionError(e.to_string()))?,
+                reusable: false,
+            };
+            let mut tx = guard.connection.begin().await.map_err(|e| read_error(&mut guard.reusable, e))?;
             sqlx::query("SET TRANSACTION READ ONLY")
                 .execute(&mut *tx)
                 .await
-                .map_err(map_sqlx_error)?;
+                .map_err(|e| read_error(&mut guard.reusable, e))?;
 
             {
                 let mut rows = sqlx::query(AssertSqlSafe(query)).fetch(&mut *tx);
                 let mut chunk = Vec::with_capacity(batch_size);
 
                 while let Some(row) = rows.next().await {
-                    chunk.push(row.map_err(map_sqlx_error)?);
+                    chunk.push(row.map_err(|e| read_error(&mut guard.reusable, e))?);
 
                     if chunk.len() >= batch_size {
                         yield rows_to_batch(&schema, &chunk)?;
                         chunk.clear();
                     }
                 }
+                guard.reusable = true;
 
                 if !chunk.is_empty() {
                     yield rows_to_batch(&schema, &chunk)?;
@@ -489,7 +506,7 @@ mod tests {
         let options = pg_connect_options(&credentials, &config).expect("options should build");
         let startup_options = options.get_options().expect("timeout options should be set");
         assert!(startup_options.contains("-c statement_timeout=45000ms"));
-        assert!(startup_options.contains("-c idle_in_transaction_session_timeout=15000ms"));
+        assert!(!startup_options.contains("idle_in_transaction_session_timeout"));
     }
 
     #[test]
@@ -505,7 +522,7 @@ mod tests {
         let options = pg_connect_options(&credentials, &ConnectorConfig::default()).expect("options should build");
         let startup_options = options.get_options().expect("timeout options should be set");
         assert!(startup_options.contains("-c statement_timeout=30000ms"));
-        assert!(startup_options.contains("-c idle_in_transaction_session_timeout=30000ms"));
+        assert!(!startup_options.contains("idle_in_transaction_session_timeout"));
     }
 
     #[test]
@@ -526,7 +543,7 @@ mod tests {
         let options = pg_connect_options(&credentials, &config).expect("options should build");
         let startup_options = options.get_options().expect("timeout options should be set");
         assert!(startup_options.contains("-c statement_timeout=0ms"));
-        assert!(startup_options.contains("-c idle_in_transaction_session_timeout=0ms"));
+        assert!(!startup_options.contains("idle_in_transaction_session_timeout"));
     }
 
     #[derive(Debug)]
