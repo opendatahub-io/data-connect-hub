@@ -752,19 +752,7 @@ print(json.dumps({"spec": {"flightService": {"connectors": connectors}}}, separa
         exit 1
     fi
 
-    if [[ -n "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
-        flight_deployment=$(kubectl get service "$DCH_FLIGHT_SERVICE_NAME" \
-            -n "$DCH_SERVICE_NAMESPACE" -o jsonpath='{.metadata.name}' 2>/dev/null) || true
-    else
-        flight_deployment=$(kubectl get service -n "$DCH_SERVICE_NAMESPACE" \
-            -l app.kubernetes.io/name=flight-service \
-            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
-            2>/dev/null | sed -n '1p') || true
-    fi
-    [[ -n "$flight_deployment" ]] || {
-        echo "ERROR: no Flight Service Deployment found in '$DCH_SERVICE_NAMESPACE'" >&2
-        exit 1
-    }
+    flight_deployment="$DCH_FLIGHT_SERVICE_NAME"
     if [[ "$DCH_E2E_ROLLOUT_RECREATE" == "true" ]]; then
         kubectl patch deployment "$flight_deployment" \
             -n "$DCH_SERVICE_NAMESPACE" \
@@ -912,6 +900,7 @@ DCH_AUDIT_ENABLED=${DCH_AUDIT_ENABLED:-true}
 DCH_AUDIT_LOG_QUERIES=${DCH_AUDIT_LOG_QUERIES:-false}
 DCH_REST_SA=${DCH_REST_SA}
 DCH_FLIGHT_SA=${DCH_FLIGHT_SA}
+DCH_FLIGHT_SERVICE_NAME=${DCH_FLIGHT_SERVICE_NAME}
 EOF
 
     [[ "$E2E_GLOBAL_NAMESPACE_ENABLED" == "true" ]] && \
@@ -1011,21 +1000,23 @@ echo "[1/11] Dependencies ready"
 kubectl cluster-info --request-timeout=10s >/dev/null 2>&1 || {
     echo "ERROR: cannot reach Kubernetes cluster" >&2; exit 1
 }
-if [[ -n "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
-    if ! flight_services=$(kubectl get svc "$DCH_FLIGHT_SERVICE_NAME" \
-        -n "$DCH_SERVICE_NAMESPACE" -o name 2>/dev/null); then
-        echo "ERROR: failed to query flight-service '$DCH_FLIGHT_SERVICE_NAME' in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+if [[ -z "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
+    # The controller names Flight resources after the FlightService entry, so
+    # there is no fixed app.kubernetes.io/name label to select on.
+    if ! service_names=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); then
+        echo "ERROR: failed to list services in namespace '$DCH_SERVICE_NAMESPACE'" >&2
         exit 1
     fi
-else
-    if ! flight_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
-        -l app.kubernetes.io/name=flight-service -o name 2>/dev/null); then
-        echo "ERROR: failed to query flight-service in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+    flight_services=$(awk '/-flight$/' <<<"$service_names")
+    if [[ -z "$flight_services" || "$flight_services" == *$'\n'* ]]; then
+        echo "ERROR: could not uniquely identify the Flight service in namespace '$DCH_SERVICE_NAMESPACE'; set DCH_FLIGHT_SERVICE_NAME" >&2
         exit 1
     fi
+    export DCH_FLIGHT_SERVICE_NAME="$flight_services"
 fi
-if [[ -z "$flight_services" ]]; then
-    echo "ERROR: flight-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+if ! kubectl get svc "$DCH_FLIGHT_SERVICE_NAME" -n "$DCH_SERVICE_NAMESPACE" -o name >/dev/null; then
+    echo "ERROR: flight-service '$DCH_FLIGHT_SERVICE_NAME' not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2
     exit 1
 fi
 if ! rest_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
