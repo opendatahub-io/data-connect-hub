@@ -20,21 +20,34 @@ const BEARER_PREFIX: &str = "Bearer ";
 const DATA_STORE_RESOURCE: &str = "data-store";
 const DATA_STORE_VERB: &str = "get";
 
+/// UnauthenticatedAction marks a DoAction that reached dispatch without a
+/// bearer token. `allow_readiness` carries the `allow_unauthenticated_readiness`
+/// auth setting so the handler can admit anonymous readiness probes on custom
+/// connector Flight services without the service itself touching auth config.
 #[derive(Clone, Copy)]
-pub(crate) struct UnauthenticatedAction;
+pub(crate) struct UnauthenticatedAction {
+    pub(crate) allow_readiness: bool,
+}
 
 #[derive(Clone)]
 pub struct AuthLayer {
     auth_service: Arc<KubeAuthClient>,
     trusted_rest_principal: String,
+    allow_unauthenticated_readiness: bool,
     audit: AuditConfig,
 }
 
 impl AuthLayer {
-    pub fn new(auth_service: Arc<KubeAuthClient>, trusted_rest_principal: String, audit: AuditConfig) -> Self {
+    pub fn new(
+        auth_service: Arc<KubeAuthClient>,
+        trusted_rest_principal: String,
+        allow_unauthenticated_readiness: bool,
+        audit: AuditConfig,
+    ) -> Self {
         Self {
             auth_service,
             trusted_rest_principal,
+            allow_unauthenticated_readiness,
             audit,
         }
     }
@@ -48,6 +61,7 @@ impl<S> Layer<S> for AuthLayer {
             inner,
             auth_service: self.auth_service.clone(),
             trusted_rest_principal: self.trusted_rest_principal.clone(),
+            allow_unauthenticated_readiness: self.allow_unauthenticated_readiness,
             audit: self.audit,
         }
     }
@@ -58,6 +72,7 @@ pub struct AuthMiddleware<S> {
     inner: S,
     auth_service: Arc<KubeAuthClient>,
     trusted_rest_principal: String,
+    allow_unauthenticated_readiness: bool,
     audit: AuditConfig,
 }
 
@@ -82,6 +97,7 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let auth_service = self.auth_service.clone();
         let trusted_rest_principal = self.trusted_rest_principal.clone();
+        let allow_unauthenticated_readiness = self.allow_unauthenticated_readiness;
         let audit = self.audit;
 
         Box::pin(async move {
@@ -106,7 +122,9 @@ where
                         if let Some(state) = req.extensions().get::<Arc<crate::flight::audit::RpcAuditState>>() {
                             state.set_identity(identity.clone());
                         }
-                        req.extensions_mut().insert(UnauthenticatedAction);
+                        req.extensions_mut().insert(UnauthenticatedAction {
+                            allow_readiness: allow_unauthenticated_readiness,
+                        });
                         req.extensions_mut().insert(identity);
                         return inner.call(req).await;
                     }

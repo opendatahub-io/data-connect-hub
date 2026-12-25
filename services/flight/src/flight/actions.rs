@@ -75,7 +75,7 @@ impl DataIngestionService {
         let action = request.get_ref().r#type.clone();
         let (resource, audit_action) = action_operation(&action);
         let mut audit = PendingAudit::new(self.audit, context.clone(), resource, audit_action, started);
-        let result = if !unauthenticated_action_allowed(&request, &action, self.allow_unauthenticated_readiness) {
+        let result = if !unauthenticated_action_allowed(&request, &action) {
             Err(Status::unauthenticated("authentication required"))
         } else {
             match action.as_str() {
@@ -274,10 +274,17 @@ impl DataIngestionService {
     }
 }
 
-fn unauthenticated_action_allowed(request: &Request<Action>, action: &str, allow_readiness: bool) -> bool {
-    request.extensions().get::<UnauthenticatedAction>().is_none()
-        || action == ACTION_GET_SUPPORTED_CONNECTORS
-        || (allow_readiness && action == ACTION_CHECK_DATA_CONNECTION)
+fn unauthenticated_action_allowed(request: &Request<Action>, action: &str) -> bool {
+    match request.extensions().get::<UnauthenticatedAction>() {
+        // Authenticated (or auth-disabled) requests dispatch every action.
+        None => true,
+        // Anonymous callers may only run connector discovery, plus readiness
+        // when the Flight service is configured to accept tokenless checks.
+        Some(marker) => {
+            action == ACTION_GET_SUPPORTED_CONNECTORS
+                || (marker.allow_readiness && action == ACTION_CHECK_DATA_CONNECTION)
+        },
+    }
 }
 
 async fn discover_registered_service(
@@ -572,46 +579,38 @@ mod tests {
     #[test]
     fn only_connector_discovery_is_available_without_authentication() {
         let mut request = Request::new(Action::new(ACTION_GET_SUPPORTED_CONNECTORS, ""));
-        request.extensions_mut().insert(UnauthenticatedAction);
+        request
+            .extensions_mut()
+            .insert(UnauthenticatedAction { allow_readiness: false });
         assert!(unauthenticated_action_allowed(
             &request,
-            ACTION_GET_SUPPORTED_CONNECTORS,
-            false
+            ACTION_GET_SUPPORTED_CONNECTORS
         ));
-        assert!(!unauthenticated_action_allowed(
-            &request,
-            ACTION_CHECK_DATA_CONNECTION,
-            false
-        ));
-        assert!(!unauthenticated_action_allowed(
-            &request,
-            ACTION_CHECK_CREDENTIALS,
-            true
-        ));
-        assert!(!unauthenticated_action_allowed(&request, "unknown", true));
+        assert!(!unauthenticated_action_allowed(&request, ACTION_CHECK_DATA_CONNECTION));
+        assert!(!unauthenticated_action_allowed(&request, ACTION_CHECK_CREDENTIALS));
+        assert!(!unauthenticated_action_allowed(&request, "unknown"));
 
         let authenticated_request = Request::new(Action::new(ACTION_CHECK_CREDENTIALS, ""));
         assert!(unauthenticated_action_allowed(
             &authenticated_request,
-            ACTION_CHECK_CREDENTIALS,
-            false
+            ACTION_CHECK_CREDENTIALS
         ));
     }
 
     #[test]
     fn unauthenticated_readiness_is_available_only_when_configured() {
         let mut request = Request::new(Action::new(ACTION_CHECK_DATA_CONNECTION, ""));
-        request.extensions_mut().insert(UnauthenticatedAction);
+        request
+            .extensions_mut()
+            .insert(UnauthenticatedAction { allow_readiness: true });
 
-        assert!(unauthenticated_action_allowed(
-            &request,
-            ACTION_CHECK_DATA_CONNECTION,
-            true
-        ));
-        assert!(!unauthenticated_action_allowed(
-            &request,
-            ACTION_CHECK_DATA_CONNECTION,
-            false
-        ));
+        assert!(unauthenticated_action_allowed(&request, ACTION_CHECK_DATA_CONNECTION));
+        assert!(!unauthenticated_action_allowed(&request, ACTION_CHECK_CREDENTIALS));
+
+        let mut request = Request::new(Action::new(ACTION_CHECK_DATA_CONNECTION, ""));
+        request
+            .extensions_mut()
+            .insert(UnauthenticatedAction { allow_readiness: false });
+        assert!(!unauthenticated_action_allowed(&request, ACTION_CHECK_DATA_CONNECTION));
     }
 }

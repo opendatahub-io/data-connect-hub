@@ -147,7 +147,6 @@ async fn main() -> Result<()> {
             timeout: std::time::Duration::from_secs(5),
             concurrency: 8,
         })
-        .with_unauthenticated_readiness(auth.allow_unauthenticated_readiness)
         .with_audit(audit);
 
     let server_result = start_server(builder, tls_acceptor, &auth, service, addr).await;
