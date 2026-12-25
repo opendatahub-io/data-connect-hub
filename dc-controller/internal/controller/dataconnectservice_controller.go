@@ -740,6 +740,9 @@ func (r *DataConnectServiceReconciler) reconcileManifests(
 	if err := setConfigMapGlobalTenants(resources, []string{cr.Namespace}); err != nil {
 		return fmt.Errorf("setting config namespace: %w", err)
 	}
+	if err := setConfigMapTrustedRestPrincipal(resources, cr.Namespace, flightInstanceName); err != nil {
+		return fmt.Errorf("setting trusted REST principal: %w", err)
+	}
 	if err := setConfigMapFlightServiceAddress(resources, cr.Namespace, flightInstanceName); err != nil {
 		return fmt.Errorf("setting flight service address: %w", err)
 	}

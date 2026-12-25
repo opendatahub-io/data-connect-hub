@@ -432,6 +432,9 @@ func (r *DataConnectServiceReconciler) renderCustomConnectorResources(
 	if err := setConfigMapGlobalTenants(filtered, []string{cr.Namespace}); err != nil {
 		return nil, nil, fmt.Errorf("setting config namespace: %w", err)
 	}
+	if err := setConfigMapUnauthenticatedReadiness(filtered); err != nil {
+		return nil, nil, fmt.Errorf("allowing unauthenticated readiness: %w", err)
+	}
 	if err := setConfigMapFlightTLSProfile(ctx, filtered, instanceName, tlsSpec); err != nil {
 		return nil, nil, fmt.Errorf("setting flight TLS profile: %w", err)
 	}

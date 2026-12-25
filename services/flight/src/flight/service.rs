@@ -82,6 +82,7 @@ pub struct DataIngestionService {
     sql_info: arrow_flight::sql::metadata::SqlInfoData,
     query_options: QueryOptions,
     pub(crate) audit: AuditConfig,
+    pub(crate) allow_unauthenticated_readiness: bool,
 }
 
 impl DataIngestionService {
@@ -108,6 +109,7 @@ impl DataIngestionService {
             sql_info: builder.build().expect("valid sql info"),
             query_options,
             audit: AuditConfig::default(),
+            allow_unauthenticated_readiness: false,
         }
     }
 
@@ -126,6 +128,14 @@ impl DataIngestionService {
     /// with_audit applies the process-level audit logging configuration.
     pub fn with_audit(mut self, audit: AuditConfig) -> Self {
         self.audit = audit;
+        self
+    }
+
+    /// with_unauthenticated_readiness allows anonymous `CheckDataConnection`
+    /// DoActions, for custom connector Flight services the REST service
+    /// reaches without presenting its service-account token.
+    pub fn with_unauthenticated_readiness(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated_readiness = allow;
         self
     }
 

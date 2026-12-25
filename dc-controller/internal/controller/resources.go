@@ -828,6 +828,83 @@ func reconcileAuditEnv(resources []*unstructured.Unstructured, audit *dchv1alpha
 	return updated
 }
 
+// setConfigMapTrustedRestPrincipal writes the REST service account identity
+// into the auth section of the platform flight ConfigMaps whose name matches
+// flightName. Flight then trusts that principal's forwarded x-remote-user and
+// x-request-id headers, linking Flight audit records to the REST request that
+// caused them. Registered custom connector Flight services must never receive
+// this value: their pods run registrant images, and the REST service never
+// presents its service-account token to them (CWE-522).
+func setConfigMapTrustedRestPrincipal(resources []*unstructured.Unstructured, namespace, flightName string) error {
+	restServiceAccount := findRestServiceAccount(resources)
+	if restServiceAccount == "" {
+		return nil
+	}
+
+	identity := fmt.Sprintf("system:serviceaccount:%s:%s", namespace, restServiceAccount)
+	for _, obj := range resources {
+		if obj.GetKind() != kindConfigMap || !strings.Contains(obj.GetName(), flightName) {
+			continue
+		}
+		config, data, err := parseConfigMapTOML(obj)
+		if err != nil {
+			return fmt.Errorf("flight-service ConfigMap %q: %w", obj.GetName(), err)
+		}
+		if config == nil {
+			continue
+		}
+		auth, ok := config["auth"].(map[string]any)
+		if !ok {
+			continue
+		}
+		auth["trusted_rest_principal"] = identity
+		if err := setConfigMapTOML(obj, config, data); err != nil {
+			return fmt.Errorf("updating flight-service ConfigMap %q: %w", obj.GetName(), err)
+		}
+	}
+	return nil
+}
+
+// findRestServiceAccount returns the rendered REST service account name, or an
+// empty string when the render does not include it.
+func findRestServiceAccount(resources []*unstructured.Unstructured) string {
+	for _, obj := range resources {
+		if obj.GetKind() == kindServiceAccount && strings.HasSuffix(obj.GetName(), nameRestService+"-sa") {
+			return obj.GetName()
+		}
+	}
+	return ""
+}
+
+// setConfigMapUnauthenticatedReadiness allows anonymous CheckDataConnection
+// DoActions on the custom connector Flight ConfigMaps in the render, so the
+// REST service can readiness-check custom connectors without presenting its
+// service-account token to a registrant-controlled pod (CWE-522). The base
+// NetworkPolicies still restrict which workloads can reach the service.
+func setConfigMapUnauthenticatedReadiness(resources []*unstructured.Unstructured) error {
+	for _, obj := range resources {
+		if obj.GetKind() != kindConfigMap {
+			continue
+		}
+		config, data, err := parseConfigMapTOML(obj)
+		if err != nil {
+			return fmt.Errorf("flight-service ConfigMap %q: %w", obj.GetName(), err)
+		}
+		if config == nil {
+			continue
+		}
+		auth, ok := config["auth"].(map[string]any)
+		if !ok {
+			continue
+		}
+		auth["allow_unauthenticated_readiness"] = true
+		if err := setConfigMapTOML(obj, config, data); err != nil {
+			return fmt.Errorf("updating flight-service ConfigMap %q: %w", obj.GetName(), err)
+		}
+	}
+	return nil
+}
+
 // allowDiscoveryIngress appends an ingress rule to the rendered NetworkPolicies
 // admitting the DataConnectService's default Flight service pods, so their
 // connector discovery DoAction calls reach the custom Flight service. The base

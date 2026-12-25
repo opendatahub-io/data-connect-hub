@@ -548,10 +548,17 @@ func (e *E2EFixture) assertCustomConnectorConfig(entryName string) {
 	Expect(e.k8sClient.Get(e.ctx, key, config)).To(Succeed())
 
 	var parsed struct {
+		Auth                  map[string]any            `toml:"auth"`
 		GlobalConnectionTypes map[string]any            `toml:"global-connection-types"`
 		Connectors            map[string]map[string]any `toml:"connectors"`
 	}
 	Expect(toml.Unmarshal([]byte(config.Data["config.toml"]), &parsed)).To(Succeed())
+
+	// The REST service readiness-checks the custom connector without a token,
+	// so its config allows unauthenticated readiness and never carries the
+	// forwarded-identity trust reserved for the platform flight service.
+	Expect(parsed.Auth["allow_unauthenticated_readiness"]).To(BeTrue())
+	Expect(parsed.Auth).NotTo(HaveKey("trusted_rest_principal"))
 
 	Expect(parsed.GlobalConnectionTypes["tenant-ids"]).To(ContainElement(applicationNamespace))
 
@@ -574,10 +581,13 @@ func (e *E2EFixture) assertSampleCustomConnectorConfig(entryName string) {
 	Expect(e.k8sClient.Get(e.ctx, key, config)).To(Succeed())
 
 	var parsed struct {
+		Auth                  map[string]any            `toml:"auth"`
 		GlobalConnectionTypes map[string]any            `toml:"global-connection-types"`
 		Connectors            map[string]map[string]any `toml:"connectors"`
 	}
 	Expect(toml.Unmarshal([]byte(config.Data["config.toml"]), &parsed)).To(Succeed())
+	Expect(parsed.Auth["allow_unauthenticated_readiness"]).To(BeTrue())
+	Expect(parsed.Auth).NotTo(HaveKey("trusted_rest_principal"))
 	Expect(parsed.GlobalConnectionTypes["tenant-ids"]).To(ContainElement(applicationNamespace))
 	Expect(parsed.Connectors).To(HaveKey("default"))
 }

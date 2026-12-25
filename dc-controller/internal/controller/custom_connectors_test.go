@@ -429,6 +429,14 @@ var _ = Describe("DataConnectService Controller custom connectors", func() {
 			Expect(ok).To(BeTrue(), "expected [global-connection-types] section in custom connector config")
 			Expect(global["tenant-ids"]).To(Equal([]any{testNamespace}))
 
+			auth, ok := cfg["auth"].(map[string]any)
+			Expect(ok).To(BeTrue(), "expected [auth] section in custom connector config")
+			// The REST service reaches the custom connector without a token,
+			// so readiness must be available unauthenticated, and the
+			// forwarded-identity trust must never be configured here.
+			Expect(auth["allow_unauthenticated_readiness"]).To(BeTrue())
+			Expect(auth).NotTo(HaveKey("trusted_rest_principal"))
+
 			connectors, ok := cfg["connectors"].(map[string]any)
 			Expect(ok).To(BeTrue(), "expected [connectors] section in custom connector config")
 			def, ok := connectors["default"].(map[string]any)

@@ -245,7 +245,8 @@ async fn main() -> Result<()> {
         Arc::new(secret_store),
         flight_ca_cert,
         config.server.sa_token_file.clone(),
-    );
+    )
+    .with_trusted_flight_address(Some(config.flight_service.address.clone()));
     if config.auth.enabled {
         tracing::info!("Auth enabled (cache TTL: {}s)", config.auth.cache_ttl_secs);
         let auth_client = kube_utils::auth::KubeAuthClient::try_default(
@@ -329,7 +330,10 @@ mod tests {
                 url: DatabaseUrl::from(database_url),
             },
             global_connection_types: GlobalConnectionTypes::new(vec!["opendatahub".to_string()]),
-            flight_service: FlightService { ca_cert: None },
+            flight_service: FlightService {
+                address: String::new(),
+                ca_cert: None,
+            },
             metrics: MetricsConfig::default(),
             auth: AuthConfig::default(),
         }

@@ -582,6 +582,81 @@ port = 8080
 	}
 }
 
+func TestSetConfigMapTrustedRestPrincipal(t *testing.T) {
+	configMap := configMapWithTOML(`[auth]
+enabled = true
+`)
+	configMap.SetName("dch-default-dcs-flight-config")
+	unrelated := configMapWithTOML(`[auth]
+enabled = true
+`)
+	unrelated.SetName("unrelated-config")
+	serviceAccount := &unstructured.Unstructured{Object: map[string]any{
+		testKindKey: kindServiceAccount,
+		"metadata": map[string]any{
+			resourceNameField: "dch-rest-service-sa",
+		},
+	}}
+
+	resources := []*unstructured.Unstructured{serviceAccount, configMap, unrelated}
+	if err := setConfigMapTrustedRestPrincipal(resources, "test-namespace", "default-dcs-flight"); err != nil {
+		t.Fatal(err)
+	}
+	auth, ok := parsedConfigMapTOML(t, configMap)["auth"].(map[string]any)
+	if !ok {
+		t.Fatal("expected [auth] table")
+	}
+	if got, want := auth["trusted_rest_principal"], "system:serviceaccount:test-namespace:dch-rest-service-sa"; got != want {
+		t.Errorf("trusted_rest_principal = %v, want %q", got, want)
+	}
+	if _, exists := parsedConfigMapTOML(t, unrelated)["auth"].(map[string]any)["trusted_rest_principal"]; exists {
+		t.Error("unrelated ConfigMap must not carry trusted_rest_principal")
+	}
+}
+
+func TestSetConfigMapTrustedRestPrincipalWithoutServiceAccount(t *testing.T) {
+	configMap := configMapWithTOML(`[auth]
+enabled = true
+`)
+
+	if err := setConfigMapTrustedRestPrincipal([]*unstructured.Unstructured{configMap}, "test-namespace", "default-dcs-flight"); err != nil {
+		t.Fatal(err)
+	}
+	auth, ok := parsedConfigMapTOML(t, configMap)["auth"].(map[string]any)
+	if !ok {
+		t.Fatal("expected [auth] table")
+	}
+	if _, exists := auth["trusted_rest_principal"]; exists {
+		t.Error("trusted_rest_principal must stay unset when no REST service account is rendered")
+	}
+}
+
+func TestSetConfigMapUnauthenticatedReadiness(t *testing.T) {
+	configMap := configMapWithTOML(`[auth]
+enabled = true
+`)
+	noAuth := configMapWithTOML(`[server]
+port = 8443
+`)
+
+	if err := setConfigMapUnauthenticatedReadiness([]*unstructured.Unstructured{configMap, noAuth}); err != nil {
+		t.Fatal(err)
+	}
+	auth, ok := parsedConfigMapTOML(t, configMap)["auth"].(map[string]any)
+	if !ok {
+		t.Fatal("expected [auth] table")
+	}
+	if got := auth["allow_unauthenticated_readiness"]; got != true {
+		t.Errorf("allow_unauthenticated_readiness = %v, want true", got)
+	}
+	if _, exists := auth["trusted_rest_principal"]; exists {
+		t.Error("custom connector ConfigMap must never carry trusted_rest_principal")
+	}
+	if got := parsedConfigMapTOML(t, noAuth)["server"].(map[string]any)["port"]; got != int64(8443) {
+		t.Errorf("ConfigMap without [auth] was changed unexpectedly; server.port = %v", got)
+	}
+}
+
 func TestSetConfigMapAudiences(t *testing.T) {
 	configMap := configMapWithTOML(`[auth]
 enabled = true

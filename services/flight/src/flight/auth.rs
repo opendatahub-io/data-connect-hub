@@ -26,12 +26,17 @@ pub(crate) struct UnauthenticatedAction;
 #[derive(Clone)]
 pub struct AuthLayer {
     auth_service: Arc<KubeAuthClient>,
+    trusted_rest_principal: String,
     audit: AuditConfig,
 }
 
 impl AuthLayer {
-    pub fn new(auth_service: Arc<KubeAuthClient>, audit: AuditConfig) -> Self {
-        Self { auth_service, audit }
+    pub fn new(auth_service: Arc<KubeAuthClient>, trusted_rest_principal: String, audit: AuditConfig) -> Self {
+        Self {
+            auth_service,
+            trusted_rest_principal,
+            audit,
+        }
     }
 }
 
@@ -42,6 +47,7 @@ impl<S> Layer<S> for AuthLayer {
         AuthMiddleware {
             inner,
             auth_service: self.auth_service.clone(),
+            trusted_rest_principal: self.trusted_rest_principal.clone(),
             audit: self.audit,
         }
     }
@@ -51,6 +57,7 @@ impl<S> Layer<S> for AuthLayer {
 pub struct AuthMiddleware<S> {
     inner: S,
     auth_service: Arc<KubeAuthClient>,
+    trusted_rest_principal: String,
     audit: AuditConfig,
 }
 
@@ -74,6 +81,7 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let auth_service = self.auth_service.clone();
+        let trusted_rest_principal = self.trusted_rest_principal.clone();
         let audit = self.audit;
 
         Box::pin(async move {
@@ -124,7 +132,7 @@ where
                     return Ok(grpc_error_response(status));
                 },
             };
-            let identity = caller_identity(&req, &auth_info.username, "");
+            let identity = caller_identity(&req, &auth_info.username, &trusted_rest_principal);
             if let Some(state) = req.extensions().get::<Arc<crate::flight::audit::RpcAuditState>>() {
                 state.set_identity(identity.clone());
             }

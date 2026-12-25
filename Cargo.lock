@@ -3944,6 +3944,7 @@ dependencies = [
  "config",
  "fips-utils",
  "futures",
+ "http 1.5.0",
  "json-patch",
  "kube-utils",
  "metrics",

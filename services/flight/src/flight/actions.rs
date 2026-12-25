@@ -75,7 +75,7 @@ impl DataIngestionService {
         let action = request.get_ref().r#type.clone();
         let (resource, audit_action) = action_operation(&action);
         let mut audit = PendingAudit::new(self.audit, context.clone(), resource, audit_action, started);
-        let result = if !unauthenticated_action_allowed(&request, &action) {
+        let result = if !unauthenticated_action_allowed(&request, &action, self.allow_unauthenticated_readiness) {
             Err(Status::unauthenticated("authentication required"))
         } else {
             match action.as_str() {
@@ -274,8 +274,10 @@ impl DataIngestionService {
     }
 }
 
-fn unauthenticated_action_allowed(request: &Request<Action>, action: &str) -> bool {
-    request.extensions().get::<UnauthenticatedAction>().is_none() || action == ACTION_GET_SUPPORTED_CONNECTORS
+fn unauthenticated_action_allowed(request: &Request<Action>, action: &str, allow_readiness: bool) -> bool {
+    request.extensions().get::<UnauthenticatedAction>().is_none()
+        || action == ACTION_GET_SUPPORTED_CONNECTORS
+        || (allow_readiness && action == ACTION_CHECK_DATA_CONNECTION)
 }
 
 async fn discover_registered_service(
@@ -573,16 +575,43 @@ mod tests {
         request.extensions_mut().insert(UnauthenticatedAction);
         assert!(unauthenticated_action_allowed(
             &request,
-            ACTION_GET_SUPPORTED_CONNECTORS
+            ACTION_GET_SUPPORTED_CONNECTORS,
+            false
         ));
-        assert!(!unauthenticated_action_allowed(&request, ACTION_CHECK_DATA_CONNECTION));
-        assert!(!unauthenticated_action_allowed(&request, ACTION_CHECK_CREDENTIALS));
-        assert!(!unauthenticated_action_allowed(&request, "unknown"));
+        assert!(!unauthenticated_action_allowed(
+            &request,
+            ACTION_CHECK_DATA_CONNECTION,
+            false
+        ));
+        assert!(!unauthenticated_action_allowed(
+            &request,
+            ACTION_CHECK_CREDENTIALS,
+            true
+        ));
+        assert!(!unauthenticated_action_allowed(&request, "unknown", true));
 
         let authenticated_request = Request::new(Action::new(ACTION_CHECK_CREDENTIALS, ""));
         assert!(unauthenticated_action_allowed(
             &authenticated_request,
-            ACTION_CHECK_CREDENTIALS
+            ACTION_CHECK_CREDENTIALS,
+            false
+        ));
+    }
+
+    #[test]
+    fn unauthenticated_readiness_is_available_only_when_configured() {
+        let mut request = Request::new(Action::new(ACTION_CHECK_DATA_CONNECTION, ""));
+        request.extensions_mut().insert(UnauthenticatedAction);
+
+        assert!(unauthenticated_action_allowed(
+            &request,
+            ACTION_CHECK_DATA_CONNECTION,
+            true
+        ));
+        assert!(!unauthenticated_action_allowed(
+            &request,
+            ACTION_CHECK_DATA_CONNECTION,
+            false
         ));
     }
 }
