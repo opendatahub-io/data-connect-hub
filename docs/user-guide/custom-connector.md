@@ -799,11 +799,12 @@ The responsibilities for `FlightConnector` trait are:
       - Sqlite: `sqlx::query("SELECT 1")`
       - Uri: `reqwest::Client.request(reqwest::Method::HEAD, "")`
 
-7. `list_tables()`: Optional. This function is called by the Arrow Flight SQL `CommandGetTables` RPC. 
+7. `list_tables()`: Optional. This function is called by the Arrow Flight SQL `CommandGetTables` RPC. Recommended for any source with enumerable tables or objects — it powers the table browser in SQL clients and BI tools; s3 treats object keys ending in a known format as tables, and milvus lists collections.
    - Input:
      - `self`.
-     - `table_name_filter: Option<&str>` is an optional SQL LIKE-style pattern (% = any run of chars, _ = one char) that narrows which tables are returned, and `include_schema: bool` makes each `TableInfo` carry a `table_schema` with the table's column layout (in postgres, list_tables obtains it by preparing `SELECT * FROM <table> LIMIT 0` and reusing the same pg_type_to_arrow mapping that `schema()` uses). 
-    - Output: `Vector<TableInfo>` containing catalog/schema/table name/type; if not implemented, an empty vec is returned. Recommended for any source with enumerable tables or objects — it powers the table browser in SQL clients and BI tools; s3 treats object keys ending in a known format as tables, and milvus lists collections.
+     - `table_name_filter: Option<&str>` is an optional SQL LIKE-style pattern (% = any run of chars, _ = one char) that narrows which tables are returned.
+     - `include_schema: bool` makes each `TableInfo` in the output carry a `table_schema` with the table's column layout (in Postgres, `list_tables` obtains it by preparing `SELECT * FROM <table> LIMIT 0` and reusing the same pg_type_to_arrow mapping that `schema()` uses). 
+    - Output: `Vector<TableInfo>` containing catalog/schema/table name/type; if not implemented, an empty vec is returned. 
 
 ## Maintaining Custom Connector
 
