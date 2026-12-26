@@ -25,6 +25,8 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     - [Common Connector Concerns](#common-connector-concerns)
     - [Choosing what your connector serves: tabular, binary, or both](#choosing-what-your-connector-serves-tabular-binary-or-both)
     - [`main.rs`](#mainrs)
+      - [What `start_server` handles for you](#what-start_server-handles-for-you)
+      - [Configuration: where it comes from and how it reaches your connector](#configuration-where-it-comes-from-and-how-it-reaches-your-connector)
     - [`connector.rs`](#connectorrs)
       - [`FlightConnector` trait](#flightconnector-trait)
       - [`DataReader` trait](#datareader-trait)
@@ -721,14 +723,29 @@ A connector has two main source files `main.rs` and `connector.rs`:
 2. Install the FIPS crypto provider (`fips_utils::install_crypto_provider()`).
 3. Parse args, load config/secret config, validate query options (`CommandLineArgs::parse()`, `load_config`, `config.query.validate`, respectively).
 4. Read trace/audit config from env, init tracing with service name (`TraceConfig::from_env()`, `AuditConfig::from_env()`).
-5. Setup server (`tonic::transport::Server::builder()`)
-6. Acquire the identity it will use for all credential lookups (`KubeSecretStore::try_default()`), and connect to the DCH PostgreSQL metadata store that holds connections/connection types (`PgMetaStore::new`)
-7. Build the Arrow Flight/Flight SQL service and runs it (`start_server`).
+5. Setup server (`tonic::transport::Server::builder()`), TLS (`configure_tls` returns the acceptor `start_server` serves with; in-cluster certificates are mounted at `/etc/tls/private`, and a local run without them serves plaintext), and the metrics endpoint (`configure_metrics`, Prometheus on port 9090).
+6. Acquire the identity it will use for all credential lookups (`KubeSecretStore::try_default()`), and connect to the DCH PostgreSQL metadata store that holds connections/connection types (`PgMetaStore::new`).
+7. Build the Arrow Flight/Flight SQL service and run it (`start_server`).
+
+#### What `start_server` handles for you
+Don't replace the `start_server()` call with your own gRPC server setup. `start_server` owns:
+- The **auth** middleware: TokenReview authentication, SubjectAccessReview authorization, and the unauthenticated-readiness allowance described below.
+- The **audit** middleware, so every RPC is audited the same way the platform Flight service audits its calls.
+- Per-RPC tracing, the gRPC health service, TLS serving, and stream idle timeouts.
+
+#### Configuration: where it comes from and how it reaches your connector
+The binary reads two files: `--config` (the `config.toml` rendered from a ConfigMap) and `--secret-config` (optional; a `secret-config.toml` from a Secret — this is where the metadata-store database URL lives, and dc-controller requires that secret). Keys that matter to you:
+- `[connectors.<provider>]` — your connector's own settings; see below for how they get there.
+- `query.batch_size` — the batch size your `read_tabular` receives through `QueryOptions`.
+- `[auth]` — controller-managed. It writes `allow_unauthenticated_readiness = true` (and never `trusted_rest_principal`) for custom connectors, so do not hand-edit it.
+
+Your connector's settings travel CR → ConfigMap → your binary: set `spec.customConnectors[].serviceConfig.connectors` entries on the DataConnectService, dc-controller renders them into the `[connectors.<provider>]` section of your ConfigMap, and `load_config` exposes them through `config.connectors`. Pass that into your connector's constructor — `S3Connector` reading its `ConnectorConfig` for `chunk_size` and timeouts is the pattern to copy. This is the only supported way to configure your connector in-cluster.
 
 As a connector developer, there are only few instances when you need to touch `main.rs`, for example:
 1. Registering your connector - by swapping out `SampleConnector`.
 2. Renaming so traces/logs identify your service - by updating `init_tracing_json("custom-connector", ...)`.
-3. Porting upstream sample updates — when `samples/custom-connector/src/main.rs` changes, mirror it.
+3. Feeding your connector's configuration into its constructor, as described in [Configuration](#configuration-where-it-comes-from-and-how-it-reaches-your-connector).
+4. Porting upstream sample updates — when `samples/custom-connector/src/main.rs` changes, mirror it.
 
 ### `connector.rs`
 `connector.rs` implements DCH's `FlightConnector` and `DataReader` traits, allowing the data source to plug into DCH's Flight SQL service. These interfaces are described below:
