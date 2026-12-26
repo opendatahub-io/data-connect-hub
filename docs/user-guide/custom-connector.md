@@ -21,11 +21,13 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     - [Connector Log](#connector-log)
     - [Controller Log](#controller-log)
     - [Summary](#summary)
-  - [Building Custom Connector \[WIP\]](#building-custom-connector-wip)
+  - [Building Custom Connector](#building-custom-connector)
+    - [Common Connector Concerns](#common-connector-concerns)
+    - [Choosing what your connector serves: tabular, binary, or both](#choosing-what-your-connector-serves-tabular-binary-or-both)
     - [`main.rs`](#mainrs)
     - [`connector.rs`](#connectorrs)
-      - [`FlightConnector`](#flightconnector)
-      - [`DataReader`](#datareader)
+      - [`FlightConnector` trait](#flightconnector-trait)
+      - [`DataReader` trait](#datareader-trait)
   - [Maintaining Custom Connector](#maintaining-custom-connector)
     - [Updating Names](#updating-names)
     - [Upgrading the Connector Image](#upgrading-the-connector-image)
@@ -243,8 +245,6 @@ export CONNECTOR_IMAGE=data-connect-hub-sample-connector:0.1.0
       }
     }'
    ```
-
-  
 
 - Get the DataConnectService CR again with `yaml` output:
   ```bash
@@ -553,7 +553,7 @@ The controller creates the custom connection type automatically. Get and exam th
 
   echo SAMPLE_CONNECTION_ID=$SAMPLE_CONNECTION_ID
   ```
-  
+
 - Invoke the connection checking process:
   ```bash
   curl -sk -X POST \
@@ -661,7 +661,7 @@ The following code is similar to that in [Getting Started Guide](https://github.
 
   **Notes:**
   - The sample connector has sample code for `logging` and `audit`.
-  
+
   To build a real connector, refer to [Building Custom Connector](#building-custom-connector) for guidance. During connector development, you will refer back to this section to build, deploy, test.
 
 ### Connector Log
@@ -703,9 +703,15 @@ You should see similar to:
   - Once a custom connection type is created, it won't be automatically updated or deleted by the DCH controller.
 
 
-## Building Custom Connector [WIP]
+## Building Custom Connector
 
-First, you should review [Connectors](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/connectors.md) for common connector concerns such as download limits, query timeouts, URL limits, etc ... and considering supporting similarly for your connectors.
+### Common Connector Concerns
+First, review [Connectors](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/connectors.md) for common connector concerns such as download limits, query timeouts, URL limits, etc ... and considering supporting similarly for your connectors.
+
+### Choosing what your connector serves: tabular, binary, or both
+Both formats travel the same way — a stream of Arrow `RecordBatch`es. The difference is what the batches contain and which protocol reaches them:
+- **Tabular**: batches carry many typed columns, many rows per batch. Choose this when the source answers typed queries — SQL (postgres, sqlite), a request spec (milvus, elasticsearch), Cypher (neo4j).
+- **Binary**: batches carry a single non-nullable `data` column of Arrow `Binary` — the raw bytes of a file/object, re-cut into `chunk_size`-sized pieces, one piece per batch. Choose this when the source serves files or objects (s3, uri). A source can serve both — s3 and uri parse file formats through the tabular path and serve raw objects through the binary path.
 
 A connector has two main source files `main.rs` and `connector.rs`:
 
@@ -718,30 +724,31 @@ A connector has two main source files `main.rs` and `connector.rs`:
 5. Setup server (`tonic::transport::Server::builder()`)
 6. Acquire the identity it will use for all credential lookups (`KubeSecretStore::try_default()`), and connect to the DCH PostgreSQL metadata store that holds connections/connection types (`PgMetaStore::new`)
 7. Build the Arrow Flight/Flight SQL service and runs it (`start_server`).
-  
+
 As a connector developer, there are only few instances when you need to touch `main.rs`, for example:
 1. Registering your connector - by swapping out `SampleConnector`.
 2. Renaming so traces/logs identify your service - by updating `init_tracing_json("custom-connector", ...)`.
 3. Porting upstream sample updates — when `samples/custom-connector/src/main.rs` changes, mirror it.
 
 ### `connector.rs`
-`connector.rs` implements DCH's `FlightConnector` and `DataReader` interfaces, allowing the data source to plug into DCH's Flight SQL service. These interfaces are described below:
-#### `FlightConnector`
-The responsibilities for `FlightConnector` are:
-1. Providing identity in simple self-explained functions `provider`, `description`, `supported_formats`.
-2. Returning a reader for actual data access in `get_reader`.
+`connector.rs` implements DCH's `FlightConnector` and `DataReader` traits, allowing the data source to plug into DCH's Flight SQL service. These interfaces are described below:
+
+#### `FlightConnector` trait
+The responsibilities for `FlightConnector` trait are:
+1. Providing identity in simple self-explained functions `provider()`, `description()`, `supported_formats()`.
+2. Returning a reader for actual data access in `get_reader()`.
    - Inputs:
      - `data_connection`: This contains connection information such as connection id, tenant_id, data connection type id, format, credentials_ref.
      - `credentials_resolver`: As shown in the sample connector, this is used to fetch credentials such as `URI/CA_CERT` for Postgres, `KEY_URI` for Sqlite - from the secret behind `credentials_ref`. These credentials then can be used for connections for example with `sqlx::postgres::PgConnectionOptions` for Postgres, with `sqlx::SqlitePool` for Sqlite.
    - Outputs:
      - A struct implements `DataReader` (described below). The struct should contain a connection client such as `PgPool` for Postgres, `SqlitePool` for Sqlite - built from the inputs.
 
-#### `DataReader`
+#### `DataReader` trait
 `DataReader` is the per-connection data-access part. It holds the established client/pool and does the actual query work. Its methods are:
-1. `provider`: returns the connection type provider name (used in tracing/logging).
+1. `provider()`: returns the connection type provider name (used in tracing/logging).
      - Input: `self`
-     - Output: `String` - the connection type provider name
-2. `schema`: given a query string, this function describes the query without executing the query. It prepares/plans the query against the source and return the query text plus its Arrow `Schema` (columns and types). This function is called by Flight SQL command `CommandStatementQuery`.
+     - Output: `String` - the connection type provider name, e.g. `example`.
+2. `schema()`: given a query string, this function describes the query without executing the query. It prepares/plans the query against the source and return the query text plus its Arrow `Schema` (columns and types). This function is called by Flight SQL command `CommandStatementQuery`.
     - Input:
       - `self`
       - `query: &str`: This can be different for different connectors. For example, SQL for Postres and Sqlite, S3 object key for S3, request spec (URL + options) for uri, JSON request spec for Milvus and Elasticsearch, Cypher for neo4j. 
@@ -750,33 +757,36 @@ The responsibilities for `FlightConnector` are:
         - Postgres, sqlite: from a prepared statement of the query.
         - s3: Depending if the file format is Json, Csv, JsonLines, Parquet, fetch footer only, sample data, or entire object, and returns one set of fields out of any of the four formats.
         - uri: fetches the entire response. Depending if the file format is Json, Csv, JsonLines, Parquet, returns one set of fields out of any of the four formats.
-3. `read_tabular`:
-4. `can_read_binary`: given a path, returns whether a binary read of the path is allowed. Implement this function only if the data source supports reading binary. 
+3. `read_tabular()`: runs the query and streams its results as `RecordBatch`es. This function is called by Flight SQL `DoGet` after `get_flight_info`.
+    - Input:
+      - `self`
+      - `query: Arc<Query>`: the query text and its schema, as returned by `schema`.
+      - `options: &QueryOptions`: carries `batch_size`, the maximum number of rows per batch.
+    - Output: `QueryOutput` — a boxed stream of `RecordBatch`es, each matching `query.schema` with at most `options.batch_size` rows.
+    - Yield batches as they fill instead of collecting the result first: postgres and sqlite wrap a streaming cursor in `async_stream::try_stream!` and emit one batch every `batch_size` rows. Buffering the whole response before slicing it into batches (milvus Search/Get, s3's whole-file JSON) is a last resort for sources without cursors — a large result must never sit fully in memory.
+4. `can_read_binary()`: given a path, returns whether a binary read of the path is allowed. Implement this function only if the data source supports reading binary. 
     - Input: `self`, `query: Arc<BinaryQuery>`. 
     - Output: `Ok(())` if can read binary at `query.path`, else `ConnectionError`. 
     - The function simply checks whether a binary read of `query.path` is allowed (e.g., S3/URI validate the path/size before the actual download). Example:
        - Uri: `reqwest::Client.request(reqwest::Method::HEAD, &query.path)` 
-5. `read_binary`: [TODO] given a path, returns a stream of data pointed to by the path. Implement this function only if the data source supports reading binary. 
+5. `read_binary()`: given a path, returns a stream of data pointed to by the path. Implement this function only if the data source supports reading binary. 
    - Input: `self`, `query: Arc<BinaryQuery>`
    - Output: `QueryOutput` (defined in `libs/commons/src/api/connector.rs`) which is a boxed stream of batches of `arrow::record_batch::RecordBatch`.
    - Stream raw bytes of a file/object as single-column Binary RecordBatches (used by the REST GET .../binary download route)
-6. `check_connection`: Checks liveness/readiness probe for a data source. This function used by connection readiness audits.
+   - Every batch has exactly one column — `Field::new("data", DataType::Binary, false)`. Re-cut whatever the transport hands you into `config.chunk_size` pieces so a single batch stays bounded, and enforce `config.binary_response_limit()` inside the stream as bytes accumulate (s3 does both; see `S3Reader::read_binary`).
+   - Fail fast in `can_read_binary`: it runs during `GetFlightInfo`, so an oversized or missing object surfaces as a quick REST 413/404 before any bytes are transferred, and the audit trail records the failed setup.
+6. `check_connection()`: Checks liveness/readiness probe for a data source. This function used by connection readiness audits.
    - Input: `self`.
    - Output: `Ok(())` if successful, else `ConnectionError`.
    - Check by making calls to check data source. Examples:
       - Sqlite: `sqlx::query("SELECT 1")`
       - Uri: `reqwest::Client.request(reqwest::Method::HEAD, "")`
-  
-7. `list_tables`: [TODO] Optional. This function is called by the Arrow Flight SQL `CommandGetTables` RPC.
-     - Input:
-       - `self`
-       - `table_name_filter: Option<&str>`: the Flight SQL CommandGetTables. table_name_filter_pattern — an optional SQL LIKE-style pattern (% = any run of chars, _ = one char) that narrows which tables are returned. None means list everything.
-       - `include_schema: bool`. If `include_schema: true`, each `TableInfo` carries a `table_schema` - the table's column layout. In postgres, list_tables obtains it by preparing SELECT * FROM <table> LIMIT 0 and reusing the same pg_type_to_arrow mapping that schema().
-  
-    - Output: `Vector<TableInfo>` containing catalog/schema/table name/type. If not implemented, empty vec is returned.
-    - x
 
-   
+7. `list_tables()`: Optional. This function is called by the Arrow Flight SQL `CommandGetTables` RPC. 
+   - Input:
+     - `self`.
+     - `table_name_filter: Option<&str>` is an optional SQL LIKE-style pattern (% = any run of chars, _ = one char) that narrows which tables are returned, and `include_schema: bool` makes each `TableInfo` carry a `table_schema` with the table's column layout (in postgres, list_tables obtains it by preparing `SELECT * FROM <table> LIMIT 0` and reusing the same pg_type_to_arrow mapping that `schema()` uses). 
+    - Output: `Vector<TableInfo>` containing catalog/schema/table name/type; if not implemented, an empty vec is returned. Recommended for any source with enumerable tables or objects — it powers the table browser in SQL clients and BI tools; s3 treats object keys ending in a known format as tables, and milvus lists collections.
 
 ## Maintaining Custom Connector
 
