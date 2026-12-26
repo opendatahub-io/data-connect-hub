@@ -59,6 +59,10 @@ pub enum ValidationError {
     CannotGetDataConnectionTypes,
     #[error("Connectors already exists: {0}")]
     ConnectorsAlreadyExists(String),
+    #[error("Invalid flight service URL: {0}")]
+    InvalidFlightServiceUrl(String),
+    #[error("Flight service namespace must match the authorized tenant")]
+    FlightServiceNamespaceMismatch,
     #[error("Invalid binary path: {0}")]
     InvalidBinaryPath(String),
 }
@@ -396,6 +400,16 @@ impl From<ValidationError> for RestErrorResponse {
                 code: "connectors_already_exists".to_string(),
                 message: error,
                 status: 400,
+            },
+            ValidationError::InvalidFlightServiceUrl(error) => RestErrorResponse {
+                code: "invalid_flight_service_url".to_string(),
+                message: error,
+                status: 400,
+            },
+            ValidationError::FlightServiceNamespaceMismatch => RestErrorResponse {
+                code: "forbidden".to_string(),
+                message: "Flight service namespace must match the authorized tenant".to_string(),
+                status: 403,
             },
             ValidationError::InvalidBinaryPath(error) => RestErrorResponse {
                 code: "invalid_binary_path".to_string(),

@@ -128,6 +128,40 @@ var _ = Describe("dc-controller", Ordered, func() {
 				fixture.EnableAuditQueryLogging()
 			})
 		})
+
+		Context("custom connectors", func() {
+			It("runs the real sample connector through discovery and registration", func() {
+				fixture.RunSampleCustomConnector(sampleImage)
+			})
+
+			It("deploys, registers and creates a connection type for a custom connector", func() {
+				fixture.AddCustomConnector(flightImage)
+			})
+
+			It("removes the custom connector resources when the entry is removed", func() {
+				fixture.RemoveCustomConnector(flightImage)
+			})
+
+			It("runs multiple custom connectors side by side", func() {
+				fixture.RunCustomConnectorsSideBySide(flightImage)
+			})
+
+			It("removes only the resources of the entry that was removed", func() {
+				fixture.RemoveOneCustomConnector(flightImage)
+			})
+
+			It("scales a custom connector through serviceConfig", func() {
+				fixture.ReconcileCustomConnectorReplicas(flightImage)
+			})
+
+			It("restores a deleted custom connector deployment", func() {
+				fixture.RestoreDeletedCustomConnectorDeployment(flightImage)
+			})
+
+			It("does not resync the connection type after it is registered", func() {
+				fixture.CustomConnectorConnectionTypeIsOneShot(flightImage)
+			})
+		})
 	})
 
 	Context("metrics endpoint", func() {

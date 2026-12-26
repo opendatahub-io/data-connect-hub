@@ -17,6 +17,12 @@ by run-e2e.sh into .env and loaded at the top of this file.
     DCH_TENANT_PG_CLIENT_KEY   PostgreSQL client key path
     DCH_GLOBAL_NAMESPACE   Namespace the global namespace tests label as global
                            (set by run-e2e.sh when the platform Auth CR exists)
+    DCH_SAMPLE_CONNECTOR_ENABLED  Enable sample custom connector tests
+                                  (set by hack/ci when the sample connector is deployed)
+    DCH_SAMPLE_TYPE_NAME   Sample connection type name    (default: sample)
+    DCH_SAMPLE_PROVIDER    Sample connector provider      (default: sample)
+    DCH_SAMPLE_SECRET      K8s secret name for the sample connection (set by run-e2e.sh)
+    DCH_DCS_CR_NAME        DataConnectService CR name     (default: default-dcs)
 """
 
 from __future__ import annotations
@@ -586,6 +592,31 @@ def uri_secret() -> str | None:
     return os.environ.get("DCH_URI_SECRET") or None
 
 
+@pytest.fixture(scope="session")
+def sample_connector_enabled() -> bool:
+    return os.environ.get("DCH_SAMPLE_CONNECTOR_ENABLED", "").lower() in ("true", "1", "yes")
+
+
+@pytest.fixture(scope="session")
+def sample_type_name() -> str:
+    return os.environ.get("DCH_SAMPLE_TYPE_NAME", "sample")
+
+
+@pytest.fixture(scope="session")
+def sample_provider() -> str:
+    return os.environ.get("DCH_SAMPLE_PROVIDER", "sample")
+
+
+@pytest.fixture(scope="session")
+def sample_secret() -> str | None:
+    return os.environ.get("DCH_SAMPLE_SECRET") or None
+
+
+@pytest.fixture(scope="session")
+def dcs_cr_name() -> str:
+    return os.environ.get("DCH_DCS_CR_NAME", "default-dcs")
+
+
 # ---------------------------------------------------------------------------
 # Client fixtures
 # ---------------------------------------------------------------------------
@@ -635,6 +666,31 @@ def neighbor_client(
         tenant_id=neighbor_tenant_id,
         ca_cert=ca_cert,
         insecure=insecure,
+        max_retries=3,
+        rest_timeout=15.0,
+    )
+    yield client  # type: ignore[misc]
+    client.close()
+
+
+@pytest.fixture(scope="session")
+def sample_client(
+    gateway_endpoint: str,
+    tenant_id: str,
+    auth_token: str,
+    ca_cert: str | None,
+    insecure: bool,
+    sample_provider: str,
+) -> DataConnectClient:
+    """Client sending ``x-custom-provider`` on Flight requests so the Gateway
+    routes them to the sample connector, mirroring the user-guide SDK flow."""
+    client = DataConnectClient(
+        gateway_endpoint,
+        token=auth_token,
+        tenant_id=tenant_id,
+        ca_cert=ca_cert,
+        insecure=insecure,
+        custom_provider=sample_provider,
         max_retries=3,
         rest_timeout=15.0,
     )
@@ -1206,3 +1262,87 @@ def uri_flight_connection(
         rest_client.delete_connection(conn.id)
     with contextlib.suppress(Exception):
         rest_client.delete_connection_type(ct.id)
+
+
+# ---------------------------------------------------------------------------
+# Sample custom connector fixtures (user-guide flow)
+# ---------------------------------------------------------------------------
+
+
+def _find_connection_type(types: Sequence[ConnectionType], name: str, provider: str) -> ConnectionType | None:
+    """Return the first connection type matching *name* and *provider*."""
+    return next((ct for ct in types if ct.name == name and ct.provider == provider), None)
+
+
+def _wait_for_connection_type_ready(client: DataConnectClient, type_id: str, timeout: float = 120.0) -> ConnectionType:
+    """Poll until the type reports ``flight_ready``.
+
+    The connection type exists once its InitDataConnectionType completes,
+    but ``flight_ready`` flips only after the controller registers the
+    sample Flight service with the REST service.
+    """
+    deadline = time.monotonic() + timeout
+    ct = client.get_connection_type(type_id)
+    while not ct.status.flight_ready and time.monotonic() < deadline:
+        time.sleep(2.0)
+        ct = client.get_connection_type(type_id)
+    if not ct.status.flight_ready:
+        pytest.fail(f"connection type '{type_id}' not flight_ready after {timeout:.0f}s")
+    return ct
+
+
+@pytest.fixture(scope="module")
+def sample_connection_type(
+    sample_connector_enabled: bool,
+    rest_client: DataConnectClient,
+    sample_type_name: str,
+    sample_provider: str,
+) -> ConnectionType:
+    """The controller-registered sample connection type (user-guide shape).
+
+    Created by dc-controller through the DataConnectService customConnectors
+    entry (hack/ci/deploy-dch.sh). Looked up, not created: connection types
+    are one-shot and owned by the cluster. Skips when the sample connector
+    is not deployed.
+    """
+    if not sample_connector_enabled:
+        pytest.skip("DCH_SAMPLE_CONNECTOR_ENABLED not set (sample connector not deployed)")
+
+    deadline = time.monotonic() + 120.0
+    ct = _find_connection_type(rest_client.list_connection_types(), sample_type_name, sample_provider)
+    while ct is None and time.monotonic() < deadline:
+        time.sleep(2.0)
+        ct = _find_connection_type(rest_client.list_connection_types(), sample_type_name, sample_provider)
+    if ct is None:
+        pytest.fail(f"sample connection type '{sample_type_name}' was not registered after 120s")
+
+    return _wait_for_connection_type_ready(rest_client, ct.id)
+
+
+@pytest.fixture(scope="module")
+def sample_connection(
+    sample_connection_type: ConnectionType,
+    sample_secret: str | None,
+    rest_client: DataConnectClient,
+) -> DataConnection:
+    """Connection against the sample type; deleted after the module.
+
+    The credentials secret is prepared by run-e2e.sh; its URI key matches
+    the type's required credentials field, as in the user guide.
+    """
+    if not sample_secret:
+        pytest.skip("DCH_SAMPLE_SECRET not set (run e2e/run-e2e.sh first)")
+
+    conn = _create_connection_with_retry(
+        rest_client,
+        name=_unique_name("e2e-sample-conn"),
+        connection_type_id=sample_connection_type.id,
+        data_format="tabular",
+        credentials_ref=CredentialsRef(secret=sample_secret),
+        properties={},
+    )
+
+    yield conn
+
+    with contextlib.suppress(Exception):
+        rest_client.delete_connection(conn.id)

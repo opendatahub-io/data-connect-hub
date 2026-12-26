@@ -411,6 +411,36 @@ pub async fn create_flight_service(
     let api_service = service.as_ref();
     let mut flight = body.into_inner();
 
+    if flight.namespace != ctx.tenant_id {
+        return Err(ValidationError::FlightServiceNamespaceMismatch.into());
+    }
+
+    // Restrict discovery to the Service derived from the registration's name
+    // and namespace before contacting internal_url.
+    if let Err(message) = flight.validate_internal_url() {
+        return Err(ValidationError::InvalidFlightServiceUrl(message).into());
+    }
+
+    let flight_services = service.meta_store.get_all_flight_services().await?;
+    if let Some(existing) = flight_services
+        .items
+        .iter()
+        .find(|existing| existing.resource.name == flight.name && existing.resource.namespace == flight.namespace)
+    {
+        if existing.resource.internal_url == flight.internal_url
+            && existing.resource.external_url == flight.external_url
+        {
+            api_service.admit_flight_client(flight.internal_url.as_str()).await;
+            audit_data_connection_types(api_service).await?;
+            return Ok(HttpResponse::Created().json(existing));
+        }
+        return Err(commons::api::errors::MetaStoreError::Conflict(format!(
+            "flight service '{}' already exists in namespace '{}' with a different URL",
+            flight.name, flight.namespace
+        ))
+        .into());
+    }
+
     let connectors = service
         .flight_client(&flight.internal_url)
         .await
@@ -418,8 +448,6 @@ pub async fn create_flight_service(
         .await?;
 
     let connectors_names = connectors.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-
-    let flight_services = service.meta_store.get_all_flight_services().await?;
 
     let existent_connectors = flight_services
         .items
@@ -444,7 +472,26 @@ pub async fn create_flight_service(
         .collect();
     flight.supported_connectors = connectors.into_iter().map(|c| c.name).collect();
 
-    let res = api_service.meta_store.create_flight_service(&flight).await?;
+    let res = match api_service.meta_store.create_flight_service(&flight).await {
+        Ok(resource) => resource,
+        Err(error @ commons::api::errors::MetaStoreError::Conflict(_)) => {
+            // Another registration request may have inserted this same
+            // service after the initial list. Treat only that exact retry as
+            // idempotent; connector-name and identity conflicts remain errors.
+            let current = api_service.meta_store.get_all_flight_services().await?;
+            if let Some(existing) = current.items.into_iter().find(|existing| {
+                existing.resource.name == flight.name
+                    && existing.resource.namespace == flight.namespace
+                    && existing.resource.internal_url == flight.internal_url
+                    && existing.resource.external_url == flight.external_url
+            }) {
+                existing
+            } else {
+                return Err(error.into());
+            }
+        },
+        Err(error) => return Err(error.into()),
+    };
 
     // A service is live at this URL now: clear any eviction tombstone left
     // by an earlier removal so the client is cached again.
@@ -468,13 +515,47 @@ pub async fn delete_flight_service(
     Ok(HttpResponse::NoContent().finish())
 }
 
+#[derive(Deserialize)]
+pub struct DeleteFlightServiceQuery {
+    pub name: String,
+}
+
+pub async fn delete_flight_service_by_name(
+    service: web::Data<ApiService>,
+    ctx: web::ReqData<ApiContext>,
+    query: web::Query<DeleteFlightServiceQuery>,
+) -> Result<HttpResponse, RestErrorResponse> {
+    // The lookup is scoped to the authenticated tenant: kube-rbac-proxy
+    // authorized this delete for the namespace carried in the x-tenant-id
+    // header, so the request must not be able to reach flight services
+    // registered in another namespace.
+    let flights = service.meta_store.get_all_flight_services().await?;
+    if let Some(flight) = flights
+        .items
+        .into_iter()
+        .find(|flight| flight.resource.name == query.name && flight.resource.namespace == ctx.tenant_id)
+    {
+        let deleted = service.meta_store.delete_flight_service(&flight.metadata.id).await?;
+        service
+            .evict_flight_client(deleted.resource.internal_url.as_str())
+            .await;
+    }
+    // The audit also runs on the idempotent no-op path: a delete that
+    // committed but whose audit failed must complete that audit on retry,
+    // or connection types keep describing the removed service.
+    audit_data_connection_types(service.as_ref()).await?;
+    Ok(HttpResponse::NoContent().finish())
+}
+
 pub async fn patch_flight_service(
     service: web::Data<ApiService>,
+    ctx: web::ReqData<ApiContext>,
     id: web::Path<String>,
     body: web::Json<serde_json::Value>,
 ) -> Result<HttpResponse, RestErrorResponse> {
     let id = id.into_inner();
     let patch = body.into_inner();
+    let tenant_id = ctx.tenant_id.clone();
 
     // update_fn runs inside the store transaction on the locked row, so the
     // URL it records is the one this update actually replaces, even when a
@@ -484,12 +565,30 @@ pub async fn patch_flight_service(
     let update_fn = Arc::new({
         let replaced_url = replaced_url.clone();
         move |service: FlightService| {
+            if service.namespace != tenant_id {
+                return Err(commons::api::errors::MetaStoreError::ResourceNotFound(
+                    "Flight service not found".to_string(),
+                ));
+            }
+            let original_name = service.name.clone();
+            let original_namespace = service.namespace.clone();
             *replaced_url.lock().unwrap() = Some(service.internal_url.clone());
             let mut value = serde_json::to_value(&service)
                 .map_err(|e| commons::api::errors::MetaStoreError::Serialization(e.to_string()))?;
             json_patch::merge(&mut value, &patch);
-            let service = serde_json::from_value(value)
+            let service: FlightService = serde_json::from_value(value)
                 .map_err(|e| commons::api::errors::MetaStoreError::Deserialization(e.to_string()))?;
+            if service.name != original_name || service.namespace != original_namespace {
+                return Err(commons::api::errors::MetaStoreError::Validation(
+                    "Flight service name and namespace are immutable".to_string(),
+                ));
+            }
+            // The patched URL must stay on the derived Service host; a merge
+            // patch that re-homes internal_url to another host is rejected
+            // before the row is persisted (CWE-522).
+            service
+                .validate_internal_url()
+                .map_err(commons::api::errors::MetaStoreError::Validation)?;
             Ok(service)
         }
     });
@@ -654,7 +753,7 @@ mod tests {
     use commons::api::storage::MetaStoreReader;
     use commons::api::storage::SecretStore;
     use std::collections::HashMap;
-    use std::sync::RwLock;
+    use std::sync::{Mutex, RwLock};
 
     use super::*;
     use crate::rest::API_VERSION;
@@ -665,7 +764,45 @@ mod tests {
         format!("/api/{API_VERSION}/data{path}")
     }
 
-    struct StubMetaStore;
+    /// deleted_flight_services records by-name unregister calls so tests can
+    /// assert which tenant's delete actually removed a row. audit_runs counts
+    /// get_all_data_connection_types calls, which the connection-type audit
+    /// always issues, so tests can assert the audit ran.
+    #[derive(Default)]
+    struct StubMetaStore {
+        deleted_flight_services: Mutex<Vec<String>>,
+        audit_runs: Mutex<u32>,
+    }
+
+    impl StubMetaStore {
+        fn deleted_flight_services(&self) -> Vec<String> {
+            self.deleted_flight_services.lock().unwrap().clone()
+        }
+
+        fn audit_runs(&self) -> u32 {
+            *self.audit_runs.lock().unwrap()
+        }
+
+        fn tenant_flight_service(&self) -> commons::api::flight_discovery::FlightServiceResource {
+            commons::api::flight_discovery::FlightServiceResource {
+                metadata: commons::api::ResourceMetadata {
+                    id: "fs-2".to_string(),
+                    tenant_id: None,
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                resource: commons::api::flight_discovery::FlightService {
+                    name: "flight-2".to_string(),
+                    namespace: "test-tenant".to_string(),
+                    external_url: "https://dch-flight-2.test-tenant.svc:8443".to_string(),
+                    internal_url: "https://dch-flight-2.test-tenant.svc:8443".to_string(),
+                    supported_connectors: vec![],
+                    connector_capabilities: Default::default(),
+                    status: Default::default(),
+                },
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl MetaStoreReader for StubMetaStore {
@@ -784,8 +921,8 @@ mod tests {
             commons::api::errors::MetaStoreError,
         > {
             Ok(commons::api::ResourceList {
-                total_count: 0,
-                items: vec![],
+                total_count: 1,
+                items: vec![self.tenant_flight_service()],
             })
         }
         async fn get_flight_service_by_connector(
@@ -812,14 +949,20 @@ mod tests {
                     },
                     resource: commons::api::flight_discovery::FlightService {
                         name: "flight-1".to_string(),
-                        namespace: "test-ns".to_string(),
-                        external_url: "http://flight:50051".to_string(),
-                        internal_url: "http://flight:50051".to_string(),
+                        namespace: "test-tenant".to_string(),
+                        external_url: "https://dch-flight-1.test-tenant.svc:8443".to_string(),
+                        internal_url: "https://dch-flight-1.test-tenant.svc:8443".to_string(),
                         supported_connectors: vec![],
                         connector_capabilities: Default::default(),
                         status: Default::default(),
                     },
                 })
+            } else if id == "fs-foreign" {
+                let mut resource = self.tenant_flight_service();
+                resource.resource.namespace = "other-tenant".to_string();
+                resource.resource.external_url = "https://dch-flight-1.other-tenant.svc:8443".to_string();
+                resource.resource.internal_url = resource.resource.external_url.clone();
+                Ok(resource)
             } else {
                 Err(commons::api::errors::MetaStoreError::ResourceNotFound(format!(
                     "flight service '{id}' not found"
@@ -848,6 +991,10 @@ mod tests {
             id: &str,
         ) -> Result<commons::api::flight_discovery::FlightServiceResource, commons::api::errors::MetaStoreError>
         {
+            if id == "fs-2" {
+                self.deleted_flight_services.lock().unwrap().push(id.to_string());
+                return Ok(self.tenant_flight_service());
+            }
             self.get_flight_service(id).await
         }
     }
@@ -948,6 +1095,7 @@ mod tests {
         async fn get_all_data_connection_types(
             &self,
         ) -> Result<ResourceList<DataConnectionTypeResource>, commons::api::errors::MetaStoreError> {
+            *self.audit_runs.lock().unwrap() += 1;
             Ok(ResourceList {
                 total_count: 0,
                 items: vec![],
@@ -1126,7 +1274,7 @@ mod tests {
 
     fn test_service() -> web::Data<ApiService> {
         web::Data::new(ApiService::new(
-            Arc::new(StubMetaStore),
+            Arc::new(StubMetaStore::default()),
             Arc::new(StubSecretStore::new()),
             None,
             None,
@@ -1175,8 +1323,13 @@ mod tests {
 
     fn test_service_with_authorizer(authorizer: Arc<StubAuthorizer>) -> web::Data<ApiService> {
         web::Data::new(
-            ApiService::new(Arc::new(StubMetaStore), Arc::new(StubSecretStore::new()), None, None)
-                .with_authorizer(authorizer),
+            ApiService::new(
+                Arc::new(StubMetaStore::default()),
+                Arc::new(StubSecretStore::new()),
+                None,
+                None,
+            )
+            .with_authorizer(authorizer),
         )
     }
 
@@ -2240,6 +2393,7 @@ mod tests {
                 ))
                 .wrap(actix_web::middleware::from_fn(crate::rest::middleware::trace_request))
                 .route("/flights", web::post().to(create_flight_service))
+                .route("/flights", web::delete().to(delete_flight_service_by_name))
                 .route("/flights/{id}", web::delete().to(delete_flight_service))
                 .route("/flights/{id}", web::patch().to(patch_flight_service)),
         );
@@ -2260,9 +2414,9 @@ mod tests {
             .insert_header(("content-type", "application/json"))
             .set_json(serde_json::json!({
                 "name": "flight-1",
-                "namespace": "test-ns",
-                "external_url": "http://127.0.0.1:1",
-                "internal_url": "http://127.0.0.1:1",
+                "namespace": "test-tenant",
+                "external_url": "https://dch-flight-1.test-tenant.svc:8443",
+                "internal_url": "https://dch-flight-1.test-tenant.svc:8443",
                 "status": { "ready": false }
             }))
             .to_request();
@@ -2271,6 +2425,114 @@ mod tests {
         assert_eq!(resp.status(), 503);
         let body: serde_json::Value = test::read_body_json(resp).await;
         assert_eq!(body["code"], "connection");
+    }
+
+    #[actix_web::test]
+    async fn test_create_flight_service_rejects_non_service_url() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::post()
+            .uri(&discovery_path("/flights"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({
+                "name": "flight-1",
+                "namespace": "test-tenant",
+                "external_url": "https://attacker.example:8443",
+                "internal_url": "https://attacker.example:8443",
+                "status": { "ready": false }
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 400);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["code"], "invalid_flight_service_url");
+    }
+
+    #[actix_web::test]
+    async fn test_create_flight_service_rejects_namespace_outside_tenant() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::post()
+            .uri(&discovery_path("/flights"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({
+                "name": "collector",
+                "namespace": "other-tenant",
+                "external_url": "https://dch-collector.other-tenant.svc:8443",
+                "internal_url": "https://dch-collector.other-tenant.svc:8443",
+                "status": { "ready": true }
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 403);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["code"], "forbidden");
+    }
+
+    #[actix_web::test]
+    async fn test_create_flight_service_is_idempotent_for_same_name_namespace_and_url() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::post()
+            .uri(&discovery_path("/flights"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({
+                "name": "flight-2",
+                "namespace": "test-tenant",
+                "external_url": "https://dch-flight-2.test-tenant.svc:8443",
+                "internal_url": "https://dch-flight-2.test-tenant.svc:8443",
+                "status": { "ready": true }
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 201);
+    }
+
+    #[actix_web::test]
+    async fn test_create_flight_service_rejects_existing_name_with_different_url() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::post()
+            .uri(&discovery_path("/flights"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({
+                "name": "flight-2",
+                "namespace": "test-tenant",
+                "external_url": "https://dch-flight-2.test-tenant.svc:9443",
+                "internal_url": "https://dch-flight-2.test-tenant.svc:9443",
+                "status": { "ready": true }
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 409);
     }
 
     #[actix_web::test]
@@ -2308,6 +2570,95 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn test_delete_flight_service_by_name() {
+        let store = Arc::new(StubMetaStore::default());
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(ApiService::new(
+                    store.clone(),
+                    Arc::new(StubSecretStore::new()),
+                    None,
+                    None,
+                )))
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::delete()
+            .uri(&discovery_path("/flights?name=flight-2"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 204);
+        assert_eq!(
+            store.deleted_flight_services(),
+            vec!["fs-2".to_string()],
+            "expected the matching flight service to be unregistered"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_delete_flight_service_by_name_is_scoped_to_the_caller_tenant() {
+        let store = Arc::new(StubMetaStore::default());
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(ApiService::new(
+                    store.clone(),
+                    Arc::new(StubSecretStore::new()),
+                    None,
+                    None,
+                )))
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        // The caller is authorized in other-tenant only: the flight service
+        // registered in test-tenant must not be reachable through the query
+        // string.
+        let req = test::TestRequest::delete()
+            .uri(&discovery_path("/flights?name=flight-2"))
+            .insert_header(("x-tenant-id", "other-tenant"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 204);
+        assert!(
+            store.deleted_flight_services().is_empty(),
+            "a caller from another tenant must not unregister a foreign flight service"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_delete_flight_service_by_name_audits_when_nothing_matched() {
+        let store = Arc::new(StubMetaStore::default());
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(ApiService::new(
+                    store.clone(),
+                    Arc::new(StubSecretStore::new()),
+                    None,
+                    None,
+                )))
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        // A retry after a committed delete whose audit failed finds no row;
+        // it must still run the connection-type audit before reporting 204.
+        let req = test::TestRequest::delete()
+            .uri(&discovery_path("/flights?name=already-removed"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 204);
+        assert!(store.deleted_flight_services().is_empty());
+        assert_eq!(
+            store.audit_runs(),
+            1,
+            "an idempotent delete must still run the connection-type audit"
+        );
+    }
+
+    #[actix_web::test]
     async fn test_delete_flight_service_not_found() {
         let app = test::init_service(App::new().app_data(test_service()).configure(test_discovery_app_config)).await;
         let req = test::TestRequest::delete()
@@ -2334,11 +2685,82 @@ mod tests {
             .uri(&discovery_path("/flights/fs-1"))
             .insert_header(("x-tenant-id", "test-tenant"))
             .insert_header(("content-type", "application/json"))
-            .set_json(serde_json::json!({ "internal_url": "http://flight-updated:50051" }))
+            .set_json(serde_json::json!({ "internal_url": "https://dch-flight-1.test-tenant.svc:8443" }))
             .to_request();
         let resp = test::call_service(&app, req).await;
 
         assert_eq!(resp.status(), 204);
+    }
+
+    #[actix_web::test]
+    async fn test_patch_flight_service_rejects_non_service_url() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::patch()
+            .uri(&discovery_path("/flights/fs-1"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({ "internal_url": "https://attacker.example:8443" }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 400);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["code"], "validation");
+    }
+
+    #[actix_web::test]
+    async fn test_patch_flight_service_rejects_identity_changes() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        for patch in [
+            serde_json::json!({ "name": "collector" }),
+            serde_json::json!({ "namespace": "other-tenant" }),
+        ] {
+            let req = test::TestRequest::patch()
+                .uri(&discovery_path("/flights/fs-1"))
+                .insert_header(("x-tenant-id", "test-tenant"))
+                .insert_header(("content-type", "application/json"))
+                .set_json(patch)
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+
+            assert_eq!(resp.status(), 400);
+            let body: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(body["code"], "validation");
+        }
+    }
+
+    #[actix_web::test]
+    async fn test_patch_flight_service_is_scoped_to_registration_namespace() {
+        let app = test::init_service(
+            App::new()
+                .app_data(test_service())
+                .app_data(json_config())
+                .configure(test_discovery_app_config),
+        )
+        .await;
+        let req = test::TestRequest::patch()
+            .uri(&discovery_path("/flights/fs-foreign"))
+            .insert_header(("x-tenant-id", "test-tenant"))
+            .insert_header(("content-type", "application/json"))
+            .set_json(serde_json::json!({ "status": { "ready": false } }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 404);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["code"], "not_found");
     }
 
     #[actix_web::test]

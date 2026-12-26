@@ -16,6 +16,9 @@ pub(crate) struct ApiService {
     pub secret_store: Arc<dyn SecretStore + Send + Sync>,
     pub flight_ca_cert: Option<Vec<u8>>,
     pub service_account_token_file: Option<String>,
+    /// Host of the platform Flight service, the only endpoint the pod's
+    /// service-account token is presented to. `None` trusts no endpoint.
+    trusted_flight_address: Option<String>,
     pub authorizer: Option<Arc<dyn RequestAuthorizer>>,
     flight_clients: FlightClientCache,
 }
@@ -32,9 +35,18 @@ impl ApiService {
             secret_store,
             flight_ca_cert,
             service_account_token_file,
+            trusted_flight_address: None,
             authorizer: None,
             flight_clients: FlightClientCache::new(),
         }
+    }
+
+    /// with_trusted_flight_address marks the platform Flight service host as
+    /// the only Flight endpoint that receives this pod's service-account
+    /// token. Registered Flight services are untrusted (CWE-522).
+    pub fn with_trusted_flight_address(mut self, address: Option<String>) -> Self {
+        self.trusted_flight_address = address.filter(|value| !value.is_empty());
+        self
     }
 
     /// with_authorizer enables requester checks on secret references. When no
@@ -55,11 +67,14 @@ impl ApiService {
     pub async fn flight_client(&self, endpoint: &str) -> Arc<dyn FlightDataClient + Send + Sync> {
         self.flight_clients
             .get_or_create(endpoint, || {
-                Arc::new(FlightClient::new(
-                    endpoint.to_string(),
-                    self.flight_ca_cert.clone(),
-                    self.service_account_token_file.clone(),
-                ))
+                Arc::new(
+                    FlightClient::new(
+                        endpoint.to_string(),
+                        self.flight_ca_cert.clone(),
+                        self.service_account_token_file.clone(),
+                    )
+                    .with_trusted_flight_address(self.trusted_flight_address.clone()),
+                )
             })
             .await
     }

@@ -298,7 +298,8 @@ pub async fn start_server(
         .await?;
         tower::util::Either::Left(AuthLayer::new(
             Arc::new(kube_auth),
-            auth.discovery_service_account.clone(),
+            auth.trusted_rest_principal.clone(),
+            auth.allow_unauthenticated_readiness,
             audit,
         ))
     } else {

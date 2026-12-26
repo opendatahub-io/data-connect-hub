@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -45,6 +46,10 @@ import (
 )
 
 const testRestDeploymentName = "dch-rest-service"
+
+// testBrokenCustomDeployment is the deployment name a customConnectors entry
+// named "broken" on an instance named "instance" renders to.
+const testBrokenCustomDeployment = "dch-instance-broken"
 
 func applicationTestClient(t *testing.T, objects ...client.Object) client.Client {
 	t.Helper()
@@ -310,10 +315,161 @@ func TestPendingDeployments(t *testing.T) {
 				objects = append(objects, d)
 			}
 			r := &DataConnectServiceReconciler{Client: applicationTestClient(t, objects...)}
-			pending, failed, err := r.pendingDeployments(ctx, service)
+			pending, failed, err := r.pendingBuiltinDeployments(ctx, service)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantPending, len(pending) > 0)
 			require.Equal(t, tc.wantFailed, len(failed) > 0)
+		})
+	}
+}
+
+func TestCustomConnectorDeploymentReadiness(t *testing.T) {
+	ctx := context.Background()
+	service := applicationTestService("infra", "instance")
+	service.Spec.CustomConnectors = []dchv1alpha1.CustomConnector{
+		{Name: "broken", Image: "example.com/broken:1"},
+		{Name: "healthy", Image: "example.com/healthy:1"},
+	}
+	deployment := func(name string) *appsv1.Deployment {
+		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: service.Namespace, Generation: 1,
+			OwnerReferences: []metav1.OwnerReference{{UID: service.UID, Controller: ptr.To(true)}},
+		}, Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))}, Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1, Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1,
+		}}
+	}
+	healthy := deployment("dch-instance-healthy")
+
+	t.Run("pending and failed entries are reported and gate registration", func(t *testing.T) {
+		r := &DataConnectServiceReconciler{Client: applicationTestClient(t, healthy)}
+		ready, pending, failed, err := r.customConnectorDeploymentReadiness(ctx, service)
+		require.NoError(t, err)
+		require.False(t, ready["broken"], "missing deployment must not be ready")
+		require.True(t, ready["healthy"])
+		require.Equal(t, []string{testBrokenCustomDeployment}, pending)
+		require.Empty(t, failed)
+	})
+
+	t.Run("failed deployment conditions mark the entry failed", func(t *testing.T) {
+		broken := deployment(testBrokenCustomDeployment)
+		broken.Status.ReadyReplicas = 0
+		broken.Status.AvailableReplicas = 0
+		broken.Status.Conditions = []appsv1.DeploymentCondition{{
+			Type: appsv1.DeploymentReplicaFailure, Status: corev1.ConditionTrue,
+		}}
+		r := &DataConnectServiceReconciler{Client: applicationTestClient(t, healthy, broken)}
+		ready, pending, failed, err := r.customConnectorDeploymentReadiness(ctx, service)
+		require.NoError(t, err)
+		require.False(t, ready["broken"])
+		require.Equal(t, []string{testBrokenCustomDeployment}, pending)
+		require.Equal(t, []string{testBrokenCustomDeployment}, failed)
+	})
+}
+
+func TestSetCustomConnectorDegradedCondition(t *testing.T) {
+	r := &DataConnectServiceReconciler{}
+	degraded := func(t *testing.T, custom customConnectorState, builtinReady bool) *metav1.Condition {
+		t.Helper()
+		cr := applicationTestService("infra", "instance")
+		r.setCondition(cr, conditionTypeDegraded, metav1.ConditionFalse, "WaitingForDeployments", "Deployments are starting")
+		r.setCustomConnectorDegradedCondition(cr, custom, builtinReady)
+		return meta.FindStatusCondition(cr.Status.Conditions, conditionTypeDegraded)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		custom        customConnectorState
+		builtinReady  bool
+		wantStatus    metav1.ConditionStatus
+		wantReason    string
+		wantSubstring string
+	}{
+		{
+			name:       "healthy while built-ins start",
+			custom:     customConnectorState{pending: []string{testBrokenCustomDeployment}},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: "WaitingForDeployments",
+		},
+		{
+			name:         "pending once built-ins are ready",
+			custom:       customConnectorState{pending: []string{testBrokenCustomDeployment}},
+			builtinReady: true,
+			wantStatus:   metav1.ConditionTrue,
+			wantReason:   "CustomConnectorUnavailable",
+		},
+		{
+			name:       "failed deployment degrades even while built-ins start",
+			custom:     customConnectorState{failed: []string{testBrokenCustomDeployment}},
+			wantStatus: metav1.ConditionTrue,
+			wantReason: "CustomConnectorUnavailable",
+		},
+		{
+			name:          "reconcile error",
+			custom:        customConnectorState{reconcileErr: fmt.Errorf("rendering custom connector broken: boom")},
+			wantStatus:    metav1.ConditionTrue,
+			wantReason:    "CustomConnectorError",
+			wantSubstring: "boom",
+		},
+		{
+			name:          "registration error",
+			custom:        customConnectorState{registrationErr: fmt.Errorf("registering custom connector flight service: boom")},
+			wantStatus:    metav1.ConditionTrue,
+			wantReason:    "FlightRegistrationError",
+			wantSubstring: "boom",
+		},
+		{
+			name:       "no error leaves condition untouched",
+			custom:     customConnectorState{},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: "WaitingForDeployments",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cond := degraded(t, tc.custom, tc.builtinReady)
+			require.NotNil(t, cond)
+			require.Equal(t, tc.wantStatus, cond.Status)
+			require.Equal(t, tc.wantReason, cond.Reason)
+			if tc.wantSubstring != "" {
+				require.Contains(t, cond.Message, tc.wantSubstring)
+			}
+		})
+	}
+}
+
+func TestDeploymentsDegraded(t *testing.T) {
+	r := &DataConnectServiceReconciler{}
+	withDegraded := func(reason string) *dchv1alpha1.DataConnectService {
+		cr := applicationTestService("infra", "instance")
+		r.setCondition(cr, conditionTypeDegraded, metav1.ConditionTrue, reason, "message")
+		return cr
+	}
+	previouslyReady := func() *dchv1alpha1.DataConnectService {
+		cr := applicationTestService("infra", "instance")
+		r.setCondition(cr, conditionTypeReady, metav1.ConditionTrue, "Ready", "All resources reconciled and ready")
+		return cr
+	}
+
+	for _, tc := range []struct {
+		name   string
+		cr     *dchv1alpha1.DataConnectService
+		failed []string
+		want   bool
+	}{
+		{name: "failed deployments", cr: applicationTestService("infra", "instance"), failed: []string{testRestDeploymentName}, want: true},
+		{name: "previously ready", cr: previouslyReady(), want: true},
+		{name: "sticky built-in outage", cr: withDegraded("DeploymentsUnavailable"), want: true},
+		{name: "custom connector unavailable does not count", cr: withDegraded("CustomConnectorUnavailable"), want: false},
+		{name: "custom connector error does not count", cr: withDegraded("CustomConnectorError"), want: false},
+		{name: "flight registration error does not count", cr: withDegraded("FlightRegistrationError"), want: false},
+		{name: "cleared degradation", cr: func() *dchv1alpha1.DataConnectService {
+			cr := applicationTestService("infra", "instance")
+			r.setCondition(cr, conditionTypeDegraded, metav1.ConditionFalse, "Reconciled", "No errors")
+			return cr
+		}(), want: false},
+		{name: "clean", cr: applicationTestService("infra", "instance"), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, deploymentsDegraded(tc.cr, tc.failed))
 		})
 	}
 }

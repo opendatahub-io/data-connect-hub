@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
+	sigyaml "sigs.k8s.io/yaml"
 )
 
 const (
@@ -73,7 +74,7 @@ const (
 	testFlightImageParam              = "FLIGHT_IMAGE"
 	testSpecKey                       = "spec"
 	testNamespace                     = "test-ns"
-	testFlightServiceCA               = "flight-service-ca"
+	testServiceCABundle               = "service-ca-bundle"
 )
 
 func flightServiceConfigMap(configTOML string) *unstructured.Unstructured {
@@ -581,12 +582,15 @@ port = 8080
 	}
 }
 
-func TestSetConfigMapDiscoveryServiceAccount(t *testing.T) {
+func TestSetConfigMapTrustedRestPrincipal(t *testing.T) {
 	configMap := configMapWithTOML(`[auth]
 enabled = true
-discovery_service_account = "old-identity"
 `)
 	configMap.SetName("dch-default-dcs-flight-config")
+	unrelated := configMapWithTOML(`[auth]
+enabled = true
+`)
+	unrelated.SetName("unrelated-config")
 	serviceAccount := &unstructured.Unstructured{Object: map[string]any{
 		testKindKey: kindServiceAccount,
 		"metadata": map[string]any{
@@ -594,15 +598,62 @@ discovery_service_account = "old-identity"
 		},
 	}}
 
-	if err := setConfigMapDiscoveryServiceAccount([]*unstructured.Unstructured{serviceAccount, configMap}, "test-namespace", "default-dcs-flight"); err != nil {
+	resources := []*unstructured.Unstructured{serviceAccount, configMap, unrelated}
+	if err := setConfigMapTrustedRestPrincipal(resources, "test-namespace", "default-dcs-flight"); err != nil {
 		t.Fatal(err)
 	}
 	auth, ok := parsedConfigMapTOML(t, configMap)["auth"].(map[string]any)
 	if !ok {
 		t.Fatal("expected [auth] table")
 	}
-	if got, want := auth["discovery_service_account"], "system:serviceaccount:test-namespace:dch-rest-service-sa"; got != want {
-		t.Errorf("discovery_service_account = %v, want %q", got, want)
+	if got, want := auth["trusted_rest_principal"], "system:serviceaccount:test-namespace:dch-rest-service-sa"; got != want {
+		t.Errorf("trusted_rest_principal = %v, want %q", got, want)
+	}
+	if _, exists := parsedConfigMapTOML(t, unrelated)["auth"].(map[string]any)["trusted_rest_principal"]; exists {
+		t.Error("unrelated ConfigMap must not carry trusted_rest_principal")
+	}
+}
+
+func TestSetConfigMapTrustedRestPrincipalWithoutServiceAccount(t *testing.T) {
+	configMap := configMapWithTOML(`[auth]
+enabled = true
+`)
+
+	if err := setConfigMapTrustedRestPrincipal([]*unstructured.Unstructured{configMap}, "test-namespace", "default-dcs-flight"); err != nil {
+		t.Fatal(err)
+	}
+	auth, ok := parsedConfigMapTOML(t, configMap)["auth"].(map[string]any)
+	if !ok {
+		t.Fatal("expected [auth] table")
+	}
+	if _, exists := auth["trusted_rest_principal"]; exists {
+		t.Error("trusted_rest_principal must stay unset when no REST service account is rendered")
+	}
+}
+
+func TestSetConfigMapUnauthenticatedReadiness(t *testing.T) {
+	configMap := configMapWithTOML(`[auth]
+enabled = true
+`)
+	noAuth := configMapWithTOML(`[server]
+port = 8443
+`)
+
+	if err := setConfigMapUnauthenticatedReadiness([]*unstructured.Unstructured{configMap, noAuth}); err != nil {
+		t.Fatal(err)
+	}
+	auth, ok := parsedConfigMapTOML(t, configMap)["auth"].(map[string]any)
+	if !ok {
+		t.Fatal("expected [auth] table")
+	}
+	if got := auth["allow_unauthenticated_readiness"]; got != true {
+		t.Errorf("allow_unauthenticated_readiness = %v, want true", got)
+	}
+	if _, exists := auth["trusted_rest_principal"]; exists {
+		t.Error("custom connector ConfigMap must never carry trusted_rest_principal")
+	}
+	if got := parsedConfigMapTOML(t, noAuth)["server"].(map[string]any)["port"]; got != int64(8443) {
+		t.Errorf("ConfigMap without [auth] was changed unexpectedly; server.port = %v", got)
 	}
 }
 
@@ -1540,6 +1591,71 @@ func TestRenderFlightServicePreservesContainerImages(t *testing.T) {
 	}
 }
 
+// TestRenderFlightServicePreservesCABundleReference verifies that the shared
+// service-CA bundle ConfigMap keeps its name and stays referenced by both the
+// REST and per-CR Flight Deployments after the flight-service rename. A
+// ConfigMap name containing the "flight-service" substring would be corrupted
+// into a nonexistent reference and leave the Flight pods stuck in
+// ContainerCreating.
+func TestRenderFlightServicePreservesCABundleReference(t *testing.T) {
+	manifestsPath := filepath.Join("..", "..", "..", "config")
+	resources, err := renderKustomization(manifestsPath, filepath.Join(manifestsPath, testBaseManifest), nil, nil)
+	if err != nil {
+		t.Fatalf("rendering base: %v", err)
+	}
+
+	crName := "e2e-dataconnectservice"
+	resources = renderFlightService(resources, crName)
+
+	bundleName := "dch-service-ca-bundle"
+	bundleFound := false
+	for _, obj := range resources {
+		if obj.GetKind() == kindConfigMap && obj.GetName() == bundleName {
+			bundleFound = true
+			break
+		}
+	}
+	if !bundleFound {
+		t.Errorf("ConfigMap %q not found in rendered resources", bundleName)
+	}
+
+	volumesByDeployment := map[string]map[string]any{}
+	for _, obj := range resources {
+		if obj.GetKind() != kindDeployment {
+			continue
+		}
+		volumes, found, _ := unstructured.NestedSlice(obj.Object, "spec", testTemplateKey, "spec", "volumes")
+		if !found {
+			continue
+		}
+		for _, raw := range volumes {
+			volume, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if cm, ok := volume["configMap"].(map[string]any); ok && cm[resourceNameField] == bundleName {
+				volumesByDeployment[obj.GetName()] = volume
+			}
+		}
+	}
+
+	flightVolume, ok := volumesByDeployment["dch-"+crName+"-flight"]
+	if !ok {
+		t.Fatalf("flight Deployment volume referencing ConfigMap %q not found after rename", bundleName)
+	}
+	if flightVolume[resourceNameField] != "service-ca" {
+		t.Errorf("flight Deployment CA volume name = %q, want %q", flightVolume[resourceNameField], "service-ca")
+	}
+
+	restVolume, ok := volumesByDeployment["dch-"+nameRestService]
+	if !ok {
+		t.Fatalf("REST Deployment volume referencing ConfigMap %q not found", bundleName)
+	}
+	if restVolume[resourceNameField] != "flight-ca" {
+		t.Errorf("REST Deployment CA volume name = %q, want %q", restVolume[resourceNameField], "flight-ca")
+	}
+}
+
 func renderedContainerImage(resources []*unstructured.Unstructured, containerName string) (string, bool) {
 	for _, obj := range resources {
 		if obj.GetKind() != kindDeployment {
@@ -1767,7 +1883,7 @@ func TestAnnotateDeploymentsWithContentHash_FallsBackToLiveConfigMap(t *testing.
 	_ = corev1.AddToScheme(s)
 
 	liveCA := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: testFlightServiceCA, Namespace: testNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: testServiceCABundle, Namespace: testNamespace},
 		Data:       map[string]string{"service-ca.crt": "-----BEGIN CERTIFICATE-----\nMIIC...\n-----END CERTIFICATE-----\n"},
 	}
 	fakeClient := fake.NewClientBuilder().WithScheme(s).WithObjects(liveCA).Build()
@@ -1776,7 +1892,7 @@ func TestAnnotateDeploymentsWithContentHash_FallsBackToLiveConfigMap(t *testing.
 	emptyCA := &unstructured.Unstructured{Object: map[string]any{
 		testKindKey: kindConfigMap,
 		testMetadataKey: map[string]any{
-			resourceNameField: testFlightServiceCA,
+			resourceNameField: testServiceCABundle,
 		},
 		testDataKey: map[string]any{},
 	}}
@@ -1794,7 +1910,7 @@ func TestAnnotateDeploymentsWithContentHash_FallsBackToLiveConfigMap(t *testing.
 					"volumes": []any{
 						map[string]any{
 							resourceNameField: "flight-ca",
-							"configMap":       map[string]any{resourceNameField: testFlightServiceCA},
+							"configMap":       map[string]any{resourceNameField: testServiceCABundle},
 						},
 					},
 				},
@@ -1812,5 +1928,69 @@ func TestAnnotateDeploymentsWithContentHash_FallsBackToLiveConfigMap(t *testing.
 	)
 	if !found || annotations[annotationConfigHash] == "" {
 		t.Fatal("expected hash annotation from live-fetched CA ConfigMap")
+	}
+}
+
+func TestBuildGatewayPatchesEscapesHostileValues(t *testing.T) {
+	hostile := &dchv1alpha1.Gateway{
+		Name:      "gw # comment\nrules: []",
+		Namespace: "ns: ns",
+	}
+
+	patches, err := buildGatewayPatches(hostile)
+	if err != nil {
+		t.Fatalf("buildGatewayPatches failed: %v", err)
+	}
+	if len(patches) != 1 {
+		t.Fatalf("expected one patch, got %d", len(patches))
+	}
+
+	var parsed map[string]any
+	if err := sigyaml.Unmarshal([]byte(patches[0].Patch), &parsed); err != nil {
+		t.Fatalf("the marshalled patch must stay parseable YAML: %v", err)
+	}
+
+	if parsed["apiVersion"] != gatewayAPIGroup+"/v1" || parsed["kind"] != kindHTTPRoute {
+		t.Fatalf("unexpected patch GVK: %v / %v", parsed["apiVersion"], parsed["kind"])
+	}
+	metadata, ok := parsed["metadata"].(map[string]any)
+	if !ok || metadata["name"] != nameDataConnectHub {
+		t.Fatalf("expected patch to target the %s HTTPRoute, got %v", nameDataConnectHub, parsed["metadata"])
+	}
+	spec, ok := parsed["spec"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected a spec in the patch, got %v", parsed["spec"])
+	}
+	parentRefs, ok := spec["parentRefs"].([]any)
+	if !ok || len(parentRefs) != 1 {
+		t.Fatalf("expected one parentRef in the patch, got %v", spec["parentRefs"])
+	}
+	ref, ok := parentRefs[0].(map[string]any)
+	if !ok {
+		t.Fatalf("expected a parentRef mapping, got %v", parentRefs[0])
+	}
+	if ref["name"] != hostile.Name {
+		t.Errorf("parentRef name must be the literal spec value, got %q", ref["name"])
+	}
+	if ref["namespace"] != hostile.Namespace {
+		t.Errorf("parentRef namespace must be the literal spec value, got %q", ref["namespace"])
+	}
+
+	// The hostile values must not have injected any keys into the patch.
+	if _, ok := spec["rules"]; ok {
+		t.Error("hostile Gateway name must not inject a rules key into the patch")
+	}
+	if _, ok := spec["backendRefs"]; ok {
+		t.Error("hostile Gateway name must not inject a backendRefs key into the patch")
+	}
+}
+
+func TestBuildGatewayPatchesNilGateway(t *testing.T) {
+	patches, err := buildGatewayPatches(nil)
+	if err != nil {
+		t.Fatalf("buildGatewayPatches failed: %v", err)
+	}
+	if len(patches) != 0 {
+		t.Fatalf("expected no patches for a nil Gateway, got %d", len(patches))
 	}
 }

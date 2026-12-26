@@ -78,4 +78,8 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/latchset/kryoptic",
     "https://github.com/praxis-proxy/sqlx",
+    # The custom-connector sample workspace resolves its dependencies to the
+    # project repository itself (see make container-sample); cargo deny runs
+    # against that standalone workspace too.
+    "https://github.com/opendatahub-io/data-connect-hub",
 ]

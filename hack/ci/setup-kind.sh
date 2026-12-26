@@ -23,6 +23,10 @@ kubeadmConfigPatches:
       extraArgs:
         service-account-issuer: https://kubernetes.default.svc
 nodes:
+# The tenant datasource stack's CPU requests exceed a single node's
+# allocatable CPU on a 4-core runner, so the workloads spread across a
+# control-plane and a worker. The NodePort mappings below stay on the
+# control-plane; kube-proxy routes NodePort traffic to pods on any node.
 - role: control-plane
   extraPortMappings:
   - containerPort: ${CI_GATEWAY_NODE_PORT}
@@ -37,6 +41,7 @@ nodes:
   - containerPort: ${CI_JAEGER_NODE_PORT}
     hostPort: ${CI_JAEGER_LOCAL_PORT}
     protocol: TCP
+- role: worker
 EOF
 
 kind create cluster --name "$CI_KIND_CLUSTER_NAME" --config "$kind_config_file"
@@ -63,13 +68,17 @@ kubectl create ns istio-system 2>/dev/null || true
 helm upgrade --install istio-base oci://ghcr.io/istio/release/charts/base \
     --version "${CI_ISTIO_VERSION}" -n istio-system --wait >/dev/null
 # NOTE: unlike the charts previously published to the GCS helm repo, the
-# current istiod chart uses flat top-level values (env.*), not pilot.env.*.
-# Both PILOT_ENABLE_GATEWAY_API* flags default to true since istio 1.23;
-# they are set explicitly for clarity.
+# current istiod chart uses flat top-level values (env.*, resources.*), not
+# pilot.env.*. Both PILOT_ENABLE_GATEWAY_API* flags default to true since
+# istio 1.23; they are set explicitly for clarity. The e2e cluster's CPU
+# request budget is tight and istiod's default 500m request is oversized for
+# this single test mesh, so it is lowered; no limits are set, so the actual
+# usage is unaffected.
 helm upgrade --install istiod oci://ghcr.io/istio/release/charts/istiod \
     --version "${CI_ISTIO_VERSION}" -n istio-system --wait \
     --set env.PILOT_ENABLE_GATEWAY_API=true \
-    --set env.PILOT_ENABLE_GATEWAY_API_DEPLOYMENT_CONTROLLER=true >/dev/null
+    --set env.PILOT_ENABLE_GATEWAY_API_DEPLOYMENT_CONTROLLER=true \
+    --set resources.requests.cpu=200m >/dev/null
 
 kubectl rollout status deployment/istiod -n istio-system --timeout=300s
 
