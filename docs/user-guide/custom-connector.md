@@ -21,13 +21,14 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     - [Connector Log](#connector-log)
     - [Controller Log](#controller-log)
     - [Summary](#summary)
-  - [Building Custom Connector](#building-custom-connector)
+  - [Building Custom Connector \[WIP\]](#building-custom-connector-wip)
     - [`main.rs`](#mainrs)
     - [`connector.rs`](#connectorrs)
       - [`FlightConnector`](#flightconnector)
       - [`DataReader`](#datareader)
   - [Maintaining Custom Connector](#maintaining-custom-connector)
     - [Updating Names](#updating-names)
+    - [Upgrading the Connector Image](#upgrading-the-connector-image)
     - [CI Workflows](#ci-workflows)
     - [Staying in sync with upstream DCH](#staying-in-sync-with-upstream-dch)
     - [Upgrading DCH](#upgrading-dch)
@@ -703,6 +704,9 @@ You should see similar to:
 
 
 ## Building Custom Connector [WIP]
+
+First, you should review [Connectors](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/connectors.md) for common connector concerns such as download limits, query timeouts, URL limits, etc ... and considering supporting similarly for your connectors.
+
 A connector has two main source files `main.rs` and `connector.rs`:
 
 ### `main.rs`
