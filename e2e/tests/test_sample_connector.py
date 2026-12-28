@@ -182,3 +182,100 @@ class TestSampleConnector:
         with pytest.raises(DCHServerError) as exc_info:
             rest_client.test_credentials(sample_connection_type.id, {"URI": "sample://unused"})
         assert exc_info.value.status_code == 502
+
+    def test_get_tables_lists_the_sample_table(
+        self,
+        sample_client: DataConnectClient,
+        sample_connection: DataConnection,
+    ) -> None:
+        """CommandGetTables reaches the sample Flight service through the Gateway.
+
+        The platform wraps the connector's ``list_tables`` output into the
+        Flight SQL result set; SQL clients and BI tools see the sample's
+        single table.
+        """
+        table = sample_client.get_tables(sample_connection.id)
+        assert isinstance(table, pa.Table)
+        assert set(table.column_names) >= {"catalog_name", "db_schema_name", "table_name", "table_type"}
+        assert table.column("table_name").to_pylist() == ["sample_data"]
+        assert table.column("table_type").to_pylist() == ["TABLE"]
+
+    def test_get_tables_include_schema_returns_the_table_layout(
+        self,
+        sample_client: DataConnectClient,
+        sample_connection: DataConnection,
+    ) -> None:
+        """include_schema=True returns valid IPC schema bytes for the table."""
+        table = sample_client.get_tables(sample_connection.id, include_schema=True)
+        assert "table_schema" in table.column_names
+        assert table.num_rows == 1
+
+        schema_bytes = table.column("table_schema")[0].as_py()
+        assert schema_bytes is not None and len(schema_bytes) > 0
+
+        schema = pa.ipc.read_schema(pa.BufferReader(schema_bytes))
+        assert [f.name for f in schema] == ["id", "message"]
+
+    def test_get_tables_filter_is_applied_by_the_connector(
+        self,
+        sample_client: DataConnectClient,
+        sample_connection: DataConnection,
+    ) -> None:
+        """The platform does not re-filter: the connector must apply the LIKE
+        pattern itself, so a non-matching pattern returns no rows and a
+        matching one still returns the table."""
+        matching = sample_client.get_tables(sample_connection.id, table_name_filter="sample_%")
+        assert matching.column("table_name").to_pylist() == ["sample_data"]
+
+        nonmatching = sample_client.get_tables(sample_connection.id, table_name_filter="nomatch%")
+        assert nonmatching.num_rows == 0
+
+    def test_direct_flight_binary_download_rejects_unknown_path(
+        self,
+        sample_client: DataConnectClient,
+        sample_binary_connection: DataConnection,
+    ) -> None:
+        """An unknown path fails at GetFlightInfo, before any bytes move.
+
+        ``can_read_binary`` runs during GetFlightInfo, so the sample's
+        NotFound rejection surfaces as a flight error and no DoGet ticket is
+        ever issued — the fail-fast contract the binary download limit
+        relies on.
+        """
+        flight_client_wrapper = sample_client._require_flight()
+        client = flight_client_wrapper._flight_connect()
+        try:
+            options = flight_client_wrapper._call_options(sample_binary_connection.id)
+            command = _encode_download_command("nonexistent.bin")
+            with pytest.raises((flight.FlightServerError, pa.ArrowKeyError)):
+                client.get_flight_info(flight.FlightDescriptor.for_command(command), options)
+        finally:
+            client.close()
+
+    def test_unauthenticated_direct_download_is_rejected(
+        self,
+        sample_client: DataConnectClient,
+        sample_provider: str,
+        tenant_id: str,
+    ) -> None:
+        """Anonymous callers on a custom Flight service get discovery and
+        readiness, never downloads.
+
+        The tokenless GetFlightInfo for the download command is rejected
+        with Unauthenticated by the sample's auth middleware. This pins the
+        security boundary: widening the anonymous allowance (or dropping
+        the download RPCs from it) fails this test.
+        """
+        client = sample_client._require_flight()._flight_connect()
+        try:
+            options = flight.FlightCallOptions(
+                headers=[
+                    (b"x-tenant-id", tenant_id.encode()),
+                    (b"x-custom-provider", sample_provider.encode()),
+                ]
+            )
+            command = _encode_download_command(SAMPLE_BINARY_PATH)
+            with pytest.raises(flight.FlightUnauthenticatedError):
+                client.get_flight_info(flight.FlightDescriptor.for_command(command), options)
+        finally:
+            client.close()

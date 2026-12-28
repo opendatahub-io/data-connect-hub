@@ -42,6 +42,41 @@ fn audit_query(audit: AuditConfig, query: &str) -> Option<String> {
     ))
 }
 
+/// sql_like_match reports whether `value` matches a SQL LIKE-style pattern
+/// (`%` matches any run of characters, `_` matches exactly one). The Flight
+/// service passes the CommandGetTables pattern through verbatim and does not
+/// re-filter results, so a connector must apply it itself — see
+/// `S3Reader::list_tables` for the same matcher against object keys.
+fn sql_like_match(value: &str, pattern: &str) -> bool {
+    let value: Vec<char> = value.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+
+    let (mut vi, mut pi) = (0usize, 0usize);
+    let (mut star_pi, mut star_vi): (Option<usize>, usize) = (None, 0);
+
+    while vi < value.len() {
+        if pi < pattern.len() && (pattern[pi] == '_' || pattern[pi] == value[vi]) {
+            vi += 1;
+            pi += 1;
+        } else if pi < pattern.len() && pattern[pi] == '%' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_vi = vi;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_vi += 1;
+            vi = star_vi;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pattern.len() && pattern[pi] == '%' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
 /// The factory half of a connector: given a connection (with its
 /// credentials), produce a [`DataReader`] that talks to that data source.
 /// It carries the process audit configuration read from AUDIT_ENABLED and
@@ -216,7 +251,7 @@ impl DataReader for SampleReader {
 
     async fn list_tables(
         &self,
-        _table_name_filter: Option<&str>,
+        table_name_filter: Option<&str>,
         include_schema: bool,
     ) -> Result<Vec<TableInfo>, ConnectorError> {
         if self.audit.enabled {
@@ -230,6 +265,13 @@ impl DataReader for SampleReader {
             );
         }
         tracing::debug!(include_schema, "Listing sample connector tables");
+        // The platform does not re-filter: applying the pattern here is the
+        // connector's job, or client-side filtering silently does nothing.
+        if let Some(pattern) = table_name_filter
+            && !sql_like_match(TABLE_NAME, pattern)
+        {
+            return Ok(vec![]);
+        }
         let table_schema = if include_schema {
             Self::table_schema().as_ref().clone()
         } else {
@@ -450,6 +492,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_tables_honors_the_name_filter() {
+        let reader = reader();
+
+        let tables = reader.list_tables(Some("sample_%"), true).await.unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].table_name, "sample_data");
+
+        let tables = reader.list_tables(Some("sample_dat_"), true).await.unwrap();
+        assert_eq!(tables.len(), 1);
+
+        let tables = reader.list_tables(Some("nomatch%"), true).await.unwrap();
+        assert!(tables.is_empty());
+
+        let tables = reader.list_tables(Some("%data"), true).await.unwrap();
+        assert_eq!(tables.len(), 1);
+    }
+
+    #[test]
+    fn sql_like_match_follows_like_semantics() {
+        assert!(sql_like_match("sample_data", "sample_data"));
+        assert!(sql_like_match("sample_data", "sample%"));
+        assert!(sql_like_match("sample_data", "%data"));
+        assert!(sql_like_match("sample_data", "sample_dat_"));
+        assert!(sql_like_match("sample_data", "%"));
+        assert!(!sql_like_match("sample_data", "sample"));
+        assert!(!sql_like_match("sample_data", "other_%"));
+        assert!(!sql_like_match("sample_data", "_data"));
+    }
+
+    #[tokio::test]
     async fn can_read_binary_accepts_only_the_sample_path() {
         let reader = reader();
 
@@ -524,6 +596,20 @@ mod tests {
         assert_eq!(tables.len(), 1);
 
         reader.check_connection().await.unwrap();
+
+        let mut binary = Vec::new();
+        let mut binary_stream = reader
+            .read_binary(Arc::new(BinaryQuery::new(SAMPLE_BINARY_PATH.to_string())))
+            .await
+            .unwrap();
+        while let Some(batch) = binary_stream.next().await {
+            let batch = batch.unwrap();
+            let column = batch.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+            for i in 0..column.len() {
+                binary.extend_from_slice(column.value(i));
+            }
+        }
+        assert_eq!(binary, SAMPLE_BINARY_DATA);
     }
 
     #[test]
