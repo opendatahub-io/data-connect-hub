@@ -6,8 +6,9 @@ sample connector that hack/ci/deploy-dch.sh registers on the
 DataConnectService: the controller-registered connection type, a connection
 created against it, the readiness check, and Flight reads routed through
 the Gateway by the ``x-custom-provider`` header. The sample also serves a
-binary object, and the download section pins the fail-closed behavior of
-the REST proxy route (CWE-522).
+binary object: one test pins the fail-closed behavior of the REST proxy
+route (CWE-522) while another exercises the working direct-Flight download
+path, and test-credentials fails closed the same way the download does.
 
 Skips automatically when the sample connector is not deployed
 (DCH_SAMPLE_CONNECTOR_ENABLED unset, e.g. local runs without the CI deploy).
@@ -16,11 +17,46 @@ Skips automatically when the sample connector is not deployed
 from __future__ import annotations
 
 import pyarrow as pa
+import pyarrow.flight as flight
 import pytest
 
-from data_connect_hub import ConnectionType, DataConnectClient, DataConnection, DCHAuthenticationError, DCHQueryError
+from data_connect_hub import (
+    ConnectionType,
+    DataConnectClient,
+    DataConnection,
+    DCHAuthenticationError,
+    DCHQueryError,
+    DCHServerError,
+)
 
 QUERY = "SELECT * FROM test_prompts LIMIT 10"
+
+# Mirrors DOWNLOAD_TYPE_URL in services/rest/src/clients/flight.rs and the
+# payload in samples/custom-connector/src/connector.rs.
+DOWNLOAD_TYPE_URL = "dataconnethub.opendatahub.io/download"
+SAMPLE_BINARY_PATH = "sample-data.bin"
+SAMPLE_BINARY_PAYLOAD = b"hello from the sample connector binary download\n"
+
+
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while value > 0x7F:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def _encode_download_command(path: str) -> bytes:
+    """Encode google.protobuf.Any{type_url, value} for the download command.
+
+    The wire format is two length-delimited fields: tag 0x0A for the
+    type_url string and 0x12 for the raw path bytes. The same encoding is
+    the GetFlightInfo descriptor command and the DoGet ticket payload.
+    """
+    type_url = DOWNLOAD_TYPE_URL.encode()
+    value = path.encode()
+    return b"\x0a" + _varint(len(type_url)) + type_url + b"\x12" + _varint(len(value)) + value
 
 
 class TestSampleConnector:
@@ -99,3 +135,50 @@ class TestSampleConnector:
         """
         with pytest.raises(DCHAuthenticationError):
             b"".join(rest_client.download_binary(sample_binary_connection.id, "sample-data.bin"))
+
+    def test_direct_flight_binary_download_serves_the_sample_object(
+        self,
+        sample_client: DataConnectClient,
+        sample_binary_connection: DataConnection,
+    ) -> None:
+        """A direct Flight client with the user's token downloads from a custom connector.
+
+        The REST proxy cannot reach custom connectors (see the fail-closed
+        test above), but a client speaking Arrow Flight through the Gateway
+        can: it issues the platform's download command as the GetFlightInfo
+        descriptor, follows the returned ticket, and reads the single
+        ``data`` Binary column. This is the working path for custom-connector
+        binary downloads today, and the first end-to-end coverage of
+        ``read_binary`` on a custom Flight service.
+        """
+        flight_client_wrapper = sample_client._require_flight()
+        client = flight_client_wrapper._flight_connect()
+        try:
+            options = flight_client_wrapper._call_options(sample_binary_connection.id)
+            command = _encode_download_command(SAMPLE_BINARY_PATH)
+            info = client.get_flight_info(flight.FlightDescriptor.for_command(command), options)
+            ticket = info.endpoints[0].ticket
+            table = client.do_get(ticket, options).read_all()
+        finally:
+            client.close()
+
+        data = b"".join(table.column("data").to_pylist())
+        assert data == SAMPLE_BINARY_PAYLOAD
+
+    def test_rest_credentials_test_fails_closed(
+        self,
+        rest_client: DataConnectClient,
+        sample_connection_type: ConnectionType,
+    ) -> None:
+        """REST test-credentials reaches only the platform Flight service.
+
+        Like the binary download, the proxied CheckCredentials DoAction
+        would need REST's pod token to authenticate at a custom connector,
+        and REST never presents it there (CWE-522). The flight layer
+        rejects the tokenless call and the endpoint reports it as a failed
+        credentials check; if the proxy ever started leaking the token this
+        call would succeed instead.
+        """
+        with pytest.raises(DCHServerError) as exc_info:
+            rest_client.test_credentials(sample_connection_type.id, {"URI": "sample://unused"})
+        assert exc_info.value.status_code == 502

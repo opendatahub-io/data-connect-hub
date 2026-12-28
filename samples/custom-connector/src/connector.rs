@@ -377,6 +377,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn supported_formats_advertises_tabular_and_binary() {
+        // The advertisement flows into the connection type's
+        // supported_formats status; dropping Binary here makes downloads
+        // unreachable even on the direct Flight path.
+        assert_eq!(
+            sample_connector().supported_formats(),
+            vec![DataFormat::Tabular, DataFormat::Binary]
+        );
+    }
+
     #[tokio::test]
     async fn get_reader_serves_the_connection_when_uri_is_present() {
         let resolver = resolver_with(&[("URI", "sample://user@sample-host:1234/db")]);

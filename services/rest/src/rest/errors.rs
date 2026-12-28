@@ -476,6 +476,17 @@ mod tests {
     }
 
     #[test]
+    fn unauthenticated_flight_status_maps_to_401() {
+        // A custom connector rejects REST's tokenless download attempts with
+        // Unauthenticated; the proxy must surface it as a 401 without the
+        // backend detail, never flatten or leak it.
+        let response = RestErrorResponse::from(tonic::Status::unauthenticated("invalid or missing bearer token"));
+        assert_eq!(response.code, "unauthenticated");
+        assert_eq!(response.status, 401);
+        assert_eq!(response.message, "Authentication required");
+    }
+
+    #[test]
     fn untagged_resource_exhausted_flight_status_maps_to_429() {
         let response = RestErrorResponse::from(tonic::Status::resource_exhausted("message length too large"));
         assert_eq!(response.code, "resource_exhausted");
