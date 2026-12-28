@@ -459,7 +459,8 @@ The controller creates the custom connection type automatically. Get and exam th
     },
     "status": {
       "supported_formats": [
-        "tabular"
+        "tabular",
+        "binary"
       ],
       "flight_ready": true,
       "flight_url": "https://dch-default-dataconnectservice-sample-connector.redhat-dch-infra.svc:8443",
@@ -471,7 +472,7 @@ The controller creates the custom connection type automatically. Get and exam th
   - `flight_url` is the internal Flight service endpoint for the sample connector matching with the service listed above.
   - `flight_ready` being `true`means DCH knows a Flight service exists at `flight_url`.
   - The connector type `provider` is `sample`.
-  - The connector type supports the `tabular` format. 
+  - The connector type supports the `tabular` and `binary` formats. 
   - If the connection type is not present, inspect the `InitDataConnectionType` resource:
     ```bash
     oc get initdataconnectiontype -n "$DCH_NAMESPACE" \
@@ -713,7 +714,9 @@ First, review [Connectors](https://github.com/opendatahub-io/data-connect-hub/bl
 ### Choosing what your connector serves: tabular, binary, or both
 Both formats travel the same way — a stream of Arrow `RecordBatch`es. The difference is what the batches contain and which protocol reaches them:
 - **Tabular**: batches carry many typed columns, many rows per batch. Choose this when the source answers typed queries — SQL (postgres, sqlite), a request spec (milvus, elasticsearch), Cypher (neo4j).
-- **Binary**: batches carry a single non-nullable `data` column of Arrow `Binary` — the raw bytes of a file/object, re-cut into `chunk_size`-sized pieces, one piece per batch. Choose this when the source serves files or objects (s3, uri). A source can serve both — s3 and uri parse file formats through the tabular path and serve raw objects through the binary path.
+- **Binary**: batches carry a single non-nullable `data` column of Arrow `Binary` — the raw bytes of a file/object, re-cut into `chunk_size`-sized pieces, one piece per batch. Choose this when the source serves files or objects (s3, uri). A source can serve both — s3 and uri parse file formats through the tabular path and serve raw objects through the binary path, and the sample connector demonstrates the same dual shape (`read_tabular` for rows, `read_binary` for `sample-data.bin`).
+
+**Binary reachability today:** the REST `GET /connections/{id}/binary` route (and the SDK's `download_binary()`) reaches only the platform Flight service's built-in connectors. REST never presents its pod service-account token to a custom connector — a registrant-controlled pod must not capture it (CWE-522) — and the download `GetFlightInfo` requires a token, so a proxied download against a custom connector fails closed with `401`. Direct Flight clients carrying a user token can download from a custom connector.
 
 A connector has two main source files `main.rs` and `connector.rs`:
 
@@ -792,6 +795,8 @@ The responsibilities for `FlightConnector` trait are:
    - Stream raw bytes of a file/object as single-column Binary RecordBatches (used by the REST GET .../binary download route)
    - Every batch has exactly one column — `Field::new("data", DataType::Binary, false)`. Re-cut whatever the transport hands you into `config.chunk_size` pieces so a single batch stays bounded, and enforce `config.binary_response_limit()` inside the stream as bytes accumulate (s3 does both; see `S3Reader::read_binary`).
    - Fail fast in `can_read_binary`: it runs during `GetFlightInfo`, so an oversized or missing object surfaces as a quick REST 413/404 before any bytes are transferred, and the audit trail records the failed setup.
+   - Review [Connectors](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/connectors.md) for common connector concerns such as download limits, query timeouts.
+   - Reachability today: the REST proxy route reaches only the platform Flight service's built-in connectors — REST never presents its pod token to a custom connector (CWE-522), and the download `GetFlightInfo` requires a token, so a proxied download against a custom connector fails closed with 401. Direct Flight clients carrying a user token can still download.
 6. `check_connection()`: Checks liveness/readiness probe for a data source. This function used by connection readiness audits.
    - Input: `self`.
    - Output: `Ok(())` if successful, else `ConnectionError`.

@@ -1,18 +1,26 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow::array::{ArrayRef, Int64Array, StringArray};
+use arrow::array::{ArrayRef, BinaryArray, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use commons::api::connections::{DataConnectionResource, DataFormat};
 use commons::api::connector::{
-    CredentialsResolver, DataReader, FlightConnector, Query, QueryOptions, QueryOutput, TableInfo,
+    BinaryQuery, CredentialsResolver, DataReader, FlightConnector, Query, QueryOptions, QueryOutput, TableInfo,
 };
 use commons::api::errors::ConnectorError;
 use commons::utils::audit::AuditConfig;
 
 const PROVIDER: &str = "sample";
 const TABLE_NAME: &str = "sample_data";
+/// The one path the sample serves through `read_binary`.
+const SAMPLE_BINARY_PATH: &str = "sample-data.bin";
+/// The payload served for `SAMPLE_BINARY_PATH`.
+const SAMPLE_BINARY_DATA: &[u8] = b"hello from the sample connector binary download\n";
+/// SAMPLE_CHUNK_SIZE re-cuts the payload the way a real connector re-cuts its
+/// transport stream into `chunk_size`-sized pieces (from its
+/// `[connectors.<provider>]` config) so a single batch stays bounded.
+const SAMPLE_CHUNK_SIZE: usize = 16;
 
 /// MAX_AUDIT_QUERY_LEN bounds the query in the sample's audit records,
 /// mirroring the flight service's own bound so a large statement cannot
@@ -61,8 +69,10 @@ impl FlightConnector for SampleConnector {
     }
 
     fn supported_formats(&self) -> Vec<DataFormat> {
-        // Add DataFormat::Binary if your source also serves files/objects.
-        vec![DataFormat::Tabular]
+        // The sample serves both formats: typed rows through `read_tabular`
+        // and its object through `read_binary`, like the s3 and uri
+        // connectors do.
+        vec![DataFormat::Tabular, DataFormat::Binary]
     }
 
     async fn get_reader(
@@ -234,12 +244,58 @@ impl DataReader for SampleReader {
             table_schema,
         }])
     }
+
+    async fn can_read_binary(&self, query: Arc<BinaryQuery>) -> Result<(), ConnectorError> {
+        // A real connector validates the path and any limits here —
+        // existence, permissions, size against `max_binary_response_bytes`.
+        // This runs during GetFlightInfo, the last chance for a clean error
+        // before any bytes move: once the first batch is yielded the client
+        // already has a 200, and later errors only truncate the transfer.
+        if query.path == SAMPLE_BINARY_PATH {
+            Ok(())
+        } else {
+            Err(ConnectorError::NotFound("unknown sample binary path".to_string()))
+        }
+    }
+
+    async fn read_binary(&self, query: Arc<BinaryQuery>) -> QueryOutput {
+        // Re-check even though can_read_binary ran: the two calls bracket
+        // GetFlightInfo and DoGet, so a real source can change in between.
+        if query.path != SAMPLE_BINARY_PATH {
+            return Err(ConnectorError::NotFound("unknown sample binary path".to_string()));
+        }
+        if self.audit.enabled {
+            tracing::info!(
+                target: "audit",
+                resource_id = %self.connection_id,
+                audit.tenant_id = %self.tenant_id,
+                audit.resource = "connection",
+                audit.action = "download_binary",
+                audit.query = audit_query(self.audit, &query.path).as_deref(),
+                "Sample connector served a binary download"
+            );
+        }
+        // Every batch carries exactly one non-nullable Binary column named
+        // "data", re-cut to SAMPLE_CHUNK_SIZE so a single batch stays
+        // bounded — the contract the REST download route expects.
+        let schema = Arc::new(Schema::new(vec![Field::new("data", DataType::Binary, false)]));
+        let batches = SAMPLE_BINARY_DATA
+            .chunks(SAMPLE_CHUNK_SIZE)
+            .map(|piece| {
+                let array = BinaryArray::from_vec(vec![piece]);
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(array)])
+                    .map_err(|e| ConnectorError::IOError(format!("failed to create batch: {e}")))
+            })
+            .collect::<Vec<_>>();
+        Ok(Box::pin(futures::stream::iter(batches)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
+    use arrow::array::Array;
     use commons::api::ResourceMetadata;
     use commons::api::connections::{CredentialsRef, DataConnection, DataConnectionStatus};
     use futures::StreamExt;
@@ -380,6 +436,63 @@ mod tests {
         assert_eq!(tables[0].catalog, "my-connection");
         assert_eq!(tables[0].table_name, "sample_data");
         assert_eq!(tables[0].table_schema.fields().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn can_read_binary_accepts_only_the_sample_path() {
+        let reader = reader();
+
+        reader
+            .can_read_binary(Arc::new(BinaryQuery::new(SAMPLE_BINARY_PATH.to_string())))
+            .await
+            .unwrap();
+
+        let error = reader
+            .can_read_binary(Arc::new(BinaryQuery::new("other.bin".to_string())))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ConnectorError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn read_binary_streams_single_column_chunks() {
+        let reader = reader();
+        let mut stream = reader
+            .read_binary(Arc::new(BinaryQuery::new(SAMPLE_BINARY_PATH.to_string())))
+            .await
+            .unwrap();
+
+        let mut data = Vec::new();
+        let mut batches = 0;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            batches += 1;
+            assert_eq!(batch.num_columns(), 1);
+            assert_eq!(batch.schema().field(0).name(), "data");
+            assert_eq!(*batch.schema().field(0).data_type(), DataType::Binary);
+            let column = batch.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+            for i in 0..column.len() {
+                data.extend_from_slice(column.value(i));
+            }
+        }
+
+        // The payload is re-cut into bounded chunks, not one giant batch.
+        assert!(batches > 1);
+        assert_eq!(data, SAMPLE_BINARY_DATA);
+    }
+
+    #[tokio::test]
+    async fn read_binary_rejects_unknown_path() {
+        let reader = reader();
+
+        let error = match reader
+            .read_binary(Arc::new(BinaryQuery::new("nope.bin".to_string())))
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("expected the unknown path to be rejected"),
+        };
+        assert!(matches!(error, ConnectorError::NotFound(_)));
     }
 
     #[tokio::test]

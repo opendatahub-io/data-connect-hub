@@ -5,7 +5,9 @@ sample connection" steps of docs/user-guide/custom-connector.md against the
 sample connector that hack/ci/deploy-dch.sh registers on the
 DataConnectService: the controller-registered connection type, a connection
 created against it, the readiness check, and Flight reads routed through
-the Gateway by the ``x-custom-provider`` header.
+the Gateway by the ``x-custom-provider`` header. The sample also serves a
+binary object, and the download section pins the fail-closed behavior of
+the REST proxy route (CWE-522).
 
 Skips automatically when the sample connector is not deployed
 (DCH_SAMPLE_CONNECTOR_ENABLED unset, e.g. local runs without the CI deploy).
@@ -16,7 +18,7 @@ from __future__ import annotations
 import pyarrow as pa
 import pytest
 
-from data_connect_hub import ConnectionType, DataConnectClient, DataConnection, DCHQueryError
+from data_connect_hub import ConnectionType, DataConnectClient, DataConnection, DCHAuthenticationError, DCHQueryError
 
 QUERY = "SELECT * FROM test_prompts LIMIT 10"
 
@@ -43,7 +45,7 @@ class TestSampleConnector:
         assert field.sensitive is False
         assert ct.status.flight_ready is True
         assert ct.status.flight_url == (f"https://dch-{dcs_cr_name}-sample.{service_namespace}.svc:8443")
-        assert ct.status.supported_formats == ["tabular"]
+        assert ct.status.supported_formats == ["tabular", "binary"]
 
     def test_readiness_transitions_to_ready(
         self,
@@ -79,3 +81,21 @@ class TestSampleConnector:
         service, which has no sample connector registered."""
         with pytest.raises(DCHQueryError):
             dch_client.read(QUERY, sample_connection.id)
+
+    def test_rest_binary_download_fails_closed(
+        self,
+        rest_client: DataConnectClient,
+        sample_binary_connection: DataConnection,
+    ) -> None:
+        """The REST proxy download reaches only the platform Flight service.
+
+        REST never presents its pod service-account token to a custom
+        connector (a registrant-controlled pod must not capture it,
+        CWE-522), and the download GetFlightInfo requires a token, so the
+        proxied download fails closed with 401 even though the sample
+        implements read_binary. Direct Flight clients carrying a user
+        token can still download; this pins the REST-route limitation so a
+        change that "fixes" it by leaking the token fails this test.
+        """
+        with pytest.raises(DCHAuthenticationError):
+            b"".join(rest_client.download_binary(sample_binary_connection.id, "sample-data.bin"))

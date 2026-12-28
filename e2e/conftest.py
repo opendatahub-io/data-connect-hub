@@ -1346,3 +1346,32 @@ def sample_connection(
 
     with contextlib.suppress(Exception):
         rest_client.delete_connection(conn.id)
+
+
+@pytest.fixture(scope="module")
+def sample_binary_connection(
+    sample_connection_type: ConnectionType,
+    sample_secret: str | None,
+    rest_client: DataConnectClient,
+) -> DataConnection:
+    """Binary-format connection against the sample type; deleted after the module.
+
+    The sample connector serves `sample-data.bin` through `read_binary`, so
+    this connection exercises the download path of a custom connector.
+    """
+    if not sample_secret:
+        pytest.skip("DCH_SAMPLE_SECRET not set (run e2e/run-e2e.sh first)")
+
+    conn = _create_connection_with_retry(
+        rest_client,
+        name=_unique_name("e2e-sample-bin-conn"),
+        connection_type_id=sample_connection_type.id,
+        data_format="binary",
+        credentials_ref=CredentialsRef(secret=sample_secret),
+        properties={},
+    )
+
+    yield conn
+
+    with contextlib.suppress(Exception):
+        rest_client.delete_connection(conn.id)
