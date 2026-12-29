@@ -37,7 +37,7 @@ fn build_connectors_registry(config: &ServerConfig) -> ConnectorsRegistry {
     let cache_cap = cache.max_capacity;
 
     #[allow(unused_mut)]
-    let mut registry = ConnectorsRegistry::new();
+    let mut registry = ConnectorsRegistry::new().with_config(connectors.clone());
 
     #[cfg(feature = "postgres")]
     {
@@ -216,6 +216,38 @@ enabled = false
         let registry = build_connectors_registry(&server_config(connectors));
 
         assert_eq!(registry_names(&registry), HashSet::from(["postgres".to_string()]));
+    }
+
+    #[test]
+    fn registry_uses_effective_connector_read_timeouts() {
+        let connectors: ConnectorsConfig = serde_json::from_value(serde_json::json!({
+            "default": {"read_timeout_secs": 45},
+            "postgres": {"read_timeout_secs": 5, "request_timeout_secs": 0},
+            "s3": {"read_timeout_secs": 90},
+            "sqlite": {"read_timeout_secs": 0},
+            "custom": {"read_timeout_secs": 300}
+        }))
+        .unwrap();
+        let registry = build_connectors_registry(&server_config(connectors));
+        let mut providers: Vec<String> = registry
+            .get_supported_connectors()
+            .into_iter()
+            .map(|connector| connector.provider())
+            .collect();
+        providers.extend(["custom".to_string(), "unconfigured".to_string()]);
+        for provider in providers {
+            let expected = match provider.as_str() {
+                "postgres" => 5,
+                "s3" => 90,
+                "custom" => 300,
+                _ => 45,
+            };
+            assert_eq!(
+                registry.read_timeout(&provider),
+                Duration::from_secs(expected),
+                "{provider}"
+            );
+        }
     }
 
     #[test]

@@ -98,8 +98,14 @@ impl ConnectorConfig {
         Duration::from_secs(self.request_timeout_secs)
     }
 
+    /// Zero means unset and falls back to the built-in default, because no
+    /// consumer can disable this timeout and a zero HTTP read timeout fails
+    /// every read.
     pub fn read_timeout(&self) -> Duration {
-        Duration::from_secs(self.read_timeout_secs)
+        match self.read_timeout_secs {
+            0 => Duration::from_secs(default_read_timeout_secs()),
+            secs => Duration::from_secs(secs),
+        }
     }
 
     /// The effective per-download limit in bytes for binary reads, or `None`
@@ -115,7 +121,10 @@ impl ConnectorConfig {
                 .connection_timeout_secs
                 .unwrap_or(self.connection_timeout_secs),
             request_timeout_secs: overrides.request_timeout_secs.unwrap_or(self.request_timeout_secs),
-            read_timeout_secs: overrides.read_timeout_secs.unwrap_or(self.read_timeout_secs),
+            read_timeout_secs: overrides
+                .read_timeout_secs
+                .filter(|&secs| secs != 0)
+                .unwrap_or(self.read_timeout_secs),
             chunk_size: overrides.chunk_size.unwrap_or(self.chunk_size),
             max_binary_response_bytes: overrides
                 .max_binary_response_bytes
@@ -141,6 +150,7 @@ pub struct ConnectorConfigOverride {
 #[cfg(test)]
 mod tests {
     use super::{ConnectorConfig, ConnectorConfigOverride, DEFAULT_MAX_BINARY_RESPONSE_BYTES, GlobalConnectionTypes};
+    use std::time::Duration;
 
     #[test]
     fn test_global_connection_types_lists_tenants() {
@@ -207,6 +217,25 @@ mod tests {
             ..ConnectorConfigOverride::default()
         });
         assert_eq!(merged.binary_response_limit(), None);
+    }
+
+    #[test]
+    fn test_zero_read_timeout_inherits_default_section() {
+        let default = ConnectorConfig {
+            read_timeout_secs: 45,
+            ..ConnectorConfig::default()
+        };
+        let merged = default.merge(ConnectorConfigOverride {
+            read_timeout_secs: Some(0),
+            ..ConnectorConfigOverride::default()
+        });
+        assert_eq!(merged.read_timeout(), Duration::from_secs(45));
+
+        let unset = ConnectorConfig {
+            read_timeout_secs: 0,
+            ..ConnectorConfig::default()
+        };
+        assert_eq!(unset.read_timeout(), Duration::from_secs(30));
     }
 
     #[test]

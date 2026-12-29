@@ -70,6 +70,8 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+opentelemetry_sdk = { workspace = true }
 sqlx-fips-sqlite = { workspace = true }
 test-support = { workspace = true }
 parquet = { workspace = true }

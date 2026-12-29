@@ -25,7 +25,7 @@ make test-unit
 | `make build` | Build all workspace crates |
 | `make test` | Run all tests (unit + integration) |
 | `make test-unit` | Run unit tests only |
-| `make test-integration` | Run integration tests (requires PostgreSQL) |
+| `make test-integration` | Run flight-service integration tests (in-process, no external services) |
 | `make lint` | Run clippy and format check |
 | `make fmt` | Auto-format all crates |
 | `make doc` | Build rustdoc with warnings as errors |
