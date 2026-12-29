@@ -18,6 +18,8 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     - [Verify connection type](#verify-connection-type)
     - [Create connection using custom connection type](#create-connection-using-custom-connection-type)
     - [Get data from a custom connection](#get-data-from-a-custom-connection)
+      - [Tabular Data](#tabular-data)
+      - [Binary data](#binary-data)
     - [Connector Log](#connector-log)
     - [Controller Log](#controller-log)
     - [Summary](#summary)
@@ -40,12 +42,8 @@ This guide shows how to build, deploy, test and implement your own connector. Th
 ## Prerequisites
 
 1. An OpenShift cluster with DCH installed. Refer to [Getting Started Guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/getting-started-ocp.md) for details. You will be building, testing custom connectors in this DCH instance.
-2. Rust stable 1.96+ (`rustup`, `cargo`). Connectors are written in Rust.
-3. Access to the DCH source (git@github.com:opendatahub-io/data-connect-hub.git) or a local clone where you can find the sample connector.
-4. Container tooling (Docker or Podman) to build custom connector images. This guide uses Docker.
-5. A container registry you can push connector images (e.g. `quay.io/your-org/...`).
-6. A reachable instance of your data source for testing; for example, a Postgres instance if you want to eventually extend the sample connector to support Postgres.
-7. Make sure your DCH installation supports custom connector:
+   
+2. Make sure your DCH installation supports custom connector:
     ```bash
     oc get crds dataconnectservices.dataconnecthub.opendatahub.io  -o yaml | fgrep "customConnectors:"
     ```
@@ -54,7 +52,7 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     ```console
     customConnectors:
     ```
-8. An instance of `DataConnectService` CR since you will update this CR to add the sample connector. We will use the `default-dataconnectservice` instance:
+3. An instance of `DataConnectService` CR since you will update this CR to add the sample connector. We will use the `default-dataconnectservice` instance:
     ```bash
     oc get DataConnectService default-dataconnectservice -n redhat-dch-infra
     ```
@@ -63,7 +61,12 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     NAME                         PHASE   AGE
     default-dataconnectservice   Ready   3d22h
     ```
-
+4. The development environment:
+    - To have acess to Rust stable 1.96+ (`rustup`, `cargo`). Connectors are written in Rust.
+    - To have access to the DCH source (git@github.com:opendatahub-io/data-connect-hub.git) or a local clone where you can find the sample connector.
+    - To have a container tooling (Docker or Podman) to build custom connector images. This guide uses Docker.
+   - To have access to A container registry you can push connector images (e.g. `quay.io/your-org/...`).
+  
 ## Set variables
 
 Before running the commands below, review and set these variables for your cluster. 
@@ -102,11 +105,11 @@ export CONNECTOR_IMAGE=data-connect-hub-sample-connector:0.1.0
   ```bash
   DCH_GIT_REF=3.7  # Use the DCH release branch matching your cluster.
   git clone --branch "$DCH_GIT_REF" git@github.com:opendatahub-io/data-connect-hub.git
+  cd data-connect-hub
   ```
 
 - Copy the sample connector from the DCH repo:
   ```
-  cd data-connect-hub
   cp -r samples/custom-connector sample-connector
   cd sample-connector
   ```
@@ -594,6 +597,7 @@ The controller creates the custom connection type automatically. Get and exam th
   }
   ```
 ### Get data from a custom connection
+#### Tabular Data
 As shown in [Getting Started Guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/docs/user-guide/getting-started-ocp.md), we will use the Python SDK to fetch data. There's only one difference for a custom connector comparing to default connectors: for a custom connector, you will need to set an optional `custom_provider` parameter to the connector provider name as specified in the `dataconnectservice` CR.
 With this additional parameter, the Python SDK sends the `x-custom-provider`
 header on Flight requests so the Gateway can route them to the correct custom Flight service. Example:
@@ -662,10 +666,95 @@ The following code is similar to that in [Getting Started Guide](https://github.
 
   If you see the above output then you have successfully built, deployed, tested the sample connector. In particular, the gRPC call to get data has been properly routed to the sample connector Flight service by specifying the provider name in the `custom_provider` parameter.
 
-  **Notes:**
-  - The sample connector has sample code for `logging` and `audit`.
-
   To build a real connector, refer to [Building Custom Connector](#building-custom-connector) for guidance. During connector development, you will refer back to this section to build, deploy, test.
+
+#### Binary data
+Downloading the sample's binary object (`sample-data.bin`) through REST — the
+    `GET /api/v1alpha1/data/connections/{id}/binary` route or the SDK's
+    `download_binary()` — is not supported for custom connectors and fails closed
+    with `401`. This is a deliberate security restriction, not a bug: the REST
+    service never presents its pod service-account token to a custom connector,
+    because a registrant-controlled pod must not be able to capture that token, and the download `GetFlightInfo` requires an authenticated token.
+
+  Connectors that serve the `binary` format expose raw objects — the sample connector serves one object, `sample-data.bin`, through `read_binary`. Because the REST binary route fails closed for custom connectors (see the note above), binary data is fetched with a direct Flight client carrying a user token — the same `x-custom-provider` header routing used by `client.read()` above. The SDK does not wrap this path yet, so the example below uses `pyarrow.flight` directly. It reuses the environment variables set in the previous section:
+
+  ```sh
+  python - <<'PY'
+  import os
+  import sys
+
+  import pyarrow.flight as flight
+
+  required = ("DCH_HOST", "DCH_TOKEN", "DCH_TENANT_ID", "DCH_CONNECTION_ID")
+  missing = [name for name in required if not os.getenv(name)]
+  if missing:
+      sys.exit(f"Please set these environment variables: {', '.join(missing)}")
+
+  # Must match the Flight service contract (services/flight/src/flight/service.rs).
+  DOWNLOAD_TYPE_URL = "dataconnethub.opendatahub.io/download"
+  SAMPLE_BINARY_PATH = "sample-data.bin"
+
+
+  def encode_varint(value: int) -> bytes:
+      out = bytearray()
+      while True:
+          byte = value & 0x7F
+          value >>= 7
+          out.append(byte | (0x80 if value else 0x00))
+          if not value:
+              return bytes(out)
+
+
+  def encode_len_field(field_number: int, data: bytes) -> bytes:
+      tag = bytes([(field_number << 3) | 2])  # wire type 2: length-delimited
+      return tag + encode_varint(len(data)) + data
+
+
+  def encode_any(type_url: str, value: bytes) -> bytes:
+      # Protobuf Any: field 1 = type_url, field 2 = value.
+      return encode_len_field(1, type_url.encode()) + encode_len_field(2, value)
+
+
+  connect_kwargs = {}
+  if os.getenv("DCH_INSECURE", "").lower() in ("1", "true", "yes"):
+      connect_kwargs["disable_server_verification"] = True
+  ca_cert = os.getenv("DCH_CA_CERT")
+  if ca_cert:
+      with open(ca_cert, encoding="utf-8") as f:
+          connect_kwargs["tls_root_certs"] = f.read().encode()
+
+  # Same routing and auth as the tabular example above: x-custom-provider sends
+  # the call to the sample connector Flight service; x-data-connection-id
+  # selects the connection the object is served from.
+  headers = [
+      (b"authorization", f"Bearer {os.environ['DCH_TOKEN']}".encode()),
+      (b"x-tenant-id", os.environ["DCH_TENANT_ID"].encode()),
+      (b"x-custom-provider", b"sample"),
+      (b"x-data-connection-id", os.environ["DCH_CONNECTION_ID"].encode()),
+  ]
+  call_options = flight.FlightCallOptions(headers=headers)
+
+  # The SDK connects to grpc+tls://<host>[:<port>]; DCH_HOST may carry a scheme.
+  host = os.environ["DCH_HOST"].split("://", 1)[-1].rstrip("/")
+  client = flight.connect(f"grpc+tls://{host}", **connect_kwargs)
+
+  # 1) GetFlightInfo carries the object path in the command and returns a ticket.
+  command = encode_any(DOWNLOAD_TYPE_URL, SAMPLE_BINARY_PATH.encode())
+  info = client.get_flight_info(flight.FlightDescriptor.for_command(command), call_options)
+  ticket = info.endpoints[0].ticket
+
+  # 2) DoGet streams RecordBatches with a single "data" Binary column, one
+  #    chunk per batch. Concatenate the chunks to rebuild the object.
+  table = client.do_get(ticket, call_options).read_all()
+  data = b"".join(table.column("data").to_pylist())
+  print(data.decode(), end="")
+  PY
+  ```
+
+  You should see the payload served by the sample connector:
+  ```
+  hello from the sample connector binary download
+  ```
 
 ### Connector Log
   Examine sample connector log:
