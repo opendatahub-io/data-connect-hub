@@ -62,7 +62,7 @@ This guide shows how to build, deploy, test and implement your own connector. Th
     default-dataconnectservice   Ready   3d22h
     ```
 4. The development environment:
-    - To have acess to Rust stable 1.96+ (`rustup`, `cargo`). Connectors are written in Rust.
+    - To have access to Rust stable 1.96+ (`rustup`, `cargo`). Connectors are written in Rust.
     - To have access to the DCH source (git@github.com:opendatahub-io/data-connect-hub.git) or a local clone where you can find the sample connector.
     - To have a container tooling (Docker or Podman) to build custom connector images. This guide uses Docker.
    - To have access to A container registry you can push connector images (e.g. `quay.io/your-org/...`).
