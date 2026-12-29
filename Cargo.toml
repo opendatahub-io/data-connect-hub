@@ -115,7 +115,7 @@ arrow-csv = "60.2"
 arrow-json = "60.2"
 arrow-cast = "60.2"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream"] }
-quick-xml = { version = "0.42", features = ["serialize"] }
+quick-xml = { version = "0.43", features = ["serialize"] }
 mime = "0.3"
 url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"] }
