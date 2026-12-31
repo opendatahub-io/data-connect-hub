@@ -14,8 +14,12 @@ use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use url::Url;
 
-use crate::error::map_response_error;
+use crate::error::{Regions, ResponseBody, map_response_error};
 use crate::signing::{Credentials, EMPTY_PAYLOAD_SHA256, Request, SigV4Signer, uri_encode};
+
+/// Sent by AWS on region-mismatch refusals, including the bodiless 400 a
+/// `HEAD` gets, where it is the only clue to what went wrong.
+const BUCKET_REGION_HEADER: &str = "x-amz-bucket-region";
 
 pub struct S3ClientConfig {
     pub bucket: String,
@@ -42,6 +46,7 @@ pub struct ObjectEntry {
 pub struct S3Client {
     http: reqwest::Client,
     endpoint: Url,
+    endpoint_region: Option<String>,
     bucket: String,
     signer: SigV4Signer,
 }
@@ -77,6 +82,7 @@ impl S3Client {
 
         Ok(Self {
             http,
+            endpoint_region: region_from_endpoint(endpoint.as_str()),
             endpoint,
             bucket: config.bucket,
             signer: SigV4Signer::new(config.credentials, config.region),
@@ -214,6 +220,7 @@ impl S3Client {
 
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|e| ConnectorError::ConfigError(format!("invalid HTTP method '{method}': {e}")))?;
+        let is_head = method == reqwest::Method::HEAD;
         let response = self
             .http
             .request(method, url.clone())
@@ -228,8 +235,36 @@ impl S3Client {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(map_response_error(status.as_u16(), &body, context, path));
+            let bucket_region = response
+                .headers()
+                .get(BUCKET_REGION_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let text = if is_head {
+                None
+            } else {
+                response
+                    .text()
+                    .await
+                    .inspect_err(|e| tracing::warn!(path, error = %e, "failed to read the S3 error response body"))
+                    .ok()
+            };
+            let body = match (is_head, text.as_deref()) {
+                (true, _) => ResponseBody::Head,
+                (false, Some(text)) => ResponseBody::Text(text),
+                (false, None) => ResponseBody::Unreadable,
+            };
+            return Err(map_response_error(
+                status.as_u16(),
+                body,
+                Regions {
+                    signed: self.signer.region(),
+                    bucket: bucket_region.as_deref(),
+                    endpoint: self.endpoint_region.as_deref(),
+                },
+                context,
+                path,
+            ));
         }
         Ok(response)
     }
@@ -324,16 +359,68 @@ pub async fn read_body(response: reqwest::Response, path: Option<&str>) -> Resul
 }
 
 fn resolve_endpoint(endpoint: Option<&str>, region: &str) -> Result<Url, ConnectorError> {
-    let endpoint = endpoint.map(str::trim).filter(|value| !value.is_empty());
-    let raw = match endpoint {
+    match endpoint.map(str::trim).filter(|value| !value.is_empty()) {
         // The regional host, not the global `s3.amazonaws.com`: path-style
         // requests to the global host are redirected for every region other
         // than us-east-1, and a redirect drops the signed headers.
-        None => format!("https://s3.{region}.amazonaws.com"),
-        Some(endpoint) if endpoint.contains("://") => endpoint.to_string(),
-        Some(endpoint) => format!("https://{endpoint}"),
+        None => parse_url(&format!("https://s3.{region}.amazonaws.com")),
+        Some(endpoint) => endpoint_url(endpoint),
+    }
+}
+
+fn endpoint_url(endpoint: &str) -> Result<Url, ConnectorError> {
+    if endpoint.contains("://") {
+        parse_url(endpoint)
+    } else {
+        parse_url(&format!("https://{endpoint}"))
+    }
+}
+
+/// The region named by an AWS S3 endpoint host, such as `us-east-2` in
+/// `s3.us-east-2.amazonaws.com`, `s3-us-west-2.amazonaws.com` or
+/// `s3.dualstack.eu-west-1.amazonaws.com`. `None` for the global host and
+/// for anything that is not S3, such as a load balancer or a PrivateLink
+/// service fronting an S3-compatible store, whose region says nothing about
+/// the store's own.
+pub(crate) fn region_from_endpoint(endpoint: &str) -> Option<String> {
+    let url = endpoint_url(endpoint.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let labels = host
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| host.strip_suffix(".amazonaws.com.cn"))
+        .or_else(|| host.strip_suffix(".amazonaws.eu"))?;
+    // S3 interface endpoints end in `.s3.<region>.vpce.amazonaws.com`.
+    let labels = labels.strip_suffix(".vpce").unwrap_or(labels);
+    let mut labels = labels.rsplit('.');
+    let last = labels.next()?;
+    if let Some(region) = last.strip_prefix("s3-fips-").or_else(|| last.strip_prefix("s3-")) {
+        return is_aws_region(region).then(|| region.to_string());
+    }
+    let service = match labels.next()? {
+        "dualstack" => labels.next()?,
+        service => service,
     };
-    parse_url(&raw)
+    (service.starts_with("s3") && is_aws_region(last)).then(|| last.to_string())
+}
+
+/// `us-east-2`, `us-gov-west-1`, `cn-north-1`, `eusc-de-east-1` and the like.
+/// The shape check keeps labels such as `s3-external-1` from being taken for
+/// a region.
+pub(crate) fn is_aws_region(value: &str) -> bool {
+    let mut parts = value.split('-');
+    let Some(country) = parts.next() else { return false };
+    let rest: Vec<&str> = parts.collect();
+    let Some((number, words)) = rest.split_last() else {
+        return false;
+    };
+    (country.len() == 2 || country == "eusc")
+        && country.bytes().all(|b| b.is_ascii_lowercase())
+        && !words.is_empty()
+        && words
+            .iter()
+            .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn parse_url(raw: &str) -> Result<Url, ConnectorError> {
@@ -625,6 +712,113 @@ mod tests {
         assert_eq!(error.message(), "'gone.csv' not found");
     }
 
+    async fn spawn_head_400(bucket_region: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nx-amz-bucket-region: {bucket_region}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+        });
+        addr
+    }
+
+    /// AWS's answer to a `HEAD` signed for the wrong region: a bare 400 whose
+    /// only clue is the bucket region header.
+    #[tokio::test]
+    async fn head_signed_for_the_wrong_region_is_a_config_error() {
+        let addr = spawn_head_400("us-east-2").await;
+        let error = client_for(addr).head("a.bin").await.unwrap_err();
+        assert!(matches!(error, ConnectorError::ConfigError(_)), "{error:?}");
+        assert_eq!(
+            error.message(),
+            "Cannot read 'a.bin': the request was signed for the wrong region (the bucket is in 'us-east-2'); check AWS_DEFAULT_REGION and the endpoint"
+        );
+    }
+
+    /// The client signs for us-east-1, so a bucket there rules the region out.
+    #[tokio::test]
+    async fn head_400_from_the_signed_region_stays_an_io_error() {
+        let addr = spawn_head_400("us-east-1").await;
+        let error = client_for(addr).head("a.bin").await.unwrap_err();
+        assert!(matches!(error, ConnectorError::IOError(_)), "{error:?}");
+        assert_eq!(error.message(), "Cannot read 'a.bin'");
+    }
+
+    /// A stub cannot have an AWS host name, so the endpoint region is set here.
+    #[tokio::test]
+    async fn head_400_through_another_regions_endpoint_is_a_config_error() {
+        let addr = spawn_head_400("us-east-1").await;
+        let mut client = client_for(addr);
+        client.endpoint_region = Some("ap-east-1".to_string());
+        let error = client.head("a.bin").await.unwrap_err();
+        assert!(matches!(error, ConnectorError::ConfigError(_)), "{error:?}");
+        assert_eq!(
+            error.message(),
+            "Cannot read 'a.bin': the bucket is in a different region than the endpoint (the bucket is in 'us-east-1'); check AWS_DEFAULT_REGION and the endpoint"
+        );
+    }
+
+    #[test]
+    fn endpoint_region_comes_from_an_aws_endpoint_only() {
+        let client = |endpoint: Option<&str>| {
+            S3Client::new(S3ClientConfig {
+                bucket: "b".to_string(),
+                region: "ap-east-1".to_string(),
+                endpoint: endpoint.map(str::to_string),
+                credentials: Credentials {
+                    access_key_id: "k".to_string(),
+                    secret_access_key: "s".to_string(),
+                    session_token: None,
+                },
+                ca_cert: None,
+                connect_timeout: Duration::from_secs(5),
+                read_timeout: Duration::from_secs(5),
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            client(Some("https://s3.us-east-1.amazonaws.com"))
+                .endpoint_region
+                .as_deref(),
+            Some("us-east-1")
+        );
+        assert_eq!(client(None).endpoint_region.as_deref(), Some("ap-east-1"));
+        assert_eq!(client(Some("http://minio:9000")).endpoint_region, None);
+    }
+
+    #[tokio::test]
+    async fn bodiless_get_400_with_another_bucket_region_stays_an_io_error() {
+        let addr = spawn_head_400("us-east-2").await;
+        let error = client_for(addr).get("a.bin", None).await.unwrap_err();
+        assert!(matches!(error, ConnectorError::IOError(_)), "{error:?}");
+        assert_eq!(error.message(), "Failed to read 'a.bin'");
+    }
+
+    /// The response promises more body than it sends, so reading it fails.
+    #[tokio::test]
+    async fn truncated_get_400_with_another_bucket_region_stays_an_io_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nx-amz-bucket-region: us-east-2\r\ncontent-length: 4096\r\nconnection: close\r\n\r\n<Error><Code>InvalidArg",
+            )
+            .await
+            .unwrap();
+        });
+        let error = client_for(addr).get("a.bin", None).await.unwrap_err();
+        assert!(matches!(error, ConnectorError::IOError(_)), "{error:?}");
+        assert_eq!(error.message(), "Failed to read 'a.bin'");
+    }
+
     #[tokio::test]
     async fn unreachable_endpoint_does_not_leak_the_uri() {
         let client = S3Client::new(S3ClientConfig {
@@ -664,6 +858,33 @@ mod tests {
     fn endpoint_scheme_is_preserved() {
         let url = resolve_endpoint(Some("http://minio:9000"), "us-east-1").unwrap();
         assert_eq!(url.as_str(), "http://minio:9000/");
+    }
+
+    #[test]
+    fn aws_region_shape() {
+        for region in [
+            "us-east-1",
+            "us-gov-west-1",
+            "cn-north-1",
+            "ap-southeast-7",
+            "eusc-de-east-1",
+        ] {
+            assert!(is_aws_region(region), "{region}");
+        }
+        for value in [
+            "external-1",
+            "s3-external-1",
+            "u-east-1",
+            "europe-west-1",
+            "fips-us-gov-west-1",
+            "euro-de-east-1",
+            "us-east",
+            "us--1",
+            "US-EAST-1",
+            "",
+        ] {
+            assert!(!is_aws_region(value), "{value}");
+        }
     }
 
     #[test]

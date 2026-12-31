@@ -48,6 +48,9 @@ jobs:
       - name: Unit tests
         run: make test-unit
 
+      - name: Integration tests
+        run: make test-integration
+
       - name: FIPS host regression tests
         run: make test-fips-host
 

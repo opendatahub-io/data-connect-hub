@@ -1,13 +1,15 @@
 use crate::flight::audit::{AuditContext, PendingAudit, RpcAuditState, RpcRequestId, do_get_operation, log_rpc};
+use crate::flight::metrics;
 use commons::api::{X_DATA_CONNECTION_ID, X_TENANT_ID};
 use commons::utils::audit::AuditConfig;
-use futures::Stream;
+use futures::{Stream, TryStreamExt};
 use opentelemetry::propagation::Extractor;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 use tower::{Layer, Service};
 use tracing::Instrument;
@@ -239,6 +241,7 @@ fn audit_dispatch_failure(
 /// handler is done, so without this the request span closes before any data is
 /// sent and the transfer itself goes unmeasured.
 pub struct TracedStream<T> {
+    operation: &'static str,
     inner: Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>,
     span: tracing::Span,
     batches: u64,
@@ -281,6 +284,7 @@ impl<T> TracedStream<T> {
         S: Stream<Item = Result<T, Status>> + Send + 'static,
     {
         Self {
+            operation,
             inner: Box::pin(inner),
             span: tracing::info_span!(
                 "do_get_stream",
@@ -324,12 +328,81 @@ impl<T> TracedStream<T> {
             request_id = %audit.context.request_id,
         );
         Self {
+            operation,
             inner: Box::pin(inner),
             span,
             batches: 0,
             audit: Some(audit),
             finished: false,
         }
+    }
+
+    /// Keep ownership of the encoder and connector in a task that can drop
+    /// them even when HTTP/2 flow control stops polling the response. Each
+    /// downstream poll for another message requests exactly one read.
+    pub(crate) fn with_idle_timeout(mut self, idle: Duration) -> impl Stream<Item = Result<T, Status>>
+    where
+        T: Send + 'static,
+    {
+        let (request, mut requests) = mpsc::channel::<oneshot::Sender<T>>(1);
+        let mut timer = tokio::time::sleep(idle);
+        let worker = async move {
+            loop {
+                let mut reply = tokio::select! {
+                    // Demand that arrived by the deadline wins over the timer.
+                    biased;
+                    request = requests.recv() => match request {
+                        Some(reply) => reply,
+                        None => return Ok(()),
+                    },
+                    _ = timer => {
+                        metrics::observe_stream_idle_timeout(self.operation);
+                        self.span.in_scope(|| {
+                            tracing::warn!(
+                                operation = self.operation,
+                                idle_timeout_secs = idle.as_secs(),
+                                messages_sent = self.batches,
+                                "Flight stream timed out waiting for downstream demand"
+                            );
+                        });
+                        let status = Status::deadline_exceeded("Flight stream idle timeout");
+                        self.finish(Some(&status));
+                        return Err(status);
+                    },
+                };
+
+                // Time spent fetching data is not downstream inactivity.
+                // Still cancel a pending read when the consumer disconnects.
+                let next = tokio::select! {
+                    biased;
+                    _ = reply.closed() => return Ok(()),
+                    next = self.try_next() => next?,
+                };
+                let Some(item) = next else { return Ok(()) };
+                if reply.send(item).is_err() {
+                    return Ok(());
+                }
+                timer = tokio::time::sleep(idle);
+            }
+        };
+        // Not `with_current_subscriber()`: a scoped dispatcher blocks the log
+        // formatter's nested `Span::current()`, which drops trace_id from logs
+        // on every thread while this task is polled.
+        let task = tokio::spawn(worker);
+
+        // Only data travels through the reply channel. The task result carries
+        // EOF or the terminal status, including an idle timeout before a poll.
+        futures::stream::try_unfold((request, task), |(request, task)| async move {
+            let (reply, response) = oneshot::channel();
+            if request.send(reply).await.is_ok()
+                && let Ok(item) = response.await
+            {
+                return Ok(Some((item, (request, task))));
+            }
+            task.await
+                .map_err(|_| Status::internal("Flight stream task failed"))??;
+            Ok(None)
+        })
     }
 
     fn finish(&mut self, status: Option<&Status>) {
@@ -529,6 +602,128 @@ mod tests {
 
         assert!(stream.next().await.is_none());
         assert_eq!(stream.batches, 0);
+    }
+
+    const IDLE: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn idle_stream_releases_pool_connection_before_another_poll() {
+        let pool = sqlx_fips_sqlite::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let conn = pool.acquire().await.unwrap();
+        let source = futures::stream::unfold(conn, |conn| async move { Some((Ok(1), conn)) });
+        let capture = AuditCapture::default();
+        // The worker task runs on this current-thread runtime, so it sees the
+        // thread-local default for as long as the guard lives.
+        let _subscriber = tracing::subscriber::set_default(Registry::default().with(capture.clone()));
+
+        tokio::time::pause();
+        let mut response = TracedStream::new_audited(
+            "statement",
+            source,
+            AuditConfig {
+                enabled: true,
+                log_queries: false,
+            },
+            audit_context(),
+            Instant::now(),
+        )
+        .with_idle_timeout(IDLE)
+        .boxed();
+
+        assert_eq!(response.try_next().await.unwrap(), Some(1));
+        assert_eq!(pool.num_idle(), 0);
+        tokio::time::sleep(IDLE + Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        // The original response stays open and unpolled during acquisition.
+        let _conn = tokio::time::timeout(Duration::from_secs(2), pool.acquire())
+            .await
+            .expect("idle stream did not release the connection")
+            .unwrap();
+        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            response.try_next().await.unwrap_err().code(),
+            tonic::Code::DeadlineExceeded
+        );
+        assert!(response.next().await.is_none());
+        drop(response);
+        let events = capture.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["grpc_status"], "DeadlineExceeded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_drops_an_unpolled_binary_stream_without_reading_it() {
+        let (polled, mut probe) = oneshot::channel();
+        let source = futures::stream::once(async move {
+            polled.send(()).unwrap();
+            Ok(1)
+        });
+        let mut response = TracedStream::new("binary", source).with_idle_timeout(IDLE).boxed();
+
+        tokio::time::sleep(IDLE * 2).await;
+        // Closed without a value means the source was dropped before its first poll.
+        assert_eq!(probe.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(
+            response.try_next().await.unwrap_err().code(),
+            tonic::Code::DeadlineExceeded
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_resets_on_each_message_and_excludes_connector_work() {
+        let source = futures::stream::iter(1..=3).then(|item| async move {
+            tokio::time::sleep(IDLE * 2).await;
+            Ok(item)
+        });
+        let mut response = TracedStream::new("binary", source).with_idle_timeout(IDLE).boxed();
+        for item in 1..=3 {
+            tokio::time::sleep(IDLE / 2).await;
+            assert_eq!(response.try_next().await.unwrap(), Some(item));
+        }
+        assert!(response.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_serves_demand_queued_before_the_worker_handles_expiry() {
+        let mut response = traced(vec![Ok(1), Ok(2)]).with_idle_timeout(IDLE).boxed();
+        assert_eq!(response.try_next().await.unwrap(), Some(1));
+        // The expired timer wakes the worker, but this task resumes first and
+        // queues a request, so the worker sees both ready at once.
+        tokio::time::advance(IDLE + Duration::from_millis(1)).await;
+        assert_eq!(response.try_next().await.unwrap(), Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_preserves_terminal_connector_error() {
+        let mut response = traced(vec![Ok(1), Err(Status::unavailable("read failed"))])
+            .with_idle_timeout(IDLE)
+            .boxed();
+        assert_eq!(response.try_next().await.unwrap(), Some(1));
+        let error = response.try_next().await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(error.message(), "read failed");
+        assert!(response.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_response_cancels_a_pending_connector_read() {
+        let (started, reading) = oneshot::channel();
+        let (guard, released) = oneshot::channel::<()>();
+        let source = futures::stream::once(async move {
+            let _guard = guard;
+            started.send(()).unwrap();
+            futures::future::pending::<Result<u8, Status>>().await
+        });
+        let mut response = TracedStream::new("statement", source).with_idle_timeout(IDLE).boxed();
+        assert!(futures::poll!(response.next()).is_pending());
+        reading.await.unwrap();
+        drop(response);
+        assert!(tokio::time::timeout(IDLE / 2, released).await.unwrap().is_err());
     }
 
     #[tokio::test]

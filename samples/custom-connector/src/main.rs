@@ -3,14 +3,15 @@ use clap::Parser;
 use commons::utils::{TraceConfig, log_trace_exporter};
 use flight_service::flight::DataIngestionService;
 use flight_service::flight::registry::ConnectorsRegistry;
+use flight_service::utils::ConnectorsConfig;
 use flight_service::{CommandLineArgs, configure_metrics, configure_tls, load_config, start_server};
 use kube_utils::secrets::KubeSecretStore;
 use pg_meta_store::store::PgMetaStore;
 use std::sync::Arc;
 
-fn build_connectors_registry() -> ConnectorsRegistry {
-    ConnectorsRegistry::new()
-    // .with_connector(Arc::new(MyCustomConnector::new()))
+fn build_connectors_registry(connectors: &ConnectorsConfig) -> ConnectorsRegistry {
+    ConnectorsRegistry::new().with_config(connectors.clone())
+    // .with_connector(Arc::new(MyCustomConnector::new(connectors.get("my-custom"))))
 }
 
 #[tokio::main]
@@ -34,7 +35,7 @@ async fn main() -> Result<()> {
     let (builder, tls_acceptor) = configure_tls(builder, &config.tls).await?;
     configure_metrics(&config)?;
 
-    let connectors_registry = Arc::new(build_connectors_registry());
+    let connectors_registry = Arc::new(build_connectors_registry(&config.connectors));
     let secret_store = Arc::new(KubeSecretStore::try_default().await?);
     let query_options = commons::api::connector::QueryOptions {
         batch_size: config.query.batch_size,
