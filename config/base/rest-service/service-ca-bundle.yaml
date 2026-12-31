@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  # Shared service-CA bundle mounted by both the REST service and every
+  # per-instance Flight deployment. The name must not contain the
+  # "flight-service" substring: the dc-controller renames Flight-owned
+  # resources by rewriting that substring, which would corrupt volume
+  # references to a differently-named ConfigMap object.
+  name: service-ca-bundle
+  labels:
+    app.kubernetes.io/name: rest-service
+    app.kubernetes.io/part-of: data-connect-hub
+  annotations:
+    service.beta.openshift.io/inject-cabundle: "true"
+data: {}

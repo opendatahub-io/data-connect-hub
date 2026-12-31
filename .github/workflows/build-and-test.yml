@@ -18,7 +18,7 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -45,6 +45,9 @@ jobs:
       - name: Lint samples
         run: make lint-samples
 
+      - name: Test samples
+        run: make test-samples
+
       - name: Unit tests
         run: make test-unit
 
@@ -61,3 +64,17 @@ jobs:
         run: |
           make generate-openapi-docs
           git diff --exit-code -- docs/api/ || (echo "API documentation is out of date. Run 'make generate-openapi-docs' locally." && exit 1)
+
+  sample-container:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Builds the sample from this checkout so the image exercises this PR's
+      # DCH crates. The Makefile derives the Containerfile from the maintained
+      # services/flight/Containerfile and asserts the expected transformations.
+      - name: Build sample connector image
+        run: make container-sample

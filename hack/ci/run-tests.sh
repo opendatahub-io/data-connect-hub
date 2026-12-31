@@ -191,6 +191,16 @@ DCH_TENANT_URI_DEPLOY_SERVER=true
 EOF
 fi
 
+if [[ "${CI_SAMPLE_CONNECTOR_ENABLED}" == "true" ]]; then
+    cat >> "$e2e_env_file" <<EOF
+#### Sample custom connector ####
+DCH_SAMPLE_CONNECTOR_ENABLED=true
+DCH_SAMPLE_TYPE_NAME=sample
+DCH_SAMPLE_PROVIDER=sample
+DCH_SAMPLE_SECRET=dch-e2e-sample-creds
+EOF
+fi
+
 cat >> "$e2e_env_file" <<EOF
 #### Legacy import ####
 DCH_LEGACY_IMPORT_ENABLED=true

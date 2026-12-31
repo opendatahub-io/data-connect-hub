@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ const (
 
 var (
 	ErrConflict           = errors.New("resource already exists")
+	ErrConnectorConflict  = errors.New("connector name already registered")
 	ErrServiceUnavailable = errors.New("rest service unavailable")
 	ErrNotFound           = errors.New("resource not found")
 )
@@ -63,8 +65,12 @@ type ConnectionMigrationClient interface {
 }
 
 // FlightServiceClient abstracts REST calls for flight service registration.
+// The delete is scoped to the caller's tenant: the REST service only
+// unregisters flight services whose namespace matches the x-tenant-id header,
+// which kube-rbac-proxy has already authorized.
 type FlightServiceClient interface {
 	RegisterFlightService(ctx context.Context, tenantID string, fs FlightServiceRegistration) error
+	DeleteFlightService(ctx context.Context, tenantID, name string) error
 }
 
 // FlightServiceRegistration is the payload for POST /flights.
@@ -290,9 +296,11 @@ func (c *httpConnectionTypeClient) CreateConnectionType(ctx context.Context, ten
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return ErrServiceUnavailable
+		return fmt.Errorf("%w: %v", ErrServiceUnavailable, err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
+
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 
 	if resp.StatusCode == http.StatusCreated {
 		return nil
@@ -301,10 +309,9 @@ func (c *httpConnectionTypeClient) CreateConnectionType(ctx context.Context, ten
 		return ErrConflict
 	}
 	if resp.StatusCode >= 500 {
-		return ErrServiceUnavailable
+		return fmt.Errorf("%w: %s", ErrServiceUnavailable, strings.TrimSpace(string(respBody)))
 	}
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(respBody))
 }
 
@@ -322,14 +329,14 @@ func (c *httpConnectionTypeClient) ListConnectionTypes(ctx context.Context, tena
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, ErrServiceUnavailable
+		return nil, fmt.Errorf("%w: %v", ErrServiceUnavailable, err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 
 	if resp.StatusCode >= 500 {
-		return nil, ErrServiceUnavailable
+		return nil, fmt.Errorf("%w: %s", ErrServiceUnavailable, strings.TrimSpace(string(body)))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
@@ -361,9 +368,11 @@ func (c *httpConnectionTypeClient) CreateConnection(ctx context.Context, tenantI
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return ErrServiceUnavailable
+		return fmt.Errorf("%w: %v", ErrServiceUnavailable, err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
+
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 
 	if resp.StatusCode == http.StatusCreated {
 		return nil
@@ -372,10 +381,9 @@ func (c *httpConnectionTypeClient) CreateConnection(ctx context.Context, tenantI
 		return ErrConflict
 	}
 	if resp.StatusCode >= 500 {
-		return ErrServiceUnavailable
+		return fmt.Errorf("%w: %s", ErrServiceUnavailable, strings.TrimSpace(string(respBody)))
 	}
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(respBody))
 }
 
@@ -398,9 +406,11 @@ func (c *httpConnectionTypeClient) RegisterFlightService(ctx context.Context, te
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return ErrServiceUnavailable
+		return fmt.Errorf("%w: %v", ErrServiceUnavailable, err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
+
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 
 	if resp.StatusCode == http.StatusCreated {
 		return nil
@@ -408,19 +418,52 @@ func (c *httpConnectionTypeClient) RegisterFlightService(ctx context.Context, te
 	if resp.StatusCode == http.StatusConflict {
 		return ErrConflict
 	}
-	if resp.StatusCode >= 500 {
-		return ErrServiceUnavailable
+
+	// connectors_already_exists is a connector-name collision, not proof that
+	// this flight service registration already exists.
+	if resp.StatusCode == http.StatusBadRequest && bytes.Contains(respBody, []byte("connectors_already_exists")) {
+		return fmt.Errorf("%w: %s", ErrConnectorConflict, strings.TrimSpace(string(respBody)))
 	}
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
-
-	// connectors_already_exists means the flight service (or one with the
-	// same connectors) is already registered — treat as idempotent success.
-	if resp.StatusCode == http.StatusBadRequest && bytes.Contains(respBody, []byte("connectors_already_exists")) {
-		return ErrConflict
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("%w: %s", ErrServiceUnavailable, strings.TrimSpace(string(respBody)))
 	}
 
 	return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(respBody))
+}
+
+// DeleteFlightService unregisters the named flight service. The REST service
+// scopes the lookup to the tenant carried in the x-tenant-id header, so the
+// call can only remove a flight service registered in tenantID's namespace.
+func (c *httpConnectionTypeClient) DeleteFlightService(ctx context.Context, tenantID, name string) error {
+	url, err := c.baseURL()
+	if err != nil {
+		return ErrServiceUnavailable
+	}
+	endpoint := restDataURL(url, flightsResource) + "?name=" + neturl.QueryEscape(name)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("creating request: %w", err)
+	}
+	c.setHeaders(req, tenantID)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrServiceUnavailable, err)
+	}
+	defer resp.Body.Close() //nolint:errcheck
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+	// Only 204 is success. The by-name endpoint answers 204 whether or not a
+	// row matched, so a 404 means the route is absent (e.g. an older REST
+	// service during a rolling upgrade), not "already unregistered".
+	if resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("%w: %s", ErrServiceUnavailable, strings.TrimSpace(string(body)))
+	}
+	return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
 }
 
 // NewRestServiceURLResolver returns a URLResolver that discovers the REST service

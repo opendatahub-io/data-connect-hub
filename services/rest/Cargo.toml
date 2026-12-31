@@ -25,6 +25,7 @@ commons = { workspace = true }
 fips-utils = { workspace = true }
 pg-meta-store = { workspace = true }
 tonic = { workspace = true, features = ["tls-native-roots"] }
+http = { workspace = true }
 rustls = { workspace = true }
 config = { workspace = true }
 anyhow = { workspace = true }

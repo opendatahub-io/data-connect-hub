@@ -59,6 +59,10 @@ pub enum ValidationError {
     CannotGetDataConnectionTypes,
     #[error("Connectors already exists: {0}")]
     ConnectorsAlreadyExists(String),
+    #[error("Invalid flight service URL: {0}")]
+    InvalidFlightServiceUrl(String),
+    #[error("Flight service namespace must match the authorized tenant")]
+    FlightServiceNamespaceMismatch,
     #[error("Invalid binary path: {0}")]
     InvalidBinaryPath(String),
 }
@@ -397,6 +401,16 @@ impl From<ValidationError> for RestErrorResponse {
                 message: error,
                 status: 400,
             },
+            ValidationError::InvalidFlightServiceUrl(error) => RestErrorResponse {
+                code: "invalid_flight_service_url".to_string(),
+                message: error,
+                status: 400,
+            },
+            ValidationError::FlightServiceNamespaceMismatch => RestErrorResponse {
+                code: "forbidden".to_string(),
+                message: "Flight service namespace must match the authorized tenant".to_string(),
+                status: 403,
+            },
             ValidationError::InvalidBinaryPath(error) => RestErrorResponse {
                 code: "invalid_binary_path".to_string(),
                 message: error,
@@ -459,6 +473,17 @@ mod tests {
         assert_eq!(response.code, "payload_too_large");
         assert_eq!(response.status, 413);
         assert_eq!(response.message, "The response exceeds the configured limit");
+    }
+
+    #[test]
+    fn unauthenticated_flight_status_maps_to_401() {
+        // A custom connector rejects REST's tokenless download attempts with
+        // Unauthenticated; the proxy must surface it as a 401 without the
+        // backend detail, never flatten or leak it.
+        let response = RestErrorResponse::from(tonic::Status::unauthenticated("invalid or missing bearer token"));
+        assert_eq!(response.code, "unauthenticated");
+        assert_eq!(response.status, 401);
+        assert_eq!(response.message, "Authentication required");
     }
 
     #[test]

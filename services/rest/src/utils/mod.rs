@@ -13,6 +13,14 @@ pub struct Server {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct FlightService {
+    /// Host of the platform Flight service this deployment trusts with its
+    /// service-account token. dc-controller renders it as
+    /// `<flight-service>.<namespace>.svc`; the base manifest's
+    /// `flight-service` value covers standalone deployments. Registered
+    /// Flight services never match it, so the pod token is never presented
+    /// to a Service a registrant controls (CWE-522).
+    #[serde(default)]
+    pub address: String,
     #[serde(rename = "ca-cert")]
     pub ca_cert: Option<String>,
 }
@@ -108,6 +116,7 @@ mod tests {
             tenant-ids = ["opendatahub"]
 
             [flight-service]
+            address = "dch-flight.ns.svc"
             ca-cert = "/etc/tls/flight/ca.crt"
 
             [metrics]
@@ -124,6 +133,7 @@ mod tests {
         let server_config: ServerConfig = config.try_deserialize().unwrap();
         assert_eq!(server_config.server.address, "127.0.0.1");
         assert_eq!(server_config.server.port, 8080);
+        assert_eq!(server_config.flight_service.address, "dch-flight.ns.svc");
         assert_eq!(
             server_config.flight_service.ca_cert,
             Some("/etc/tls/flight/ca.crt".to_string())

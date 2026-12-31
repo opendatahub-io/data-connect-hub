@@ -18,7 +18,7 @@ For controller-rendered ConfigMaps (e.g. `flight-service-config`, `rest-service-
 | `dch-database-config` | Secret | flight-service, rest-service |
 | `rest-service-config` | ConfigMap | rest-service |
 | `rest-service-tls` | Secret (OpenShift serving-cert) | rest-service |
-| `flight-service-ca` | ConfigMap (OpenShift inject-cabundle) | rest-service |
+| `service-ca-bundle` | ConfigMap (OpenShift inject-cabundle) | rest-service, flight-service |
 | `rest-service-kube-rbac-proxy-config` | ConfigMap | rest-service |
 
 ### OpenShift certificate rotation
@@ -26,7 +26,7 @@ For controller-rendered ConfigMaps (e.g. `flight-service-config`, `rest-service-
 On OpenShift, TLS certificates are managed automatically:
 
 - `flight-service-tls` and `rest-service-tls` are created and rotated by the service-ca-operator via the `service.beta.openshift.io/serving-cert-secret-name` annotation on each Service.
-- `flight-service-ca` is populated by the service-ca-operator via the `service.beta.openshift.io/inject-cabundle` annotation on the ConfigMap.
+- `service-ca-bundle` is populated by the service-ca-operator via the `service.beta.openshift.io/inject-cabundle` annotation on the ConfigMap.
 
 When the service-ca-operator rotates a certificate, the controller detects the change on the next periodic reconcile, recomputes the content hash, and rolls out new pods.
 

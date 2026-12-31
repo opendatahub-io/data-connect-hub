@@ -69,6 +69,7 @@ fn api_routes(cfg: &mut web::ServiceConfig, _service: Arc<ApiService>) {
                 .route("/connections/{id}/binary", web::get().to(get_binary_data))
                 .route("/test/credentials", web::post().to(test_credentials))
                 .route("/flights", web::post().to(create_flight_service))
+                .route("/flights", web::delete().to(delete_flight_service_by_name))
                 .route("/flights/{id}", web::delete().to(delete_flight_service))
                 .route("/flights/{id}", web::patch().to(patch_flight_service)),
         )
@@ -244,7 +245,8 @@ async fn main() -> Result<()> {
         Arc::new(secret_store),
         flight_ca_cert,
         config.server.sa_token_file.clone(),
-    );
+    )
+    .with_trusted_flight_address(Some(config.flight_service.address.clone()));
     if config.auth.enabled {
         tracing::info!("Auth enabled (cache TTL: {}s)", config.auth.cache_ttl_secs);
         let auth_client = kube_utils::auth::KubeAuthClient::try_default(
@@ -328,7 +330,10 @@ mod tests {
                 url: DatabaseUrl::from(database_url),
             },
             global_connection_types: GlobalConnectionTypes::new(vec!["opendatahub".to_string()]),
-            flight_service: FlightService { ca_cert: None },
+            flight_service: FlightService {
+                address: String::new(),
+                ca_cert: None,
+            },
             metrics: MetricsConfig::default(),
             auth: AuthConfig::default(),
         }

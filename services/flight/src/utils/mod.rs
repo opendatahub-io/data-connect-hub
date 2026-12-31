@@ -42,8 +42,21 @@ pub struct AuthConfig {
     pub cache_ttl_secs: u64,
     #[serde(default = "default_token_review_audiences")]
     pub token_review_audiences: Vec<String>,
+    /// The REST service account principal whose forwarded `x-remote-user` and
+    /// `x-request-id` headers Flight trusts on authenticated calls. Empty
+    /// disables forwarded-identity trust: every principal acts as itself.
+    /// Only the platform REST service may be configured here, because its
+    /// pod token must never be presented to a registered Flight service a
+    /// registrant controls (CWE-522).
     #[serde(default)]
-    pub discovery_service_account: String,
+    pub trusted_rest_principal: String,
+    /// Allows unauthenticated `CheckDataConnection` DoActions, so the REST
+    /// service can readiness-check custom connectors without sending its
+    /// service-account token to a registrant-controlled pod. Set only on
+    /// custom connector Flight services, whose NetworkPolicies admit just
+    /// the REST service and the Gateway.
+    #[serde(default)]
+    pub allow_unauthenticated_readiness: bool,
 }
 
 fn default_auth_enabled() -> bool {
@@ -65,7 +78,8 @@ impl Default for AuthConfig {
             enabled: default_auth_enabled(),
             cache_ttl_secs: default_cache_ttl_secs(),
             token_review_audiences: vec![],
-            discovery_service_account: String::new(),
+            trusted_rest_principal: String::new(),
+            allow_unauthenticated_readiness: false,
         }
     }
 }
@@ -247,6 +261,25 @@ mod tests {
         assert!(server_config.auth.enabled);
         assert_eq!(server_config.auth.cache_ttl_secs, 300);
         assert!(server_config.auth.token_review_audiences.is_empty());
+        assert_eq!(server_config.auth.trusted_rest_principal, "");
+        assert!(!server_config.auth.allow_unauthenticated_readiness);
+    }
+
+    #[test]
+    fn test_auth_accepts_trusted_rest_principal_and_unauthenticated_readiness() {
+        let toml_str = server_config_toml(
+            r#"
+            [auth]
+            trusted_rest_principal = "system:serviceaccount:test-namespace:dch-rest-service-sa"
+            allow_unauthenticated_readiness = true
+            "#,
+        );
+        let server_config = deserialize_server_config(&toml_str);
+        assert_eq!(
+            server_config.auth.trusted_rest_principal,
+            "system:serviceaccount:test-namespace:dch-rest-service-sa"
+        );
+        assert!(server_config.auth.allow_unauthenticated_readiness);
     }
 
     #[test]

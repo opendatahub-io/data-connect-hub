@@ -9,9 +9,12 @@ on:
       - 'dc-controller/**'
       - '!dc-controller/test/**'
       - 'config/**'
+      - 'samples/**'
       - 'e2e/**'
       - 'hack/**'
       - 'sdk/python/**'
+      - 'rust-toolchain.toml'
+      - 'Makefile'
       - 'Cargo.toml'
       - 'Cargo.lock'
   workflow_dispatch:

@@ -78,6 +78,325 @@ spec:
                       Sets AUDIT_LOG_QUERIES on the rest-server and flight-server containers.
                     type: boolean
                 type: object
+              customConnectors:
+                description: |-
+                  customConnectors deploys additional Flight services that serve
+                  connectors built outside the DCH release (Bring Your Own Connector).
+                  Each entry renders its own Flight deployment, is registered with the
+                  REST service, and gets a connection type created from
+                  connectionType (when set).
+                items:
+                  description: |-
+                    CustomConnector deploys an additional Flight service built outside the DCH
+                    release. The image must embed a Flight server (built on the flight-service
+                    library with default features disabled) that serves the custom connector.
+                    The controller renders the standard Flight service manifests under the
+                    instance name <DataConnectService name>-<name>, registers the deployment
+                    with the REST service, and creates an InitDataConnectionType for the
+                    connection type so users can create connections against the connector.
+                  properties:
+                    connectionType:
+                      description: |-
+                        connectionType describes the connection type registered for this
+                        connector. When omitted, no connection type is created; the connector
+                        is only usable if a matching connection type already exists.
+                      properties:
+                        credentialsFields:
+                          description: |-
+                            credentialsFields defines the fields required to configure credentials
+                            for this connection type
+                          items:
+                            description: CredentialsField describes a single field
+                              in a connection type's credentials form.
+                            properties:
+                              defaultValue:
+                                description: defaultValue is the default value for
+                                  the field
+                                maxLength: 1024
+                                type: string
+                              description:
+                                description: description is an optional help text
+                                  for the field
+                                maxLength: 1024
+                                type: string
+                              enumValues:
+                                description: enumValues lists the allowed values when
+                                  type is "enum"
+                                items:
+                                  description: EnumValue represents a selectable option
+                                    for an enumerated field.
+                                  properties:
+                                    label:
+                                      description: label is the human-readable label
+                                        for the option
+                                      maxLength: 256
+                                      type: string
+                                    value:
+                                      description: value is the internal value of
+                                        the option
+                                      maxLength: 256
+                                      type: string
+                                  required:
+                                  - label
+                                  - value
+                                  type: object
+                                type: array
+                              label:
+                                description: label is the human-readable label for
+                                  the field
+                                maxLength: 256
+                                type: string
+                              multiple:
+                                description: |-
+                                  multiple indicates whether more than one enum value may be selected;
+                                  only meaningful when type is "enum"
+                                type: boolean
+                              name:
+                                description: name is the field identifier
+                                maxLength: 253
+                                type: string
+                              required:
+                                description: required indicates whether the field
+                                  must be provided
+                                type: boolean
+                              sensitive:
+                                description: sensitive indicates whether the field
+                                  value should be masked in the UI
+                                type: boolean
+                              type:
+                                description: type is the data type of the field
+                                enum:
+                                - string
+                                - enum
+                                type: string
+                            required:
+                            - label
+                            - name
+                            - required
+                            - type
+                            type: object
+                          type: array
+                        description:
+                          description: description is an optional human-readable description
+                          maxLength: 1024
+                          type: string
+                        label:
+                          description: label is the display label rendered by the
+                            UI instead of name
+                          maxLength: 253
+                          minLength: 1
+                          pattern: \S
+                          type: string
+                        name:
+                          description: |-
+                            name is the connection type name visible to users. Defaults to the
+                            connector entry name.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        provider:
+                          description: |-
+                            provider identifies the backing data provider. It must match the
+                            provider string the connector implementation reports during Flight
+                            discovery. Defaults to the connector entry name.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        tags:
+                          description: tags are optional free-form labels for categorising
+                            the connection type
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            pattern: \S
+                            type: string
+                          maxItems: 32
+                          type: array
+                      type: object
+                    image:
+                      description: image is the container image for the custom Flight
+                        service deployment
+                      maxLength: 1000
+                      minLength: 1
+                      type: string
+                    name:
+                      description: |-
+                        name identifies the connector instance. It is embedded in the names of
+                        the deployed resources (<DataConnectService name>-<name>) and defaults
+                        the connection type name and provider. It must not be "flight": that
+                        name is reserved by the default Flight service, whose resources share
+                        the same derived names and would be overwritten.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    serviceConfig:
+                      description: serviceConfig configures the custom connector deployment
+                      properties:
+                        connectors:
+                          description: |-
+                            connectors configures individual data connectors compiled into the
+                            image. Use it to disable built-in connectors when the image is based
+                            on the standard Flight service image.
+                          items:
+                            description: ConnectorConfig configures an individual
+                              data connector.
+                            properties:
+                              allowAllOrigins:
+                                description: |-
+                                  allowAllOrigins permits the URI connector to contact any HTTP(S) origin.
+                                  This is an administrator-only escape hatch and is mutually exclusive with
+                                  allowedOrigins. This field is only used when name is "uri" under flightService.
+                                type: boolean
+                              allowedOrigins:
+                                description: |-
+                                  allowedOrigins lists exact HTTP(S) origins that the URI connector may
+                                  contact. An empty list denies all URI connector requests by default.
+                                  This field is only used when name is "uri" under flightService.
+                                items:
+                                  maxLength: 2048
+                                  type: string
+                                maxItems: 100
+                                type: array
+                              connectionTimeout:
+                                description: |-
+                                  connectionTimeout is the maximum duration to wait when establishing
+                                  a connection to the data source (e.g. "5s", "30s", "1m"). Must be a
+                                  positive whole number of seconds. Only supported under
+                                  flightService.connectors; rejected for restService connectors.
+                                  Defaults to the connector's built-in default when not set.
+                                maxLength: 32
+                                type: string
+                              enabled:
+                                description: |-
+                                  enabled controls whether this connector is available for use.
+                                  Defaults to false when omitted.
+                                type: boolean
+                              maxBinaryResponseBytes:
+                                description: |-
+                                  maxBinaryResponseBytes is the maximum size in bytes of a single binary
+                                  download served by this connector (e.g. 1073741824). Only the s3 and
+                                  uri connectors support binary downloads. 0 means unlimited. Defaults to
+                                  the connector's built-in default (10 GiB) when not set.
+                                format: int64
+                                type: integer
+                              name:
+                                description: name is the connector provider name (e.g.
+                                  "postgres", "sqlite", "s3", "elasticsearch", "neo4j",
+                                  "milvus")
+                                maxLength: 63
+                                type: string
+                              readTimeout:
+                                description: |-
+                                  readTimeout limits how long Flight waits for the downstream transport to
+                                  request the next message of a tabular query or binary download. It excludes
+                                  time spent fetching data from the connector. HTTP connectors also apply
+                                  this limit between upstream reads. Use a positive whole number of seconds
+                                  (e.g. "30s", "1m"). Defaults to 30s. Only flightService.connectors accepts
+                                  this setting. The controller rejects it under restService.connectors.
+                                maxLength: 32
+                                type: string
+                              requestTimeout:
+                                description: |-
+                                  requestTimeout is the maximum duration for a complete request, including
+                                  reading the response body (e.g. "30s", "5m"). Must be a positive whole
+                                  number of seconds. For the postgres and sqlite connectors, "0s" disables
+                                  the statement execution cap; "0s" is not valid for other connectors.
+                                  Only supported under flightService.connectors; rejected for restService
+                                  connectors. Defaults to the connector's built-in default when not set.
+                                maxLength: 32
+                                type: string
+                            required:
+                            - name
+                            type: object
+                          type: array
+                          x-kubernetes-list-map-keys:
+                          - name
+                          x-kubernetes-list-type: map
+                        imagePullPolicy:
+                          description: imagePullPolicy overrides the container's image
+                            pull policy
+                          enum:
+                          - Always
+                          - IfNotPresent
+                          - Never
+                          type: string
+                        replicas:
+                          default: 1
+                          description: replicas overrides the number of pods
+                          format: int32
+                          minimum: 0
+                          type: integer
+                        resources:
+                          description: resources overrides the container resource
+                            requirements
+                          properties:
+                            claims:
+                              description: |-
+                                Claims lists the names of resources, defined in spec.resourceClaims,
+                                that are used by this container.
+
+                                This field depends on the
+                                DynamicResourceAllocation feature gate.
+
+                                This field is immutable. It can only be set for containers.
+                              items:
+                                description: ResourceClaim references one entry in
+                                  PodSpec.ResourceClaims.
+                                properties:
+                                  name:
+                                    description: |-
+                                      Name must match the name of one entry in pod.spec.resourceClaims of
+                                      the Pod where this field is used. It makes that resource available
+                                      inside a container.
+                                    type: string
+                                  request:
+                                    description: |-
+                                      Request is the name chosen for a request in the referenced claim.
+                                      If empty, everything from the claim is made available, otherwise
+                                      only the result of this request.
+                                    type: string
+                                required:
+                                - name
+                                type: object
+                              type: array
+                              x-kubernetes-list-map-keys:
+                              - name
+                              x-kubernetes-list-type: map
+                            limits:
+                              additionalProperties:
+                                anyOf:
+                                - type: integer
+                                - type: string
+                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                x-kubernetes-int-or-string: true
+                              description: |-
+                                Limits describes the maximum amount of compute resources allowed.
+                                More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                              type: object
+                            requests:
+                              additionalProperties:
+                                anyOf:
+                                - type: integer
+                                - type: string
+                                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                x-kubernetes-int-or-string: true
+                              description: |-
+                                Requests describes the minimum amount of compute resources required.
+                                If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                                otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                                More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                              type: object
+                          type: object
+                      type: object
+                  required:
+                  - image
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               flightService:
                 description: flightService configures the Flight gRPC API deployment
                   or deployments.
@@ -110,6 +429,7 @@ spec:
                             positive whole number of seconds. Only supported under
                             flightService.connectors; rejected for restService connectors.
                             Defaults to the connector's built-in default when not set.
+                          maxLength: 32
                           type: string
                         enabled:
                           description: |-
@@ -127,6 +447,7 @@ spec:
                         name:
                           description: name is the connector provider name (e.g. "postgres",
                             "sqlite", "s3", "elasticsearch", "neo4j", "milvus")
+                          maxLength: 63
                           type: string
                         readTimeout:
                           description: |-
@@ -136,6 +457,7 @@ spec:
                             this limit between upstream reads. Use a positive whole number of seconds
                             (e.g. "30s", "1m"). Defaults to 30s. Only flightService.connectors accepts
                             this setting. The controller rejects it under restService.connectors.
+                          maxLength: 32
                           type: string
                         requestTimeout:
                           description: |-
@@ -145,6 +467,7 @@ spec:
                             the statement execution cap; "0s" is not valid for other connectors.
                             Only supported under flightService.connectors; rejected for restService
                             connectors. Defaults to the connector's built-in default when not set.
+                          maxLength: 32
                           type: string
                       required:
                       - name
@@ -2576,6 +2899,7 @@ spec:
                             positive whole number of seconds. Only supported under
                             flightService.connectors; rejected for restService connectors.
                             Defaults to the connector's built-in default when not set.
+                          maxLength: 32
                           type: string
                         enabled:
                           description: |-
@@ -2593,6 +2917,7 @@ spec:
                         name:
                           description: name is the connector provider name (e.g. "postgres",
                             "sqlite", "s3", "elasticsearch", "neo4j", "milvus")
+                          maxLength: 63
                           type: string
                         readTimeout:
                           description: |-
@@ -2602,6 +2927,7 @@ spec:
                             this limit between upstream reads. Use a positive whole number of seconds
                             (e.g. "30s", "1m"). Defaults to 30s. Only flightService.connectors accepts
                             this setting. The controller rejects it under restService.connectors.
+                          maxLength: 32
                           type: string
                         requestTimeout:
                           description: |-
@@ -2611,6 +2937,7 @@ spec:
                             the statement execution cap; "0s" is not valid for other connectors.
                             Only supported under flightService.connectors; rejected for restService
                             connectors. Defaults to the connector's built-in default when not set.
+                          maxLength: 32
                           type: string
                       required:
                       - name

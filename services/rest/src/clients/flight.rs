@@ -84,8 +84,28 @@ impl Injector for MetadataInjector<'_> {
     }
 }
 
+/// is_platform_endpoint reports whether `endpoint` is the platform Flight
+/// service this deployment is configured to trust: the host must equal the
+/// `[flight-service] address` rendered by dc-controller (or the standalone
+/// `flight-service` name). Flight service rows in the meta-store come from
+/// untrusted registrations, so only this comparison may gate where the pod's
+/// service-account token is presented (CWE-522).
+fn is_platform_endpoint(endpoint: &str, configured: Option<&str>) -> bool {
+    let Some(configured) = configured.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    http::Uri::try_from(endpoint)
+        .ok()
+        .and_then(|uri| uri.host().map(ToOwned::to_owned))
+        .is_some_and(|host| host == configured)
+}
+
 pub struct FlightClient {
     endpoint: String,
+    /// Whether the endpoint is the platform Flight service configured in
+    /// `[flight-service] address`, the only endpoint this pod's
+    /// service-account token may be presented to.
+    trusted_endpoint: bool,
     tls_ca_cert: Option<tonic::transport::Certificate>,
     sa_token_file: Option<String>,
     client: OnceCell<FlightServiceClient<Channel>>,
@@ -94,11 +114,36 @@ pub struct FlightClient {
 impl FlightClient {
     pub fn new(endpoint: String, ca_cert_pem: Option<Vec<u8>>, sa_token_file: Option<String>) -> Self {
         Self {
+            trusted_endpoint: false,
             endpoint,
             tls_ca_cert: ca_cert_pem.map(tonic::transport::Certificate::from_pem),
             sa_token_file,
             client: OnceCell::new(),
         }
+    }
+
+    /// with_trusted_flight_address marks this client's endpoint as the
+    /// platform Flight service when it matches `address`, the only endpoint
+    /// this pod's service-account token may be presented to.
+    pub fn with_trusted_flight_address(mut self, address: Option<String>) -> Self {
+        self.trusted_endpoint = is_platform_endpoint(&self.endpoint, address.as_deref());
+        self
+    }
+
+    /// attach_sa_token adds this pod's service-account bearer token to the
+    /// request metadata, and only on the platform Flight endpoint: a
+    /// registered Flight service may point at a Service a registrant
+    /// controls, and a captured pod token grants cluster access (CWE-522).
+    async fn attach_sa_token(&self, metadata: &mut tonic::metadata::MetadataMap) -> Result<(), tonic::Status> {
+        if !self.trusted_endpoint {
+            tracing::warn!(
+                endpoint = %self.endpoint,
+                "skipping service-account token on untrusted flight endpoint"
+            );
+            return Ok(());
+        }
+        let sa_token = self.read_sa_token().await?;
+        Self::attach_header(metadata, AUTHORIZATION, &sa_token)
     }
 
     async fn read_sa_token(&self) -> Result<String, tonic::Status> {
@@ -176,6 +221,14 @@ impl FlightClient {
             .await
             .cloned()
     }
+
+    fn get_supported_connectors_request(
+        context: &FlightRequestContext,
+    ) -> Result<tonic::Request<Action>, tonic::Status> {
+        let mut request = Self::traced_request(Action::new("GetSupportedConnectors", ""));
+        Self::attach_context_headers(request.metadata_mut(), context)?;
+        Ok(request)
+    }
 }
 
 #[async_trait::async_trait]
@@ -185,11 +238,7 @@ impl FlightDataClient for FlightClient {
         context: &FlightRequestContext,
     ) -> Result<Vec<SupportedConnector>, tonic::Status> {
         let mut client = self.client().await?;
-        let mut request = Self::traced_request(Action::new("GetSupportedConnectors", ""));
-        let sa_token = self.read_sa_token().await?;
-        let metadata = request.metadata_mut();
-        Self::attach_header(metadata, AUTHORIZATION, &sa_token)?;
-        Self::attach_context_headers(metadata, context)?;
+        let request = Self::get_supported_connectors_request(context)?;
 
         let mut stream = client.do_action(request).await?.into_inner();
         let result = stream
@@ -249,9 +298,8 @@ impl FlightDataClient for FlightClient {
     ) -> Result<(), tonic::Status> {
         let mut client = self.client().await?;
         let mut request = Self::traced_request(Action::new(ACTION_CHECK_DATA_CONNECTION, ""));
-        let sa_token = self.read_sa_token().await?;
         let metadata = request.metadata_mut();
-        Self::attach_header(metadata, AUTHORIZATION, &sa_token)?;
+        self.attach_sa_token(metadata).await?;
         Self::attach_context_headers(metadata, context)?;
         Self::attach_header(metadata, X_DATA_CONNECTION_ID, connection_id)?;
 
@@ -292,9 +340,9 @@ impl FlightDataClient for FlightClient {
 
         let mut client = self.client().await?;
         let mut request = Self::traced_request(Action::new(ACTION_CHECK_CREDENTIALS, buf));
-        let sa_token = self.read_sa_token().await?;
-        Self::attach_header(request.metadata_mut(), AUTHORIZATION, &sa_token)?;
-        Self::attach_context_headers(request.metadata_mut(), context)?;
+        let metadata = request.metadata_mut();
+        self.attach_sa_token(metadata).await?;
+        Self::attach_context_headers(metadata, context)?;
 
         let mut stream = client.do_action(request).await?.into_inner();
         stream.message().await?;
@@ -308,7 +356,6 @@ impl FlightDataClient for FlightClient {
         path: &str,
     ) -> Result<BinaryStream, tonic::Status> {
         let mut client = self.client().await?;
-        let sa_token = self.read_sa_token().await?;
 
         let any = arrow_flight::sql::Any {
             type_url: DOWNLOAD_TYPE_URL.to_string(),
@@ -319,7 +366,7 @@ impl FlightDataClient for FlightClient {
 
         let mut request = Self::traced_request(descriptor);
         let metadata = request.metadata_mut();
-        Self::attach_header(metadata, AUTHORIZATION, &sa_token)?;
+        self.attach_sa_token(metadata).await?;
         Self::attach_context_headers(metadata, context)?;
         Self::attach_header(metadata, X_DATA_CONNECTION_ID, connection_id)?;
 
@@ -334,7 +381,7 @@ impl FlightDataClient for FlightClient {
 
         let mut request = Self::traced_request(ticket);
         let metadata = request.metadata_mut();
-        Self::attach_header(metadata, AUTHORIZATION, &sa_token)?;
+        self.attach_sa_token(metadata).await?;
         Self::attach_context_headers(metadata, context)?;
         Self::attach_header(metadata, X_DATA_CONNECTION_ID, connection_id)?;
 
@@ -394,6 +441,66 @@ mod tests {
     }
 
     #[test]
+    fn test_is_platform_endpoint_matches_only_configured_host() {
+        assert!(is_platform_endpoint(
+            "https://dch-flight.ns.svc:8443",
+            Some("dch-flight.ns.svc")
+        ));
+        assert!(is_platform_endpoint(
+            "http://flight-service:50051",
+            Some("flight-service")
+        ));
+        assert!(!is_platform_endpoint(
+            "https://dch-sample.ns.svc:8443",
+            Some("dch-flight.ns.svc")
+        ));
+        assert!(!is_platform_endpoint(
+            "https://dch-flight.ns.svc:8443",
+            Some("dch-flight.ns.svc.")
+        ));
+        assert!(!is_platform_endpoint("https://dch-flight.ns.svc:8443", Some("")));
+        assert!(!is_platform_endpoint("https://dch-flight.ns.svc:8443", None));
+        assert!(!is_platform_endpoint("://missing scheme", Some("flight-service")));
+    }
+
+    #[actix_web::test]
+    async fn test_attach_sa_token_skips_untrusted_endpoints() {
+        // The token file does not exist, so a tokenless call must not fail on
+        // it: the untrusted endpoint returns before reading anything.
+        let client = FlightClient::new(
+            "https://dch-sample.ns.svc:8443".to_string(),
+            None,
+            Some("/nonexistent/token".to_string()),
+        )
+        .with_trusted_flight_address(Some("dch-flight.ns.svc".to_string()));
+        assert!(!client.trusted_endpoint);
+
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        client.attach_sa_token(&mut metadata).await.unwrap();
+
+        assert!(metadata.get(AUTHORIZATION).is_none());
+    }
+
+    #[actix_web::test]
+    async fn test_attach_sa_token_only_on_platform_endpoint() {
+        let token_file = std::env::temp_dir().join("dch-rest-flight-token");
+        std::fs::write(&token_file, "tok").unwrap();
+        let client = FlightClient::new(
+            "https://dch-flight.ns.svc:8443".to_string(),
+            None,
+            Some(token_file.to_string_lossy().into_owned()),
+        )
+        .with_trusted_flight_address(Some("dch-flight.ns.svc".to_string()));
+        assert!(client.trusted_endpoint);
+
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        client.attach_sa_token(&mut metadata).await.unwrap();
+
+        assert_eq!(metadata.get(AUTHORIZATION).unwrap(), "Bearer tok");
+        let _ = std::fs::remove_file(&token_file);
+    }
+
+    #[test]
     fn test_attach_context_headers_forwards_audit_context() {
         let mut metadata = tonic::metadata::MetadataMap::new();
         let context = FlightRequestContext {
@@ -422,5 +529,19 @@ mod tests {
         FlightClient::attach_context_headers(&mut metadata, &context).unwrap();
 
         assert!(metadata.get(X_REMOTE_USER).is_none());
+    }
+
+    #[test]
+    fn test_discovery_request_does_not_forward_service_account_token() {
+        let context = FlightRequestContext {
+            tenant_id: "tenant".to_string(),
+            identity: None,
+            request_id: "request-id".to_string(),
+        };
+
+        let request = FlightClient::get_supported_connectors_request(&context).unwrap();
+
+        assert!(request.metadata().get(AUTHORIZATION).is_none());
+        assert_eq!(request.metadata().get(X_TENANT_ID).unwrap(), "tenant");
     }
 }

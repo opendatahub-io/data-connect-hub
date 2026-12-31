@@ -94,18 +94,25 @@ class TestFlightActions:
         finally:
             client.close()
 
-    def test_get_supported_connectors_returns_expected_connectors(self, dch_client: DataConnectClient) -> None:
+    def test_get_supported_connectors_returns_expected_connectors(
+        self,
+        dch_client: DataConnectClient,
+        sample_connector_enabled: bool,
+        sample_provider: str,
+    ) -> None:
         """Actually run the GetSupportedConnectors action handler.
 
         Unlike ``list_actions`` (which only declares actions), this triggers
         ``action_get_supported_connectors`` and verifies the decoded response
         body contains every connector enabled by the CI DataConnectService
-        configuration.
+        configuration, plus the sample connector's provider when the sample
+        is deployed (the default Flight service aggregates the connectors of
+        registered custom Flight services).
         """
         client, options = _flight_client_and_options(dch_client)
         try:
-            names = _get_supported_connectors(client, options)
-            assert set(names) == {
+            names = set(_get_supported_connectors(client, options))
+            expected = {
                 "postgres",
                 "sqlite",
                 "s3",
@@ -114,6 +121,9 @@ class TestFlightActions:
                 "milvus",
                 "uri",
             }
+            if sample_connector_enabled:
+                expected.add(sample_provider)
+            assert names == expected
         finally:
             client.close()
 

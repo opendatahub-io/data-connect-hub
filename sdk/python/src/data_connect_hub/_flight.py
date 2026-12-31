@@ -251,6 +251,9 @@ class FlightClient:
         Static Bearer token value.
     tenant_id : str
         Tenant identifier.
+    custom_provider : str, optional
+        Custom connector provider used by the shared Gateway to route Flight
+        requests to a custom connector instance.
     token_provider : Callable[[], str], optional
         A callable that returns a valid Bearer token string.  The SDK calls
         this once and caches the result.  On authentication failure, the
@@ -270,6 +273,7 @@ class FlightClient:
         token: str = "",
         tenant_id: str = "",
         *,
+        custom_provider: str | None = None,
         token_provider: Callable[[], str] | None = None,
         timeout: float | None = None,
         ca_cert: str | None = None,
@@ -282,6 +286,7 @@ class FlightClient:
             )
         self._url = url
         self._tenant_id = tenant_id
+        self._custom_provider = custom_provider
         self._timeout = timeout
         self._token_cache: TokenCache | None = TokenCache(token_provider) if token_provider else None
         self._insecure = insecure
@@ -301,8 +306,12 @@ class FlightClient:
         if not self._tenant_id:
             raise DCHConfigError("tenant_id must be provided for Flight operations")
         if self._token_cache:
-            return build_headers(token=self._token_cache.get(), tenant_id=self._tenant_id)
-        return dict(self._static_headers)
+            headers = build_headers(token=self._token_cache.get(), tenant_id=self._tenant_id)
+        else:
+            headers = dict(self._static_headers)
+        if self._custom_provider:
+            headers["x-custom-provider"] = self._custom_provider
+        return headers
 
     def _flight_headers(self, connection_id: str | None = None) -> list[tuple[bytes, bytes]]:
         # Callers that need extra headers must extend this list instead of reading

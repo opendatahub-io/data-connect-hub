@@ -413,6 +413,14 @@ var _ = Describe("DataConnectService Controller", func() {
 			Expect(cr.Status.Conditions).To(ContainElement(And(
 				HaveField("Type", conditionTypeDegraded), HaveField("Status", metav1.ConditionTrue))))
 
+			By("staying degraded on the next pass while the outage continues")
+			_, err = reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, crKey, &cr)).To(Succeed())
+			Expect(cr.Status.Phase).To(Equal("Error"))
+			Expect(cr.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", conditionTypeDegraded), HaveField("Status", metav1.ConditionTrue))))
+
 			simulateDeploymentReady(key.Name)
 			_, err = reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: crKey})
 			Expect(err).NotTo(HaveOccurred())
@@ -745,6 +753,23 @@ var _ = Describe("DataConnectService Controller", func() {
 			auth, ok := flightConfigTOML["auth"].(map[string]any)
 			Expect(ok).To(BeTrue(), "expected [auth] section in flight config")
 			Expect(auth["token_review_audiences"]).To(Equal([]any{"https://rh-oidc.s3.us-east-1.amazonaws.com/test-cluster-id"}))
+		})
+
+		It("should set the trusted REST principal on the flight-service configmap", func() {
+			// Only the platform REST service account may forward identity
+			// headers, and only the platform flight configmap may trust them:
+			// custom connector configs must never carry this key.
+			reconcileUntilReady()
+
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: flightResourceName + "-config", Namespace: targetNamespace}, cm)).To(Succeed())
+			var flightConfigTOML map[string]any
+			Expect(toml.Unmarshal([]byte(cm.Data["config.toml"]), &flightConfigTOML)).To(Succeed())
+			auth, ok := flightConfigTOML["auth"].(map[string]any)
+			Expect(ok).To(BeTrue(), "expected [auth] section in flight config")
+			Expect(auth["trusted_rest_principal"]).
+				To(Equal("system:serviceaccount:" + targetNamespace + ":" + np + nameRestService + "-sa"))
+			Expect(auth).NotTo(HaveKey("allow_unauthenticated_readiness"))
 		})
 
 		It("should add --auth-token-audiences to kube-rbac-proxy", func() {

@@ -428,6 +428,10 @@ if ! kubectl rollout status deployment/"$RELEASE" -n "$NAMESPACE" --timeout="$TI
     echo "SeaweedFS failed to become Ready."
     kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=${RELEASE}" -o wide || true
     echo ""
+    # Unscheduled pods (e.g. FailedScheduling) have no logs; the describe
+    # output carries the scheduler's reason in its Events section.
+    kubectl describe pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=${RELEASE}" || true
+    echo ""
     kubectl logs -n "$NAMESPACE" -l "app.kubernetes.io/instance=${RELEASE}" --tail=50 || true
     exit 1
 fi

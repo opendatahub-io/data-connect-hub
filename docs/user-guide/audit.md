@@ -207,6 +207,13 @@ actor and valid UUID request ID. The Flight record then has a
 shows the original REST user. `caller_principal` still identifies the REST
 service account that directly called Flight.
 
+The REST service presents its service-account token only to the platform
+Flight service, never to a registered custom connector Flight service
+(CWE-522). Readiness probes against custom connectors therefore arrive
+unauthenticated: their Flight record shows `anonymous` for both `audit.actor`
+and `caller_principal`, with no `parent_request_id`, and only the REST record
+identifies the user.
+
 Direct Flight callers use their authenticated bearer-token principal as both
 `audit.actor` and `caller_principal`. Flight ignores forwarded actor and request-ID
 headers from every other principal, preventing a direct caller from spoofing

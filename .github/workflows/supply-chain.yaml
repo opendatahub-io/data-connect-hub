@@ -54,6 +54,9 @@ jobs:
       - name: Run cargo audit
         run: cargo audit
 
+      - name: Run cargo audit on the custom-connector sample
+        run: cargo audit --file samples/custom-connector/Cargo.lock
+
   # ----------------------------------------------------------------------------
   # License & Dependency Check
   # ----------------------------------------------------------------------------
@@ -84,3 +87,8 @@ jobs:
 
       - name: Run cargo deny
         run: cargo deny check
+
+      - name: Run cargo deny on the custom-connector sample
+        # bans, licenses and sources only. Advisories are checked by the
+        # cargo audit steps in the security-audit job.
+        run: cargo deny --manifest-path samples/custom-connector/Cargo.toml check bans licenses sources
