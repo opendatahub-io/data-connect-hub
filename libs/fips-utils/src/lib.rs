@@ -135,6 +135,10 @@ pub fn install_crypto_provider() -> Result<CryptoStatus> {
     let context_fips = rustls_ossl::osslctx().fips_is_enabled();
     let default_context_fips = default_context_fips();
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the one sanctioned installation of the OpenSSL-backed provider"
+    )]
     CryptoProvider::install_default(provider)
         .map_err(|_| anyhow::anyhow!("a rustls CryptoProvider was already installed"))?;
 

@@ -125,6 +125,8 @@ PERSONA_TYPES_ONLY_SA_NAME="dch-e2e-persona-types-only"
 PERSONA_GROUP_MEMBER_SA_NAME="dch-e2e-persona-group-member"
 PG_SECRET="dch-e2e-pg-creds"
 S3_SECRET="dch-e2e-s3-creds"
+S3_EMPTY_REGION_SECRET="dch-e2e-s3-creds-empty-region"  # gitleaks:allow # nosemgrep: generic-hardcoded-secret
+S3_WRONG_REGION_SECRET="dch-e2e-s3-creds-wrong-region"  # gitleaks:allow # nosemgrep: generic-hardcoded-secret
 MILVUS_SECRET="dch-e2e-milvus-creds"
 ES_BASIC_SECRET="dch-e2e-es-basic-creds"
 ES_APIKEY_SECRET="dch-e2e-es-apikey-creds"
@@ -388,7 +390,11 @@ setup_service_rbac() {
     # Allow flight service SA to read K8s secret for datasource in tenant namespace
     local -a secret_names=()
     [[ "$E2E_PG_ENABLED" == "true" ]] && secret_names+=("--resource-name=$PG_SECRET")
-    [[ "$E2E_S3_ENABLED" == "true" ]] && secret_names+=("--resource-name=$S3_SECRET")
+    [[ "$E2E_S3_ENABLED" == "true" ]] && secret_names+=(
+        "--resource-name=$S3_SECRET"
+        "--resource-name=$S3_EMPTY_REGION_SECRET"
+        "--resource-name=$S3_WRONG_REGION_SECRET"
+    )
     [[ "$E2E_MILVUS_ENABLED" == "true" ]] && secret_names+=("--resource-name=$MILVUS_SECRET")
     [[ "$E2E_ES_BASIC_ENABLED" == "true" ]] && secret_names+=("--resource-name=$ES_BASIC_SECRET")
     [[ "$E2E_ES_APIKEY_ENABLED" == "true" ]] && secret_names+=("--resource-name=$ES_APIKEY_SECRET")
@@ -483,10 +489,18 @@ setup_s3_secret() {
         : "${AWS_S3_ENDPOINT:?AWS_S3_ENDPOINT is required when AWS credentials are set}"
         : "${AWS_DEFAULT_REGION:?AWS_DEFAULT_REGION is required when AWS credentials are set}"
         : "${AWS_S3_BUCKET:?AWS_S3_BUCKET is required when AWS credentials are set}"
+        # Trimmed as the connector trims it, so the region comparisons below
+        # and in the tests see the region it signs for. Case is kept: stores
+        # other than AWS name their own regions, such as RegionOne.
+        AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION#"${AWS_DEFAULT_REGION%%[![:space:]]*}"}"
+        AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION%"${AWS_DEFAULT_REGION##*[![:space:]]}"}"
+        [[ -n "$AWS_DEFAULT_REGION" ]] || {
+            echo "ERROR: AWS_DEFAULT_REGION is blank" >&2
+            exit 1
+        }
 
         local -a args=(
             --from-literal="AWS_S3_ENDPOINT=${AWS_S3_ENDPOINT}"
-            --from-literal="AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION}"
             --from-literal="AWS_S3_BUCKET=${AWS_S3_BUCKET}"
             --from-literal="AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}"
             --from-literal="AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}"
@@ -500,10 +514,23 @@ setup_s3_secret() {
             args+=(--from-file="AWS_S3_CA_CERT=${AWS_S3_CA_CERT}")
         fi
 
-        kubectl create secret generic "$S3_SECRET" \
-            -n "$DCH_TENANT_ID" \
-            "${args[@]}" \
-            --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+        # The region variants back the region tests in test_flight_s3_binary.py.
+        # Flight reads tenant secrets only by name, so tests cannot create them inline.
+        local wrong_region="eu-west-1"
+        [[ "$AWS_DEFAULT_REGION" == "$wrong_region" ]] && wrong_region="us-west-2"
+        local name region
+        for name in "$S3_SECRET" "$S3_EMPTY_REGION_SECRET" "$S3_WRONG_REGION_SECRET"; do
+            case "$name" in
+                "$S3_EMPTY_REGION_SECRET") region="" ;;
+                "$S3_WRONG_REGION_SECRET") region="$wrong_region" ;;
+                *) region="$AWS_DEFAULT_REGION" ;;
+            esac
+            kubectl create secret generic "$name" \
+                -n "$DCH_TENANT_ID" \
+                "${args[@]}" \
+                --from-literal="AWS_DEFAULT_REGION=${region}" \
+                --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+        done
         E2E_S3_ENABLED="true"
     fi
 }
@@ -725,19 +752,7 @@ print(json.dumps({"spec": {"flightService": {"connectors": connectors}}}, separa
         exit 1
     fi
 
-    if [[ -n "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
-        flight_deployment=$(kubectl get service "$DCH_FLIGHT_SERVICE_NAME" \
-            -n "$DCH_SERVICE_NAMESPACE" -o jsonpath='{.metadata.name}' 2>/dev/null) || true
-    else
-        flight_deployment=$(kubectl get service -n "$DCH_SERVICE_NAMESPACE" \
-            -l app.kubernetes.io/name=flight-service \
-            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
-            2>/dev/null | sed -n '1p') || true
-    fi
-    [[ -n "$flight_deployment" ]] || {
-        echo "ERROR: no Flight Service Deployment found in '$DCH_SERVICE_NAMESPACE'" >&2
-        exit 1
-    }
+    flight_deployment="$DCH_FLIGHT_SERVICE_NAME"
     if [[ "$DCH_E2E_ROLLOUT_RECREATE" == "true" ]]; then
         kubectl patch deployment "$flight_deployment" \
             -n "$DCH_SERVICE_NAMESPACE" \
@@ -885,6 +900,7 @@ DCH_AUDIT_ENABLED=${DCH_AUDIT_ENABLED:-true}
 DCH_AUDIT_LOG_QUERIES=${DCH_AUDIT_LOG_QUERIES:-false}
 DCH_REST_SA=${DCH_REST_SA}
 DCH_FLIGHT_SA=${DCH_FLIGHT_SA}
+DCH_FLIGHT_SERVICE_NAME=${DCH_FLIGHT_SERVICE_NAME}
 EOF
 
     [[ "$E2E_GLOBAL_NAMESPACE_ENABLED" == "true" ]] && \
@@ -917,6 +933,8 @@ EOF
     if [[ "$E2E_S3_ENABLED" == "true" ]]; then
         cat >> "$ENV_FILE" <<EOF
 DCH_S3_SECRET=${S3_SECRET}
+DCH_S3_EMPTY_REGION_SECRET=${S3_EMPTY_REGION_SECRET}
+DCH_S3_WRONG_REGION_SECRET=${S3_WRONG_REGION_SECRET}
 DCH_S3_CSV_QUERY=datasets/dch-e2e-prompts.csv
 DCH_S3_PARQUET_QUERY=datasets/dch-e2e-prompts.parquet
 DCH_S3_JSONL_QUERY=datasets/dch-e2e-prompts.jsonl
@@ -982,21 +1000,23 @@ echo "[1/11] Dependencies ready"
 kubectl cluster-info --request-timeout=10s >/dev/null 2>&1 || {
     echo "ERROR: cannot reach Kubernetes cluster" >&2; exit 1
 }
-if [[ -n "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
-    if ! flight_services=$(kubectl get svc "$DCH_FLIGHT_SERVICE_NAME" \
-        -n "$DCH_SERVICE_NAMESPACE" -o name 2>/dev/null); then
-        echo "ERROR: failed to query flight-service '$DCH_FLIGHT_SERVICE_NAME' in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+if [[ -z "${DCH_FLIGHT_SERVICE_NAME:-}" ]]; then
+    # The controller names Flight resources after the FlightService entry, so
+    # there is no fixed app.kubernetes.io/name label to select on.
+    if ! service_names=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); then
+        echo "ERROR: failed to list services in namespace '$DCH_SERVICE_NAMESPACE'" >&2
         exit 1
     fi
-else
-    if ! flight_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \
-        -l app.kubernetes.io/name=flight-service -o name 2>/dev/null); then
-        echo "ERROR: failed to query flight-service in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+    flight_services=$(awk '/-flight$/' <<<"$service_names")
+    if [[ -z "$flight_services" || "$flight_services" == *$'\n'* ]]; then
+        echo "ERROR: could not uniquely identify the Flight service in namespace '$DCH_SERVICE_NAMESPACE'; set DCH_FLIGHT_SERVICE_NAME" >&2
         exit 1
     fi
+    export DCH_FLIGHT_SERVICE_NAME="$flight_services"
 fi
-if [[ -z "$flight_services" ]]; then
-    echo "ERROR: flight-service not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2
+if ! kubectl get svc "$DCH_FLIGHT_SERVICE_NAME" -n "$DCH_SERVICE_NAMESPACE" -o name >/dev/null; then
+    echo "ERROR: flight-service '$DCH_FLIGHT_SERVICE_NAME' not found in namespace '$DCH_SERVICE_NAMESPACE'" >&2
     exit 1
 fi
 if ! rest_services=$(kubectl get svc -n "$DCH_SERVICE_NAMESPACE" \

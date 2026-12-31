@@ -1,0 +1,105 @@
+name: FIPS Source Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions: {}
+
+env:
+  CARGO_DENY_VERSION: "0.20.2"
+  FIPS_POLICY_DIR: .github/fips
+
+jobs:
+  crypto-deps:
+    name: Crypto dependency bans
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A PR cannot relax the policy it is checked against: the base branch
+      # copy is used, so a policy change applies only after it merges.
+      - name: Use the FIPS policy from the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          if git cat-file -e "origin/${BASE_REF}:${FIPS_POLICY_DIR}" 2>/dev/null; then
+            if ! git diff --quiet "origin/${BASE_REF}" -- "$FIPS_POLICY_DIR"; then
+              echo "::warning::This PR changes ${FIPS_POLICY_DIR}; checking against the origin/${BASE_REF} copy. Policy changes take effect after they merge."
+            fi
+            rm -rf "$FIPS_POLICY_DIR"
+            git checkout "origin/${BASE_REF}" -- "$FIPS_POLICY_DIR"
+          else
+            echo "::warning::${FIPS_POLICY_DIR} does not exist on origin/${BASE_REF}; using this PR's copy."
+          fi
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.96.0"
+
+      - name: Cache cargo binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin
+          key: ${{ runner.os }}-cargo-bin-deny-${{ env.CARGO_DENY_VERSION }}
+
+      - name: Install cargo-deny
+        run: command -v cargo-deny || cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+
+      - name: Check shipped binaries for non-OpenSSL crypto
+        run: make check-fips-deps FIPS_POLICY_DIR="$PWD/$FIPS_POLICY_DIR"
+
+  crypto-lint:
+    name: Crypto entry point lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use the FIPS policy from the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          if git cat-file -e "origin/${BASE_REF}:${FIPS_POLICY_DIR}" 2>/dev/null; then
+            if ! git diff --quiet "origin/${BASE_REF}" -- "$FIPS_POLICY_DIR"; then
+              echo "::warning::This PR changes ${FIPS_POLICY_DIR}; checking against the origin/${BASE_REF} copy. Policy changes take effect after they merge."
+            fi
+            rm -rf "$FIPS_POLICY_DIR"
+            git checkout "origin/${BASE_REF}" -- "$FIPS_POLICY_DIR"
+          else
+            echo "::warning::${FIPS_POLICY_DIR} does not exist on origin/${BASE_REF}; using this PR's copy."
+          fi
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.96.0"
+          components: clippy
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Lint crypto entry points
+        run: make check-fips-lint FIPS_POLICY_DIR="$PWD/$FIPS_POLICY_DIR"

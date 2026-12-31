@@ -232,7 +232,7 @@ impl DataReader for ElasticsearchReader {
                 .to_string();
 
             let mut search_after: Option<serde_json::Value> = None;
-            let mut pit_id_current = pit_id;
+            let mut pit = PitGuard { client: client.clone(), id: Some(pit_id) };
             let mut total_fetched: u64 = 0;
             let mut loop_error: Option<ConnectorError> = None;
 
@@ -247,7 +247,7 @@ impl DataReader for ElasticsearchReader {
                     None => batch_size,
                 };
 
-                let body = request.build_pit_search_body(&pit_id_current, page_size, search_after.as_ref());
+                let body = request.build_pit_search_body(pit.id(), page_size, search_after.as_ref());
 
                 let response_json = match fetch_search_page(&client, body).await {
                     Ok(v) => v,
@@ -255,7 +255,7 @@ impl DataReader for ElasticsearchReader {
                 };
 
                 if let Some(new_pit_id) = response_json.get("pit_id").and_then(|v| v.as_str()) {
-                    pit_id_current = new_pit_id.to_string();
+                    pit.id = Some(new_pit_id.to_string());
                 }
 
                 let hits = response_json
@@ -287,7 +287,7 @@ impl DataReader for ElasticsearchReader {
                 }
             }
 
-            close_pit(&client, &pit_id_current).await;
+            pit.close().await;
 
             if let Some(e) = loop_error {
                 Err(e)?;
@@ -342,15 +342,97 @@ async fn fetch_search_page(client: &EsClient, body: serde_json::Value) -> Result
     Ok(json)
 }
 
+// try_stream! runs no cleanup when its consumer drops it mid-stream, e.g. on
+// a Flight idle timeout. Without this, the PIT stays open until keep_alive.
+struct PitGuard {
+    client: EsClient,
+    id: Option<String>,
+}
+
+impl PitGuard {
+    fn id(&self) -> &str {
+        self.id.as_deref().unwrap_or_default()
+    }
+
+    async fn close(mut self) {
+        // Clear the id only after the DELETE completes, so a cancellation
+        // mid-request still lets Drop close the PIT.
+        if let Some(id) = self.id.clone() {
+            close_pit(&self.client, &id).await;
+            self.id = None;
+        }
+    }
+}
+
+impl Drop for PitGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let client = self.client.clone();
+            runtime.spawn(async move { close_pit(&client, &id).await });
+        }
+    }
+}
+
+const PIT_CLOSE_ATTEMPTS: u32 = 3;
+
 async fn close_pit(client: &EsClient, pit_id: &str) {
-    if let Err(e) = client
+    let mut attempt = 1;
+    loop {
+        match try_close_pit(client, pit_id).await {
+            Ok(()) => return,
+            Err(PitCloseError::Retryable(e)) if attempt < PIT_CLOSE_ATTEMPTS => {
+                tracing::warn!(attempt, "Failed to close PIT, retrying: {e}");
+                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+                attempt += 1;
+            },
+            Err(PitCloseError::Retryable(e) | PitCloseError::Permanent(e)) => {
+                tracing::error!("Failed to close PIT: {e}");
+                return;
+            },
+        }
+    }
+}
+
+enum PitCloseError {
+    Retryable(String),
+    Permanent(String),
+}
+
+async fn try_close_pit(client: &EsClient, pit_id: &str) -> Result<(), PitCloseError> {
+    let response = client
         .delete("/_pit")
         .json(&serde_json::json!({ "id": pit_id }))
         .send()
         .await
-    {
-        tracing::error!("Failed to close PIT: {e}");
+        .map_err(|e| PitCloseError::Retryable(e.to_string()))?;
+    let status = response.status();
+    // 404: the PIT already expired or was closed, so nothing is left to free.
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
     }
+    let body = response.text().await;
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return Err(PitCloseError::Retryable(format!(
+            "HTTP {status}: {}",
+            body.unwrap_or_default()
+        )));
+    }
+    if !status.is_success() {
+        return Err(PitCloseError::Permanent(format!(
+            "HTTP {status}: {}",
+            body.unwrap_or_default()
+        )));
+    }
+    let body = body.map_err(|e| PitCloseError::Retryable(format!("failed to read the response: {e}")))?;
+    let succeeded = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|json| json.get("succeeded").and_then(serde_json::Value::as_bool));
+    if succeeded != Some(true) {
+        return Err(PitCloseError::Retryable(format!("close not confirmed: {body}")));
+    }
+    Ok(())
 }
 
 fn hits_to_record_batch(schema: &Arc<Schema>, hits: &[serde_json::Value]) -> Result<RecordBatch, ConnectorError> {
@@ -392,6 +474,7 @@ mod tests {
     use super::*;
     use arrow::array::{Array, Int64Array, StringArray, TimestampMillisecondArray};
     use arrow::datatypes::{Field, TimeUnit};
+    use futures::StreamExt;
 
     #[test]
     fn test_connector_provider() {
@@ -402,6 +485,219 @@ mod tests {
             ConnectorConfig::default(),
         );
         assert_eq!(connector.provider(), "elasticsearch");
+    }
+
+    async fn spawn_pit_stub() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        spawn_stub(|request| {
+            let body = match request {
+                "POST /DCH/_PIT?KEEP_ALIVE=5M" => serde_json::json!({"id": "pit-1"}),
+                "POST /_SEARCH" => serde_json::json!({"hits": {"hits": [
+                    {"_source": {"name": "a"}, "sort": [1]},
+                    {"_source": {"name": "b"}, "sort": [2]}
+                ]}}),
+                _ => serde_json::json!({}),
+            };
+            (200, body.to_string())
+        })
+        .await
+    }
+
+    async fn spawn_stub(
+        respond: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let respond = Arc::new(respond);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (requests, received) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let requests = requests.clone();
+                let respond = Arc::clone(&respond);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = tcp.read(&mut chunk).await.unwrap();
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+                    let body_len: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |value| value.trim().parse().unwrap());
+                    while buf.len() < header_end + body_len {
+                        let n = tcp.read(&mut chunk).await.unwrap();
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let request = head.lines().next().unwrap().rsplit_once(' ').unwrap().0.to_uppercase();
+                    let (status, body) = respond(&request);
+                    requests.send(request).unwrap();
+                    let response = format!(
+                        "HTTP/1.1 {status} STUB\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    tcp.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        (format!("http://{addr}"), received)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_tabular_stream_mid_read_closes_its_pit() {
+        let (uri, mut requests) = spawn_pit_stub().await;
+        let creds = HashMap::from([(KEY_URI.to_string(), uri)]);
+        let reader = ElasticsearchReader {
+            client: build_client(&creds, ConnectorConfig::default()).unwrap(),
+            default_index: None,
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("name", ArrowDataType::Utf8, true)]));
+        let query = Arc::new(Query::new(
+            r#"{"index": "dch", "query": {"match_all": {}}}"#.to_string(),
+            schema,
+        ));
+        let mut stream = reader
+            .read_tabular(query, &QueryOptions { batch_size: 2 })
+            .await
+            .unwrap();
+
+        assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 2);
+        assert_eq!(requests.recv().await.unwrap(), "POST /DCH/_PIT?KEEP_ALIVE=5M");
+        assert_eq!(requests.recv().await.unwrap(), "POST /_SEARCH");
+        drop(stream);
+        let closed = tokio::time::timeout(Duration::from_secs(5), requests.recv()).await;
+        assert_eq!(closed.unwrap().unwrap(), "DELETE /_PIT");
+    }
+
+    #[tokio::test]
+    async fn cancelling_pit_close_mid_request_still_closes_the_pit() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 4096];
+                    let n = tcp.read(&mut chunk).await.unwrap();
+                    let head = String::from_utf8_lossy(&chunk[..n]).to_string();
+                    requests
+                        .send(head.split(' ').take(2).collect::<Vec<_>>().join(" "))
+                        .unwrap();
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let creds = HashMap::from([(KEY_URI.to_string(), uri)]);
+        let pit = PitGuard {
+            client: build_client(&creds, ConnectorConfig::default()).unwrap(),
+            id: Some("pit-1".to_string()),
+        };
+
+        tokio::select! {
+            () = pit.close() => panic!("the stub never answers the DELETE"),
+            first = received.recv() => assert_eq!(first.unwrap(), "DELETE /_pit"),
+        }
+        let retried = tokio::time::timeout(Duration::from_secs(5), received.recv()).await;
+        assert_eq!(retried.unwrap().unwrap(), "DELETE /_pit");
+    }
+
+    async fn close_pit_against(responses: Vec<(u16, &'static str)>) -> Vec<String> {
+        let responses = std::sync::Mutex::new(responses.into_iter());
+        let (uri, mut requests) = spawn_stub(move |_| {
+            let (status, body) = responses
+                .lock()
+                .unwrap()
+                .next()
+                .unwrap_or((200, r#"{"succeeded":true}"#));
+            (status, body.to_string())
+        })
+        .await;
+        let client = build_client(&HashMap::from([(KEY_URI.to_string(), uri)]), ConnectorConfig::default()).unwrap();
+        close_pit(&client, "pit-1").await;
+        drop(client);
+        let mut seen = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            seen.push(request);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn close_pit_retries_transient_failures() {
+        let seen = close_pit_against(vec![
+            (503, r#"{"error":"unavailable"}"#),
+            (429, r#"{"error":"too many requests"}"#),
+            (200, r#"{"succeeded":true,"num_freed":1}"#),
+        ])
+        .await;
+        assert_eq!(seen, ["DELETE /_PIT"; 3]);
+    }
+
+    #[tokio::test]
+    async fn close_pit_retries_when_not_all_contexts_are_freed() {
+        let seen = close_pit_against(vec![
+            (200, r#"{"succeeded":false,"num_freed":0}"#),
+            (200, r#"{"succeeded":true,"num_freed":1}"#),
+        ])
+        .await;
+        assert_eq!(seen, ["DELETE /_PIT"; 2]);
+    }
+
+    #[tokio::test]
+    async fn close_pit_retries_unconfirmed_success() {
+        let seen = close_pit_against(vec![
+            (200, "{}"),
+            (200, "not json"),
+            (200, r#"{"succeeded":true,"num_freed":1}"#),
+        ])
+        .await;
+        assert_eq!(seen, ["DELETE /_PIT"; 3]);
+    }
+
+    #[tokio::test]
+    async fn close_pit_retries_truncated_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in [r#"{"succ"#, r#"{"succeeded":true}"#] {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let _ = tcp.read(&mut [0u8; 4096]).await.unwrap();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{body}");
+                tcp.write_all(head.as_bytes()).await.unwrap();
+            }
+        });
+        let client = build_client(&HashMap::from([(KEY_URI.to_string(), uri)]), ConnectorConfig::default()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), close_pit(&client, "pit-1"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_pit_gives_up_after_bounded_attempts() {
+        let seen = close_pit_against(vec![(500, "{}"); 5]).await;
+        assert_eq!(seen.len(), PIT_CLOSE_ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn close_pit_does_not_retry_missing_or_rejected_pits() {
+        assert_eq!(
+            close_pit_against(vec![(404, r#"{"succeeded":true,"num_freed":0}"#)])
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(close_pit_against(vec![(400, r#"{"error":"bad id"}"#)]).await.len(), 1);
     }
 
     #[test]

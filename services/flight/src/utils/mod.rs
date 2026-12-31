@@ -1,6 +1,7 @@
 use commons::utils::config::{ConnectorConfig, ConnectorConfigOverride, GlobalConnectionTypes};
 use pg_meta_store::store::DatabaseConfig;
 use serde::Deserialize;
+use std::collections::HashMap;
 
 #[derive(Debug, Deserialize)]
 pub struct Server {
@@ -130,55 +131,58 @@ impl TlsConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
-#[allow(dead_code)]
+// A map keeps custom connector sections rendered from the CR. Not
+// `#[serde(flatten)]`: it buffers values first, which bypasses the `config`
+// crate's string-to-number and string-to-bool coercion.
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(from = "HashMap<String, ConnectorConfigOverride>")]
 pub struct ConnectorsConfig {
-    #[serde(default)]
     pub default: ConnectorConfig,
-    #[serde(default)]
-    postgres: ConnectorConfigOverride,
-    #[serde(default)]
-    sqlite: ConnectorConfigOverride,
-    #[serde(default)]
-    elasticsearch: ConnectorConfigOverride,
-    #[serde(default)]
-    neo4j: ConnectorConfigOverride,
-    #[serde(default)]
-    milvus: ConnectorConfigOverride,
-    #[serde(default)]
-    s3: ConnectorConfigOverride,
-    #[serde(default)]
-    uri: ConnectorConfigOverride,
+    overrides: HashMap<String, ConnectorConfigOverride>,
+}
+
+impl From<HashMap<String, ConnectorConfigOverride>> for ConnectorsConfig {
+    fn from(mut overrides: HashMap<String, ConnectorConfigOverride>) -> Self {
+        let default = overrides.remove("default").unwrap_or_default();
+        Self {
+            default: ConnectorConfig::default().merge(default),
+            overrides,
+        }
+    }
 }
 
 impl ConnectorsConfig {
+    pub fn get(&self, provider: &str) -> ConnectorConfig {
+        let overrides = self.overrides.get(provider).cloned().unwrap_or_default();
+        self.default.clone().merge(overrides)
+    }
     #[cfg(feature = "postgres")]
     pub fn postgres(&self) -> ConnectorConfig {
-        self.default.clone().merge(self.postgres.clone())
+        self.get("postgres")
     }
     #[cfg(feature = "sqlite")]
     pub fn sqlite(&self) -> ConnectorConfig {
-        self.default.clone().merge(self.sqlite.clone())
+        self.get("sqlite")
     }
     #[cfg(feature = "elasticsearch")]
     pub fn elasticsearch(&self) -> ConnectorConfig {
-        self.default.clone().merge(self.elasticsearch.clone())
+        self.get("elasticsearch")
     }
     #[cfg(feature = "neo4j")]
     pub fn neo4j(&self) -> ConnectorConfig {
-        self.default.clone().merge(self.neo4j.clone())
+        self.get("neo4j")
     }
     #[cfg(feature = "milvus")]
     pub fn milvus(&self) -> ConnectorConfig {
-        self.default.clone().merge(self.milvus.clone())
+        self.get("milvus")
     }
     #[cfg(feature = "s3")]
     pub fn s3(&self) -> ConnectorConfig {
-        self.default.clone().merge(self.s3.clone())
+        self.get("s3")
     }
     #[cfg(feature = "uri")]
     pub fn uri(&self) -> ConnectorConfig {
-        self.default.clone().merge(self.uri.clone())
+        self.get("uri")
     }
 }
 
@@ -268,6 +272,83 @@ mod tests {
         );
         let server_config = deserialize_server_config(&toml_str);
         assert!(!server_config.auth.enabled);
+    }
+
+    #[test]
+    fn connectors_keep_custom_sections_and_merge_them_over_default() {
+        let toml_str = server_config_toml(
+            r#"
+            [connectors.default]
+            read_timeout_secs = 45
+
+            [connectors.postgres]
+            request_timeout_secs = 0
+
+            [connectors.my-custom]
+            enabled = false
+            read_timeout_secs = 300
+            max_binary_response_bytes = 1024
+            allowed_origins = ["https://data.example.com"]
+            "#,
+        );
+        let connectors = deserialize_server_config(&toml_str).connectors;
+
+        let custom = connectors.get("my-custom");
+        assert!(!custom.enabled);
+        assert_eq!(custom.read_timeout_secs, 300);
+        assert_eq!(custom.max_binary_response_bytes, 1024);
+        assert_eq!(custom.allowed_origins, ["https://data.example.com"]);
+        let postgres = connectors.get("postgres");
+        assert_eq!(postgres.request_timeout_secs, 0);
+        assert_eq!(postgres.read_timeout_secs, 45);
+        assert_eq!(connectors.get("unconfigured").read_timeout_secs, 45);
+    }
+
+    #[test]
+    fn connectors_coerce_quoted_values_in_every_section() {
+        let toml_str = server_config_toml(
+            r#"
+            [connectors.default]
+            read_timeout_secs = "45"
+            allow_all_origins = "true"
+
+            [connectors.postgres]
+            enabled = "false"
+            request_timeout_secs = "0"
+
+            [connectors.my-custom]
+            read_timeout_secs = "300"
+            max_binary_response_bytes = "1024"
+            "#,
+        );
+        let connectors = deserialize_server_config(&toml_str).connectors;
+
+        assert_eq!(connectors.default.read_timeout_secs, 45);
+        assert!(connectors.default.allow_all_origins);
+        let postgres = connectors.get("postgres");
+        assert!(!postgres.enabled);
+        assert_eq!(postgres.request_timeout_secs, 0);
+        assert_eq!(postgres.read_timeout_secs, 45);
+        let custom = connectors.get("my-custom");
+        assert_eq!(custom.read_timeout_secs, 300);
+        assert_eq!(custom.max_binary_response_bytes, 1024);
+    }
+
+    #[test]
+    fn connectors_default_section_falls_back_to_built_in_defaults() {
+        let toml_str = server_config_toml(
+            r#"
+            [connectors.default]
+            read_timeout_secs = 0
+            request_timeout_secs = 0
+            "#,
+        );
+        let default = deserialize_server_config(&toml_str).connectors.default;
+
+        assert_eq!(default.request_timeout_secs, 0);
+        assert_eq!(default.read_timeout(), std::time::Duration::from_secs(30));
+        assert_eq!(default.chunk_size, ConnectorConfig::default().chunk_size);
+        assert!(default.enabled);
     }
 
     #[test]

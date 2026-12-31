@@ -106,6 +106,10 @@ async fn connect(
         cipher_suites: suites.unwrap_or_else(|| base.cipher_suites.clone()),
         ..base
     });
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "provider is derived from CryptoProvider::get_default(), only narrowing its cipher suites"
+    )]
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .expect("building client config")

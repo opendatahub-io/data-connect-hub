@@ -58,7 +58,11 @@ For global namespace tests (`tests/test_global_namespace.py`), the runner create
 
 The DCH controller must install the predefined ClusterRoles before running the suite. The REST ServiceAccount's tenant RoleBinding is reconciled by the dc-controller from the tenant label; user and persona RoleBindings, and the Flight secret-read Role, are created by the runner. Passing E2E tests does not establish secret access in other tenants. See [REST service secret permissions](../docs/user-guide/auth.md#23-grant-rest-service-permission-to-manage-connection-secrets) for tenant setup and [troubleshooting](../docs/user-guide/auth.md#4-troubleshooting) for permission failures.
 
-## 3. Important Files and Directories
+## 3. Flight stream cleanup
+
+The isolated Kind CI job runs `hack/ci/run-stream-idle-test.sh` after the default suite. It sets a 5-second `readTimeout` for PostgreSQL, S3, Elasticsearch and Neo4j. The tests cover stalled reads with the default PostgreSQL statement timeout and with `requestTimeout: 0s`, cancellation, slow readers that keep making progress, buffered results, a paused 64 MiB S3 download, and Elasticsearch PIT and Neo4j transaction cleanup after an idle timeout or cancellation. The script restores the original connector settings on exit.
+
+## 4. Important Files and Directories
 
 | Path | Purpose |
 |------|---------|

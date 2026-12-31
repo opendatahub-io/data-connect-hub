@@ -24,6 +24,10 @@ pub struct HttpsServer {
 /// Start an HTTPS server on `127.0.0.1` whose certificate is issued by the
 /// second CA in [`HttpsServer::ca_bundle_pem`]. The server sends only its leaf
 /// certificate, so the issuing CA must come from the client's trust store.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only server; ring stays out of the shipped binaries (checked by check-fips-deps)"
+)]
 pub async fn spawn_https_server_issued_by_second_ca() -> HttpsServer {
     let (unrelated_ca, _) = new_ca("dch-test-unrelated-ca");
     let (issuer_ca, issuer) = new_ca("dch-test-issuer-ca");

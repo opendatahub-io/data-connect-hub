@@ -52,6 +52,7 @@ endif
 	test-fips-host \
 	verify-fips-cluster \
 	lint fmt doc audit check-dco check-leaks check-sast \
+	check-fips check-fips-deps check-fips-lint \
 	require-container-engine \
 	container-flight container-rest container-all \
 	container-run-flight container-run-rest \
@@ -150,14 +151,16 @@ test-unit:
 	cargo test -p sqlite-connector $(_NOCAPTURE)
 	cargo test -p elasticsearch-connector $(_NOCAPTURE)
 	cargo test -p milvus-connector $(_NOCAPTURE)
+	cargo test -p neo4j-connector $(_NOCAPTURE)
 	cargo test -p s3-connector $(_NOCAPTURE)
 	cargo test -p uri-connector $(_NOCAPTURE)
 	cargo test -p kube-utils $(_NOCAPTURE)
 	cargo test -p pg-meta-store $(_NOCAPTURE)
 	cargo test -p rest-service $(_NOCAPTURE)
+	cargo test -p flight-service --lib --bins $(_NOCAPTURE)
 
 test-integration:
-	cargo test -p flight-service $(_NOCAPTURE)
+	cargo test -p flight-service --test '*' $(_NOCAPTURE)
 
 check-elasticsearch-fips:
 	cargo check -p flight-service --no-default-features --features elasticsearch
@@ -309,6 +312,26 @@ check-sast: | $(SEMGREP_VENV)/bin/python3
 	$(SEMGREP_VENV)/bin/pip install --quiet "semgrep==$(SEMGREP_VERSION)"
 	$(SEMGREP_VENV)/bin/semgrep scan --config semgrep.yaml $(SEMGREP_BASELINE_ARGS) \
 		--severity ERROR --severity WARNING --error --metrics=off .
+
+# FIPS crypto boundary: the policy in $(FIPS_POLICY_DIR) bans non-OpenSSL
+# crypto crates and features from each shipped binary's production graph, and
+# crypto entry points that bypass the OpenSSL-backed rustls provider.
+FIPS_POLICY_DIR  ?= $(CURDIR)/.github/fips
+FIPS_BINARIES    := services/rest services/flight
+
+check-fips: check-fips-deps check-fips-lint
+
+check-fips-deps:
+	@set -e; for bin in $(FIPS_BINARIES); do \
+		echo "cargo deny: $$bin"; \
+		cargo deny --manifest-path $$bin/Cargo.toml --exclude-dev \
+			--config $(FIPS_POLICY_DIR)/deny.toml check bans; \
+	done
+
+check-fips-lint:
+	./hack/check-fips-lint-exemptions.sh $(FIPS_POLICY_DIR)/lint-exemptions
+	CLIPPY_CONF_DIR=$(FIPS_POLICY_DIR) cargo clippy --workspace --all-targets -- \
+		-A clippy::all -D clippy::disallowed_methods -D clippy::disallowed_types
 
 # -------------------------------------------------------------------
 # Samples
@@ -495,7 +518,7 @@ help:
 	@echo ""
 	@echo "Test:"
 	@echo "  test                 run all tests"
-	@echo "  test-unit            unit tests (commons, connectors, kube-utils, pg-meta-store, rest-service)"
+	@echo "  test-unit            unit tests (commons, connectors, kube-utils, pg-meta-store, rest-service, flight-service)"
 	@echo "  test-integration     integration tests (flight-service)"
 	@echo ""
 	@echo "Quality:"
@@ -508,6 +531,9 @@ help:
 	@echo "  check-dco            verify Signed-off-by trailers"
 	@echo "  check-leaks          scan git history for leaked secrets (pinned gitleaks, auto-downloaded)"
 	@echo "  check-sast           semgrep static analysis (new findings vs origin/main)"
+	@echo "  check-fips           check-fips-deps + check-fips-lint"
+	@echo "  check-fips-deps      cargo deny: no non-OpenSSL crypto in shipped binaries"
+	@echo "  check-fips-lint      clippy: no crypto entry points bypassing rustls-ossl"
 	@echo ""
 	@echo "Container:"
 	@echo "  container-flight     build flight-service image"

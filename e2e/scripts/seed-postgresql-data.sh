@@ -151,6 +151,94 @@ INSERT INTO dch_e2e.cities (name, country, population) VALUES
     ('Tokyo',  'Japan',          13960000),
     ('London', 'United Kingdom',  8982000),
     ('Paris',  'France',          2161000);
+
+DROP TABLE IF EXISTS dch_e2e.type_samples;
+DROP TABLE IF EXISTS dch_e2e.precision_samples;
+DROP DOMAIN IF EXISTS dch_e2e.positive_int;
+DROP DOMAIN IF EXISTS dch_e2e.short_text;
+DROP DOMAIN IF EXISTS dch_e2e.int_list;
+DROP DOMAIN IF EXISTS dch_e2e.ip_address;
+DROP DOMAIN IF EXISTS dch_e2e.nested_jsonb;
+DROP DOMAIN IF EXISTS dch_e2e.base_jsonb;
+DROP DOMAIN IF EXISTS dch_e2e.nested_json;
+DROP DOMAIN IF EXISTS dch_e2e.base_json;
+DROP TYPE IF EXISTS dch_e2e.mood;
+DROP TYPE IF EXISTS dch_e2e."INT4";
+DROP TYPE IF EXISTS dch_e2e."FLOAT8";
+CREATE TYPE dch_e2e.mood AS ENUM ('sad', 'ok', 'happy');
+-- Enums named like built-in types, to check they are not decoded as one.
+CREATE TYPE dch_e2e."INT4" AS ENUM ('ab');
+CREATE TYPE dch_e2e."FLOAT8" AS ENUM ('ab');
+CREATE DOMAIN dch_e2e.positive_int AS INTEGER CHECK (VALUE > 0);
+CREATE DOMAIN dch_e2e.short_text AS VARCHAR(16);
+CREATE DOMAIN dch_e2e.int_list AS INTEGER[];
+CREATE DOMAIN dch_e2e.ip_address AS INET;
+-- sqlx detects JSONB through only one domain level, so a nested domain needs its own case.
+CREATE DOMAIN dch_e2e.base_jsonb AS JSONB;
+CREATE DOMAIN dch_e2e.nested_jsonb AS dch_e2e.base_jsonb;
+CREATE DOMAIN dch_e2e.base_json AS JSON;
+CREATE DOMAIN dch_e2e.nested_json AS dch_e2e.base_json;
+CREATE TABLE dch_e2e.type_samples (
+    id       INTEGER PRIMARY KEY,
+    mood     dch_e2e.mood,
+    moods    dch_e2e.mood[],
+    quantity dch_e2e.positive_int,
+    label    dch_e2e.short_text,
+    tags     TEXT[],
+    duration INTERVAL,
+    opens_at TIMETZ,
+    docs     dch_e2e.nested_jsonb[],
+    address  INET,
+    scores   dch_e2e.int_list,
+    ip       dch_e2e.ip_address
+);
+INSERT INTO dch_e2e.type_samples VALUES
+    (1, 'happy', '{happy,sad}', 3, 'alpha', '{a,b}', '1 day 02:00:00', '09:30:00+02',
+     ARRAY['{"a": 1}', '[1, 2]', NULL]::dch_e2e.nested_jsonb[], '192.168.0.1', '{1,NULL,3}', '10.0.0.1'),
+    (2, NULL, '{}', NULL, NULL, NULL, NULL, NULL, '{}', NULL, NULL, NULL);
+
+-- Stored JSON and NUMERIC values that only survive when read as PostgreSQL's
+-- text: numbers beyond f64, duplicate JSON keys, scale, NaN and infinity.
+CREATE TABLE dch_e2e.precision_samples (
+    id      INTEGER PRIMARY KEY,
+    amount  NUMERIC,
+    amounts NUMERIC[],
+    doc     JSON,
+    docs    JSON[],
+    bdoc    JSONB,
+    bdocs   dch_e2e.nested_jsonb[]
+);
+INSERT INTO dch_e2e.precision_samples VALUES
+    (1, '1.50', '{1.50,NaN,Infinity,-Infinity,NULL,1e30,1e-24}',
+     '{"x": 1, "x": 2, "id": 123456789012345678901234567890}',
+     ARRAY['{"x":1,"x":2}', '123456789012345678901234567890', NULL]::JSON[],
+     '{"id": 123456789012345678901234567890, "f": 1.0000000000000000000001}',
+     ARRAY['{"id": 123456789012345678901234567890}', NULL]::dch_e2e.nested_jsonb[]),
+    (2, 'NaN', '{}', NULL, '{}', NULL, '{}'),
+    (3, '-Infinity', NULL, NULL, NULL, NULL, NULL);
+
+-- Stored dates and timestamps at the edges: infinity has no Arrow value, and
+-- years past 262142 are outside chrono's range but valid in PostgreSQL.
+DROP TABLE IF EXISTS dch_e2e.temporal_samples;
+DROP DOMAIN IF EXISTS dch_e2e.event_date;
+CREATE DOMAIN dch_e2e.event_date AS DATE;
+CREATE TABLE dch_e2e.temporal_samples (
+    id      INTEGER PRIMARY KEY,
+    d       DATE,
+    ts      TIMESTAMP,
+    tstz    TIMESTAMPTZ,
+    dates   DATE[],
+    event   dch_e2e.event_date,
+    events  dch_e2e.event_date[]
+);
+INSERT INTO dch_e2e.temporal_samples VALUES
+    (1, '2026-08-17', '2026-08-17 12:34:56.123456', '2026-08-17 12:34:56.123456+00',
+     '{2026-08-17,NULL}', '2026-08-17', '{2026-08-17}'),
+    (2, '300000-01-01', '290000-06-30 23:59:59.999999', '290000-06-30 23:59:59.999999+00',
+     '{300000-01-01,4713-01-01 BC}', '300000-01-01', '{300000-01-01}'),
+    (3, 'infinity', 'infinity', 'infinity', '{2026-08-17,infinity}', 'infinity', '{infinity}'),
+    (4, '-infinity', '-infinity', '-infinity', '{-infinity}', '-infinity', '{-infinity}'),
+    (5, NULL, NULL, NULL, NULL, NULL, NULL);
 SQL
 
 # Optional pgvector seed data. test_flight_pgvector.py skips when
@@ -195,6 +283,38 @@ elif [ -n "$version" ]; then
         "(requires pgvector >= 0.7.0 in a schema on search_path); skipping dch_e2e.embeddings seed" >&2
 else
     echo "WARNING: pgvector extension unavailable or not installable; skipping dch_e2e.embeddings seed" >&2
+fi
+
+# Optional citext seed data. test_flight_postgres_type_mapping.py skips the
+# citext cases when dch_e2e.citext_samples is absent. citext is a trusted
+# extension (PostgreSQL 13+), so a non-superuser with CREATE on the database
+# can install it; otherwise the seed is skipped like pgvector above. An
+# unqualified CREATE EXTENSION installs into the current schema, and DCH
+# connects with the same URI and user, so the e2e queries see the same
+# search_path as this session.
+citext=$(psql "$PGURI" -v ON_ERROR_STOP=1 -tA -c "SELECT to_regtype('citext') IS NOT NULL")
+citext_available=$(psql "$PGURI" -v ON_ERROR_STOP=1 -tA -c "SELECT 1 FROM pg_available_extensions WHERE name = 'citext'")
+if [ "$citext" != "t" ] && [ -n "$citext_available" ] &&
+    psql "$PGURI" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS citext"; then
+    citext=$(psql "$PGURI" -v ON_ERROR_STOP=1 -tA -c "SELECT to_regtype('citext') IS NOT NULL")
+fi
+# Drop unconditionally so a table seeded by an earlier run does not survive
+# a skip below and make the test fixture run against unresolvable types.
+psql "$PGURI" -v ON_ERROR_STOP=1 -c "DROP TABLE IF EXISTS dch_e2e.citext_samples"
+if [ "$citext" = "t" ]; then
+    psql "$PGURI" -v ON_ERROR_STOP=1 <<SQL
+CREATE TABLE dch_e2e.citext_samples (
+    id     INTEGER PRIMARY KEY,
+    email  citext,
+    emails citext[]
+);
+INSERT INTO dch_e2e.citext_samples VALUES
+    (1, 'User@Example.COM', ARRAY['User@Example.COM', NULL, 'other@Example.com']::citext[]),
+    (2, 'a@b.c', '{}'::citext[]),
+    (3, NULL, NULL);
+SQL
+else
+    echo "WARNING: citext extension unavailable or not installable; skipping dch_e2e.citext_samples seed" >&2
 fi
 SEED
 

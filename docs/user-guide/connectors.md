@@ -15,7 +15,7 @@ A connector is a data-source integration that enables Data Connect Hub to connec
 | `uri` | User provides a base URI with `http://`. Example: `http://host/` | User provides a base URI with `https://` and may set a custom CA via `CA_CERT`. Example: `https://host/` | Binary or tabular | • **Input:** JSON with `path` (required). Optional: `data_path` (nested-array selector for JSON responses), `format` (override auto-detection).<br>• **Tabular formats:** Parquet, CSV, JSON, JSONL — inferred from response `Content-Type` header, then file extension, unless `format` is set.<br>• **Example:** `{"path":"/api/data"}` | Supported — TLS uses the system OpenSSL module; the connector signs no requests | Supported — same connector behavior; OpenSSL is not required to report FIPS |
 
 > **Note**: Binary downloads from the `s3` and `uri` connectors are subject to a configurable per-download size limit — see [Binary download size limit](#4-binary-download-size-limit).
-> **Note**: Queries through the `postgres` and `sqlite` connectors are bounded by configurable statement timeouts — see [Query timeouts](#4-query-timeouts). Queries through the `postgres` connector run with the connection's database privileges — see [Credential least privilege](#5-credential-least-privilege).
+> **Note**: Queries through the `postgres` and `sqlite` connectors are bounded by configurable statement timeouts — see [Query and stream timeouts](#4-query-and-stream-timeouts). Queries through the `postgres` connector run with the connection's database privileges — see [Credential least privilege](#5-credential-least-privilege).
 
 > **Security note**: Unencrypted transport is supported for compatibility and is not itself a FIPS 140-3 concern. It exposes credentials, queries, and data in transit, so use it only on trusted networks. FIPS mode governs the cryptographic modules and algorithms used when TLS or request signing is required; it does not imply that every configured connector endpoint is encrypted.
 
@@ -180,7 +180,7 @@ Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the con
 - If the size is known before the transfer starts (S3 object stat, URI `HEAD`), the download is rejected with HTTP `413 Content Too Large` and no bytes are transferred.
 - If the size cannot be determined in advance (for example, a URI response without a `Content-Length` header), the transfer is cut off once the limit is reached and the client receives a truncated stream.
 
-# 4. Query timeouts
+# 4. Query and stream timeouts
 
 The `postgres` and `sqlite` connectors cap the execution time of each SQL statement to guard against a single runaway query exhausting the data source:
 
@@ -193,7 +193,21 @@ The `postgres` and `sqlite` connectors cap the execution time of each SQL statem
 
 > **Note**: the `sqlite` cap is not a hard time limit. The connector can check the clock only between the internal steps of a running statement, so a single long-running operation — for example a large `zeroblob` allocation — always runs to completion. The statement is stopped only afterwards, and can hold its connection and its resources well past the timeout; a statement with few remaining steps may even complete and return results despite exceeding the cap. Treat the cap as a guardrail against runaway queries.
 
-`readTimeout` consumer-progress enforcement is not currently implemented for `postgres`; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
+## Streaming reads
+
+For all connectors, `readTimeout` limits how long Flight waits for the transport to request the next message of a tabular query or binary download. The default is 30 seconds. Each message starts a fresh interval. Time spent fetching the next message from the connector is excluded. Disabling the statement cap with `requestTimeout: 0s` leaves this limit in effect. Custom connectors built on the flight-service library get the same limit from the CR entry named after their provider, which the controller renders as `[connectors.<provider>]`.
+
+HTTP/2 flow control requests the next message only after most of the previous one has reached the client, so transfer time counts toward this limit: at minimum, a client must receive about one message per `readTimeout` interval. For tabular results Flight targets about 2 MiB per message, but it splits batches only between rows, so a message carrying a large value (for example a multi-megabyte `bytea` or BLOB) is larger. S3 binary downloads send each piece received from the network as one message, split so that no message exceeds 4 MiB by default (`chunk_size` in standalone TOML configurations). As an illustration of that minimum at the 30-second default, a 2 MiB message needs about 70 KB/s and a 4 MiB message about 140 KB/s. These figures are lower bounds, not guarantees. The buffers between Flight and the application (gateway, TCP and the gRPC client) can hold tens of MiB, and the gRPC client releases flow control in chunks of several MiB, so how fast an application that processes batches slowly must read depends on the environment: Flight sees its demand only in bursts, and it may need to consume several MiB per `readTimeout` interval rather than one message. Raise `readTimeout` for clients on slow links or results with large values, including REST binary downloads, which relay the Flight stream to the HTTP client.
+
+If a client stops consuming data long enough for transport buffers to fill and the timeout to expire, Flight drops the connector stream. PostgreSQL connections with unfinished reads are closed instead of draining the remaining rows, Elasticsearch point-in-time (PIT) contexts are closed instead of waiting for their 5-minute keep-alive, and Neo4j transactions are rolled back instead of staying open until the pooled connection is reused. A Flight client may still receive buffered data before it sees `DeadlineExceeded`. The Python SDK raises `DCHTimeoutError` during iteration. Treat the data received so far as a partial result.
+
+`readTimeout` also bounds each upstream read for `elasticsearch`, `milvus`, `s3` and `uri`. That timer runs independently of Flight.
+
+The `postgres` connector does not set `idle_in_transaction_session_timeout`. PostgreSQL treats a read transaction as idle once the end of the result fits in socket buffers, so that timer would abort clients that are still reading. A role-level or server-level `idle_in_transaction_session_timeout` still applies and can fail a slow reader at the end of its result.
+
+The `neo4j` connector runs each query in an explicit transaction so that it can roll back an abandoned read. Queries that require an implicit transaction, such as `CALL { ... } IN TRANSACTIONS`, are not supported. When a client cancels while the connector waits for the next rows from Neo4j, the connector finishes that exchange before rolling back, so a query whose next rows are slow to produce keeps running until they arrive. If Neo4j stops responding during that exchange or the rollback, the connection stays checked out of the pool until the TCP connection fails. Transient errors (Neo4j `TransientError`, `NotALeader` and similar) when starting a query are retried with exponential backoff for up to 60 seconds.
+
+In standalone TOML configurations, `read_timeout_secs = 0` means unset: a connector section inherits `[connectors.default]`, which falls back to 30 seconds.
 
 ## Configure the limits
 
@@ -206,14 +220,15 @@ spec:
       - name: postgres
         enabled: true
         requestTimeout: 5m
+        readTimeout: 1m
       - name: sqlite
         enabled: true
         requestTimeout: 1m
 ```
 
-Omitting `requestTimeout` leaves the connector on the 30-second default.
+Omitting either timeout leaves that setting at its 30-second default.
 
-> **Caution**: this limit is a session default applied by the connector. The connector sends its own `statement_timeout` on every connection, which takes precedence over any role-level default set with `ALTER ROLE ... SET`. A database role can lower, raise, or disable its own `statement_timeout` within a session, so treat it as a guardrail against accidental resource exhaustion rather than a hard security boundary. A hard maximum requires an independent enforcement mechanism outside the client session.
+> **Caution**: the PostgreSQL statement timeout is a session default applied by the connector. The connector sends its own `statement_timeout` on every connection, which takes precedence over any role-level default set with `ALTER ROLE ... SET`. A database role can lower, raise, or disable its own `statement_timeout` within a session, so treat it as a guardrail against accidental resource exhaustion rather than a hard security boundary. A hard maximum requires an independent enforcement mechanism outside the client session.
 
 # 5. Credential least privilege
 

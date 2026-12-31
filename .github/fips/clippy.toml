@@ -1,0 +1,24 @@
+# FIPS crypto boundary at the source level, checked by `make check-fips-lint`
+# with only the disallowed_methods and disallowed_types lints enabled. The
+# entries name crypto entry points that sidestep the process-default rustls
+# provider (rustls-ossl) or that are unsuitable for security-relevant keys.
+#
+# Sanctioned call sites carry #[allow(clippy::disallowed_methods)] or
+# #[allow(clippy::disallowed_types)] with a reason, and their files are listed
+# in lint-exemptions. Use #[allow], not #[expect]: `make lint` does not load
+# this file, so an #[expect] would be unfulfilled there.
+#
+# allow-invalid: the paths exist only in crates that depend on rustls (and,
+# for the provider constructors, enable the matching rustls feature).
+
+disallowed-methods = [
+    { path = "rustls::crypto::ring::default_provider", reason = "FIPS: ring is not the system OpenSSL; use fips_utils::install_crypto_provider", allow-invalid = true },
+    { path = "rustls::crypto::aws_lc_rs::default_provider", reason = "FIPS: AWS-LC is not the system OpenSSL; use fips_utils::install_crypto_provider", allow-invalid = true },
+    { path = "rustls::crypto::CryptoProvider::install_default", reason = "FIPS: only fips_utils::install_crypto_provider installs the process-default provider", allow-invalid = true },
+    { path = "rustls::ClientConfig::builder_with_provider", reason = "FIPS: bypasses the process-default provider; use ClientConfig::builder(), or derive from CryptoProvider::get_default()", allow-invalid = true },
+    { path = "rustls::ServerConfig::builder_with_provider", reason = "FIPS: bypasses the process-default provider; use ServerConfig::builder(), or derive from CryptoProvider::get_default()", allow-invalid = true },
+]
+
+disallowed-types = [
+    { path = "std::hash::DefaultHasher", reason = "64-bit SipHash, not collision resistant; use fips_utils::hash or ossl::digest for security-relevant keys" },
+]

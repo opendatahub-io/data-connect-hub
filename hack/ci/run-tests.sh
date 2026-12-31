@@ -92,6 +92,7 @@ AWS_S3_ENDPOINT=${tenant_s3_endpoint}
 AWS_S3_CA_CERT=${tenant_s3_ca_cert}
 DCH_S3_SEED_IMAGE=${CI_TENANT_S3_CLIENT_IMAGE}
 DCH_S3_SEED_DATASET=true
+DCH_S3_SEED_STREAM=true
 EOF
 fi
 
@@ -120,10 +121,8 @@ EOF
 fi
 
 if has_connector elasticsearch; then
-    tenant_es_scheme="http"
     tenant_es_ca_cert=""
     if [[ "$CI_SSL_ENABLED" == "true" ]]; then
-        tenant_es_scheme="https"
         tenant_es_ca_secret=$(kubectl get secret \
             -n "$CI_TENANT_NAMESPACE" \
             -l "release=${CI_TENANT_ES_HELM_RELEASE},chart=elasticsearch" \
@@ -149,11 +148,12 @@ if has_connector elasticsearch; then
     fi
     cat >> "$e2e_env_file" <<EOF
 #### Elasticsearch ####
-DCH_TENANT_ES_URI=${tenant_es_scheme}://${CI_TENANT_ES_HELM_RELEASE}-master.${CI_TENANT_NAMESPACE}.svc:9200
+DCH_TENANT_ES_URI=$(tenant_es_uri)
 DCH_TENANT_ES_NAMESPACE=${CI_TENANT_NAMESPACE}
 DCH_TENANT_ES_USERNAME=elastic
 DCH_TENANT_ES_PASSWORD=${CI_TENANT_ES_PASSWORD}
 DCH_TENANT_ES_CA_CERT=${tenant_es_ca_cert}
+DCH_ES_SEED_STREAM=true
 EOF
 fi
 

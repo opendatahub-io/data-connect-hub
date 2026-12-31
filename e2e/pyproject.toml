@@ -20,10 +20,17 @@ dev = [
     "ruff>=0.5",
 ]
 
+# Installed only for its dependencies. Without this, setuptools flat-layout
+# discovery fails once e2e/ has more than one top-level directory with .py files.
+[tool.setuptools]
+packages = []
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
     "query: tests that execute SQL queries via Flight (require DCH_TEST_PG_URL)",
+    "stream_default: stream cleanup tests run only with the default statement cap",
+    "stream_uncapped: stream cleanup tests that need the statement cap disabled",
 ]
 
 [tool.ruff]

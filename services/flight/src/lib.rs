@@ -192,6 +192,10 @@ async fn build_tls_acceptor(
         ..base_provider
     });
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "provider is derived from CryptoProvider::get_default(), only narrowing its cipher suites"
+    )]
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)?
         .with_no_client_auth()
