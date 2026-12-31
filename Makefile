@@ -151,14 +151,16 @@ test-unit:
 	cargo test -p sqlite-connector $(_NOCAPTURE)
 	cargo test -p elasticsearch-connector $(_NOCAPTURE)
 	cargo test -p milvus-connector $(_NOCAPTURE)
+	cargo test -p neo4j-connector $(_NOCAPTURE)
 	cargo test -p s3-connector $(_NOCAPTURE)
 	cargo test -p uri-connector $(_NOCAPTURE)
 	cargo test -p kube-utils $(_NOCAPTURE)
 	cargo test -p pg-meta-store $(_NOCAPTURE)
 	cargo test -p rest-service $(_NOCAPTURE)
+	cargo test -p flight-service --lib --bins $(_NOCAPTURE)
 
 test-integration:
-	cargo test -p flight-service $(_NOCAPTURE)
+	cargo test -p flight-service --test '*' $(_NOCAPTURE)
 
 check-elasticsearch-fips:
 	cargo check -p flight-service --no-default-features --features elasticsearch
@@ -516,7 +518,7 @@ help:
 	@echo ""
 	@echo "Test:"
 	@echo "  test                 run all tests"
-	@echo "  test-unit            unit tests (commons, connectors, kube-utils, pg-meta-store, rest-service)"
+	@echo "  test-unit            unit tests (commons, connectors, kube-utils, pg-meta-store, rest-service, flight-service)"
 	@echo "  test-integration     integration tests (flight-service)"
 	@echo ""
 	@echo "Quality:"

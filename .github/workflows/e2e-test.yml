@@ -68,6 +68,9 @@ jobs:
       - name: Test binary download size limit
         run: bash hack/ci/run-binary-limit-test.sh
 
+      - name: Test Flight stream cleanup
+        run: bash hack/ci/run-stream-idle-test.sh
+
       - name: Collect cluster logs
         if: always()
         run: |

@@ -27,7 +27,7 @@ import os
 import subprocess
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypeVar
@@ -113,6 +113,34 @@ def service_namespace() -> str:
     return os.environ.get("DCH_SERVICE_NAMESPACE", "")
 
 
+def _flight_service_name(service_namespace: str) -> str:
+    # The controller names Flight resources after the FlightService entry, so
+    # the generic app.kubernetes.io/name=flight-service label does not match.
+    configured_name = os.environ.get("DCH_FLIGHT_SERVICE_NAME")
+    if configured_name:
+        return configured_name
+
+    services_result = subprocess.run(
+        [
+            "kubectl",
+            "get",
+            "service",
+            "--namespace",
+            service_namespace,
+            '--output=jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    flight_services = [name for name in services_result.stdout.splitlines() if name.endswith("-flight")]
+    if len(flight_services) == 1:
+        return flight_services[0]
+
+    pytest.fail(f"could not uniquely identify the Flight service in {service_namespace!r}")
+
+
 @pytest.fixture(scope="session")
 def metrics_from_pod(service_namespace: str) -> Callable[[str], str] | None:
     """Return a function that scrapes a service from an allowed monitoring namespace."""
@@ -137,26 +165,76 @@ def metrics_from_pod(service_namespace: str) -> Callable[[str], str] | None:
         text=True,
         timeout=10,
     )
-    subprocess.run(
+    # Later sessions reuse the pod, e.g. run-stream-idle-test.sh after the main
+    # suite, so it outlives a single session. activeDeadlineSeconds still bounds
+    # its lifetime on a long-lived cluster; an expired pod is replaced below.
+    scraper_label = "app.kubernetes.io/managed-by=dch-e2e-metrics"
+    existing = subprocess.run(
         [
             "kubectl",
-            "run",
+            "get",
+            "pod",
             scraper_pod,
             "--namespace",
             scraper_namespace,
-            "--image=curlimages/curl:latest",
-            "--restart=Never",
-            "--command",
-            "--",
-            "sh",
-            "-c",
-            "sleep 3600",
+            "--ignore-not-found",
+            "--output=json",
         ],
-        check=False,
+        check=True,
         capture_output=True,
         text=True,
         timeout=10,
     )
+    reusable = False
+    if existing.stdout.strip():
+        pod = json.loads(existing.stdout)
+        label_key, label_value = scraper_label.split("=")
+        if pod["metadata"].get("labels", {}).get(label_key) != label_value:
+            pytest.fail(
+                f"pod {scraper_namespace}/{scraper_pod} exists but lacks the {scraper_label} label; "
+                "delete it manually if it is a leftover scraper"
+            )
+        reusable = pod["status"].get("phase") == "Running"
+        if not reusable:
+            subprocess.run(
+                [
+                    "kubectl",
+                    "delete",
+                    "pod",
+                    scraper_pod,
+                    "--namespace",
+                    scraper_namespace,
+                    "--now",
+                    "--wait=true",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+    if not reusable:
+        subprocess.run(
+            [
+                "kubectl",
+                "run",
+                scraper_pod,
+                "--namespace",
+                scraper_namespace,
+                "--image=curlimages/curl:latest",
+                "--restart=Never",
+                f"--labels={scraper_label}",
+                '--overrides={"spec": {"activeDeadlineSeconds": 10800}}',
+                "--command",
+                "--",
+                "sh",
+                "-c",
+                "while true; do sleep 3600; done",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
     subprocess.run(
         [
             "kubectl",
@@ -175,29 +253,7 @@ def metrics_from_pod(service_namespace: str) -> Callable[[str], str] | None:
 
     def _service_name(service: str) -> str:
         if service == "flight-service":
-            configured_name = os.environ.get("DCH_FLIGHT_SERVICE_NAME")
-            if configured_name:
-                return configured_name
-
-            services_result = subprocess.run(
-                [
-                    "kubectl",
-                    "get",
-                    "service",
-                    "--namespace",
-                    service_namespace,
-                    '--output=jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            flight_services = [name for name in services_result.stdout.splitlines() if name.endswith("-flight")]
-            if len(flight_services) == 1:
-                return flight_services[0]
-
-            pytest.fail(f"could not uniquely identify the Flight service in {service_namespace!r}")
+            return _flight_service_name(service_namespace)
 
         service_result = subprocess.run(
             [
@@ -476,14 +532,15 @@ def milvus_fips_e2e(service_namespace: str) -> bool:
     if not service_namespace:
         pytest.fail("DCH_SERVICE_NAMESPACE is required for the Milvus FIPS E2E test")
 
+    flight_name = _flight_service_name(service_namespace)
     result = subprocess.run(
         [
             "kubectl",
             "get",
-            "deployments",
+            "deployment",
+            flight_name,
             "--namespace",
             service_namespace,
-            "--selector=app.kubernetes.io/name=flight-service",
             "--output=json",
         ],
         check=True,
@@ -491,11 +548,9 @@ def milvus_fips_e2e(service_namespace: str) -> bool:
         text=True,
         timeout=10,
     )
-    deployments = json.loads(result.stdout).get("items", [])
-    if len(deployments) != 1:
-        pytest.fail(f"expected exactly one Flight deployment in {service_namespace!r}, found {len(deployments)}")
+    deployment = json.loads(result.stdout)
 
-    containers = deployments[0].get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+    containers = deployment.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
     flight_containers = [container for container in containers if container.get("name") == "flight-server"]
     if len(flight_containers) != 1:
         pytest.fail("expected exactly one flight-server container in the Flight deployment")
@@ -829,7 +884,9 @@ def flight_client_factory(
 
     _, flight_url = _build_urls(gateway_endpoint)
 
-    def _factory(connection_id: str) -> tuple[flight.FlightClient, flight.FlightCallOptions]:
+    def _factory(
+        connection_id: str, timeout: float | None = None
+    ) -> tuple[flight.FlightClient, flight.FlightCallOptions]:
         kwargs: dict = {}
         if insecure:
             kwargs["disable_server_verification"] = True
@@ -846,7 +903,7 @@ def flight_client_factory(
             (b"x-tenant-id", tenant_id.encode()),
             (b"authorization", f"Bearer {auth_token}".encode()),
         ]
-        opts = flight.FlightCallOptions(headers=headers)
+        opts = flight.FlightCallOptions(headers=headers, timeout=timeout)
         return client, opts
 
     return _factory
@@ -1073,6 +1130,22 @@ def neo4j_flight_connection(
     The K8s secret is prepared by run-e2e.sh. Neo4j data must already exist.
     Returns the connection ID. Cleans up REST resources after the module.
     """
+    with _neo4j_connection(neo4j_secret, rest_client) as connection:
+        yield connection
+
+
+@pytest.fixture(scope="module")
+def neo4j_observer_connection(
+    neo4j_secret: str | None,
+    rest_client: DataConnectClient,
+) -> str:
+    """A second Neo4j connection, so its queries use a separate Flight connection pool."""
+    with _neo4j_connection(neo4j_secret, rest_client) as connection:
+        yield connection
+
+
+@contextlib.contextmanager
+def _neo4j_connection(neo4j_secret: str | None, rest_client: DataConnectClient) -> Iterator[str]:
     if not neo4j_secret:
         pytest.skip("DCH_NEO4J_SECRET not set (set DCH_NEO4J_URI in env file)")
 
