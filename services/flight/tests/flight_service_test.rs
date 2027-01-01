@@ -2,11 +2,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow::array::{Array, StringArray};
-use arrow_flight::sql::{
-    Any, Command, CommandStatementQuery, ProstMessageExt, TicketStatementQuery, server::FlightSqlService,
-};
+use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt, TicketStatementQuery, server::FlightSqlService};
 use arrow_flight::{
-    FlightDescriptor, Ticket, flight_service_server::FlightServiceServer, sql::client::FlightSqlServiceClient,
+    Action, FlightDescriptor, Ticket,
+    flight_service_server::{FlightService, FlightServiceServer},
+    sql::client::FlightSqlServiceClient,
 };
 use commons::api::ResourceList;
 use commons::api::ResourceMetadata;
@@ -596,7 +596,7 @@ async fn test_disabled_connector_rejects_binary_download() {
         Default::default(),
     );
 
-    let mut request = Request::new(FlightDescriptor::new_cmd(Vec::new()));
+    let mut request = Request::new(Action::new("DownloadBinary", "some/path"));
     request
         .metadata_mut()
         .insert(X_DATA_CONNECTION_ID, MetadataValue::from_static("1234"));
@@ -604,16 +604,10 @@ async fn test_disabled_connector_rejects_binary_download() {
         .metadata_mut()
         .insert(X_TENANT_ID, MetadataValue::from_static("default"));
 
-    let error = service
-        .get_flight_info_fallback(
-            Command::Unknown(Any {
-                type_url: "dataconnethub.opendatahub.io/download".to_string(),
-                value: b"some/path".to_vec().into(),
-            }),
-            request,
-        )
-        .await
-        .unwrap_err();
+    let error = match FlightService::do_action(&service, request).await {
+        Ok(_) => panic!("expected the disabled connector to reject the download"),
+        Err(error) => error,
+    };
 
     assert_eq!(error.code(), tonic::Code::Internal);
     assert_eq!(error.message(), "connector configuration error");

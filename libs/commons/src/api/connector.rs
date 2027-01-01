@@ -2,6 +2,7 @@ use crate::api::connections::{DataConnectionResource, DataFormat};
 use crate::api::errors::ConnectorError;
 use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
+use bytes::Bytes;
 use futures::Stream;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -9,6 +10,7 @@ use std::sync::Arc;
 
 pub type OutputStream = Pin<Box<dyn Stream<Item = Result<RecordBatch, ConnectorError>> + Send>>;
 pub type QueryOutput = Result<OutputStream, ConnectorError>;
+pub type BinaryStream = Pin<Box<dyn Stream<Item = Result<Bytes, ConnectorError>> + Send>>;
 
 #[async_trait::async_trait]
 pub trait CredentialsResolver: Send + Sync {
@@ -69,7 +71,7 @@ pub trait DataReader: Send + Sync {
         ))
     }
 
-    async fn read_binary(&self, _query: Arc<BinaryQuery>) -> QueryOutput {
+    async fn read_binary(&self, _query: Arc<BinaryQuery>) -> Result<BinaryStream, ConnectorError> {
         Err(ConnectorError::UnsupportedOperation(
             "binary reads are not supported for this connector".to_string(),
         ))

@@ -940,6 +940,8 @@ DCH_S3_PARQUET_QUERY=datasets/dch-e2e-prompts.parquet
 DCH_S3_JSONL_QUERY=datasets/dch-e2e-prompts.jsonl
 DCH_S3_JSON_QUERY=datasets/dch-e2e-prompts.json
 DCH_S3_BINARY_PATH=datasets/dch-e2e-binary.bin
+DCH_S3_LARGE_BINARY_PATH=datasets/dch-e2e-large.bin
+DCH_S3_EMPTY_BINARY_PATH=datasets/dch-e2e-empty.bin
 EOF
     fi
 

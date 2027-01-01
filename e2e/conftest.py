@@ -519,6 +519,16 @@ def s3_binary_path() -> str | None:
 
 
 @pytest.fixture(scope="session")
+def s3_large_binary_path() -> str | None:
+    return os.environ.get("DCH_S3_LARGE_BINARY_PATH") or None
+
+
+@pytest.fixture(scope="session")
+def s3_empty_binary_path() -> str | None:
+    return os.environ.get("DCH_S3_EMPTY_BINARY_PATH") or None
+
+
+@pytest.fixture(scope="session")
 def milvus_secret() -> str | None:
     return os.environ.get("DCH_MILVUS_SECRET") or None
 

@@ -283,6 +283,47 @@ def test_rest_binary_download_links_flight_audit_record(
     assert flight_record["caller_principal"] != flight_record["audit.actor"]
 
 
+def test_rest_binary_download_not_found_links_flight_audit_record(
+    rest_client: DataConnectClient,
+    uri_flight_connection: str,
+    pod_logs_since: Callable[[str, datetime], list[dict]],
+    require_audit_log_queries: None,
+) -> None:
+    """A download that fails before streaming is audited on Flight too, not only on REST."""
+    started = datetime.now(UTC)
+
+    with pytest.raises(DCHNotFoundError):
+        b"".join(rest_client.download_binary(uri_flight_connection, "nonexistent/audit.bin"))
+
+    rest_record = _wait_for_record(
+        pod_logs_since,
+        "rest-service",
+        started,
+        logger="audit",
+        resource_id=uri_flight_connection,
+        status_code=404,
+        **{
+            "audit.resource": "connection",
+            "audit.action": "download",
+            "audit.query": "nonexistent/audit.bin",
+        },
+    )
+    flight_record = _wait_for_record(
+        pod_logs_since,
+        "flight-service",
+        started,
+        logger="audit",
+        resource_id=uri_flight_connection,
+        grpc_status="NotFound",
+        **{
+            "audit.resource": "connection",
+            "audit.action": "download_binary",
+            "audit.query": "nonexistent/audit.bin",
+        },
+    )
+    assert flight_record["parent_request_id"] == rest_record["request_id"]
+
+
 def test_flight_query_failure_audit_is_sanitized(
     dch_client: DataConnectClient,
     pg_flight_connection: str,

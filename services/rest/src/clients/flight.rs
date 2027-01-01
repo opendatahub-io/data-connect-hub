@@ -2,15 +2,12 @@ use arrow::array::AsArray;
 use arrow::array::StringArray;
 use arrow::record_batch::RecordBatch;
 use arrow_flight::Action;
-use arrow_flight::FlightDescriptor;
-use arrow_flight::decode::FlightRecordBatchStream;
-use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use commons::api::creds::TestCredentials;
 use commons::api::{AUTHORIZATION, X_DATA_CONNECTION_ID, X_REMOTE_USER, X_REQUEST_ID, X_TENANT_ID};
 use futures::TryStreamExt;
 use opentelemetry::propagation::Injector;
-use prost::Message;
+use prost::bytes::Bytes;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -21,7 +18,11 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 const ACTION_CHECK_DATA_CONNECTION: &str = "CheckDataConnection";
 const ACTION_CHECK_CREDENTIALS: &str = "CheckCredentials";
-const DOWNLOAD_TYPE_URL: &str = "dataconnethub.opendatahub.io/download";
+const ACTION_DOWNLOAD_BINARY: &str = "DownloadBinary";
+/// Binary download messages are capped at the connector `chunk_size` (4 MiB by
+/// default), and tonic's default 4 MiB receive limit rejects a full chunk once
+/// gRPC framing is added.
+const MAX_FLIGHT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SupportedConnector {
@@ -31,7 +32,7 @@ pub struct SupportedConnector {
     pub supported_formats: Vec<String>,
 }
 
-pub type BinaryStream = Pin<Box<dyn futures::Stream<Item = Result<RecordBatch, tonic::Status>> + Send>>;
+pub type BinaryStream = Pin<Box<dyn futures::Stream<Item = Result<Bytes, tonic::Status>> + Send>>;
 
 #[derive(Clone, Debug)]
 /// FlightRequestContext contains trusted REST request claims forwarded to Flight.
@@ -171,7 +172,7 @@ impl FlightClient {
                     .connect()
                     .await
                     .map_err(|e| tonic::Status::unavailable(format!("failed to connect to flight service: {e}")))?;
-                Ok(FlightServiceClient::new(channel))
+                Ok(FlightServiceClient::new(channel).max_decoding_message_size(MAX_FLIGHT_MESSAGE_BYTES))
             })
             .await
             .cloned()
@@ -310,44 +311,14 @@ impl FlightDataClient for FlightClient {
         let mut client = self.client().await?;
         let sa_token = self.read_sa_token().await?;
 
-        let any = arrow_flight::sql::Any {
-            type_url: DOWNLOAD_TYPE_URL.to_string(),
-            value: path.as_bytes().to_vec().into(),
-        };
-
-        let descriptor = FlightDescriptor::new_cmd(any.encode_to_vec());
-
-        let mut request = Self::traced_request(descriptor);
+        let mut request = Self::traced_request(Action::new(ACTION_DOWNLOAD_BINARY, path.to_string()));
         let metadata = request.metadata_mut();
         Self::attach_header(metadata, AUTHORIZATION, &sa_token)?;
         Self::attach_context_headers(metadata, context)?;
         Self::attach_header(metadata, X_DATA_CONNECTION_ID, connection_id)?;
 
-        let flight_info = client.get_flight_info(request).await?.into_inner();
-
-        let ticket = flight_info
-            .endpoint
-            .into_iter()
-            .next()
-            .and_then(|e| e.ticket)
-            .ok_or_else(|| tonic::Status::internal("no ticket in flight info response"))?;
-
-        let mut request = Self::traced_request(ticket);
-        let metadata = request.metadata_mut();
-        Self::attach_header(metadata, AUTHORIZATION, &sa_token)?;
-        Self::attach_context_headers(metadata, context)?;
-        Self::attach_header(metadata, X_DATA_CONNECTION_ID, connection_id)?;
-
-        let flight_stream = client.do_get(request).await?.into_inner();
-
-        let batch_stream =
-            FlightRecordBatchStream::new_from_flight_data(flight_stream.map_err(|e| FlightError::Tonic(Box::new(e))))
-                .map_err(|e| match e {
-                    FlightError::Tonic(status) => *status,
-                    other => tonic::Status::internal(other.to_string()),
-                });
-
-        Ok(Box::pin(batch_stream))
+        let stream = client.do_action(request).await?.into_inner();
+        Ok(Box::pin(stream.map_ok(|result| result.body)))
     }
 }
 

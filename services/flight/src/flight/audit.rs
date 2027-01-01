@@ -374,7 +374,6 @@ pub(crate) fn do_get_operation(operation: &str) -> (&'static str, &'static str) 
         "sql_info" => ("flight_server", "get_sql_info"),
         "tables" => ("connection", "list_tables"),
         "statement" => ("connection", "query"),
-        "binary" => ("connection", "download_binary"),
         _ => ("flight_server", "do_get"),
     }
 }
@@ -384,6 +383,7 @@ pub(crate) fn action_operation(action: &str) -> (&'static str, &'static str) {
         "CheckDataConnection" => ("connection", "check_readiness"),
         "CheckCredentials" => ("credentials", "check"),
         "GetSupportedConnectors" => ("connector_catalog", "list"),
+        "DownloadBinary" => ("connection", "download_binary"),
         _ => ("flight_server", "do_action"),
     }
 }
@@ -397,7 +397,6 @@ mod tests {
         assert_eq!(do_get_operation("sql_info"), ("flight_server", "get_sql_info"));
         assert_eq!(do_get_operation("tables"), ("connection", "list_tables"));
         assert_eq!(do_get_operation("statement"), ("connection", "query"));
-        assert_eq!(do_get_operation("binary"), ("connection", "download_binary"));
     }
 
     #[test]
@@ -411,6 +410,7 @@ mod tests {
             action_operation("GetSupportedConnectors"),
             ("connector_catalog", "list")
         );
+        assert_eq!(action_operation("DownloadBinary"), ("connection", "download_binary"));
     }
 
     #[test]

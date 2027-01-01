@@ -6,9 +6,12 @@ Skips automatically if neither is configured.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from data_connect_hub import DataConnectClient, DCHConfigError, DCHHTTPError
+from tests.test_flight_s3_binary import S3_LARGE_BINARY_SIZE, s3_large_binary_content
 
 
 class TestRestS3Binary:
@@ -24,6 +27,49 @@ class TestRestS3Binary:
         assert (
             b"".join(rest_client.download_binary(s3_flight_connection, s3_binary_path)) == b"binary-test-data-for-e2e\n"
         )
+
+    def test_large_binary_download(
+        self,
+        rest_client: DataConnectClient,
+        s3_flight_connection: str,
+        s3_large_binary_path: str | None,
+    ) -> None:
+        """A download spanning many Flight messages reaches the client complete and in order."""
+        if not s3_large_binary_path:
+            pytest.skip("DCH_S3_LARGE_BINARY_PATH not set")
+
+        data = b"".join(rest_client.download_binary(s3_flight_connection, s3_large_binary_path))
+        assert len(data) == S3_LARGE_BINARY_SIZE
+        assert data == s3_large_binary_content()
+
+    def test_concurrent_large_binary_downloads(
+        self,
+        rest_client: DataConnectClient,
+        s3_flight_connection: str,
+        s3_large_binary_path: str | None,
+    ) -> None:
+        """Concurrent downloads share REST's Flight connection without mixing or truncating streams."""
+        if not s3_large_binary_path:
+            pytest.skip("DCH_S3_LARGE_BINARY_PATH not set")
+
+        def download(_: int) -> bytes:
+            return b"".join(rest_client.download_binary(s3_flight_connection, s3_large_binary_path))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(download, range(4)))
+        expected = s3_large_binary_content()
+        assert all(result == expected for result in results)
+
+    def test_empty_binary_download(
+        self,
+        rest_client: DataConnectClient,
+        s3_flight_connection: str,
+        s3_empty_binary_path: str | None,
+    ) -> None:
+        if not s3_empty_binary_path:
+            pytest.skip("DCH_S3_EMPTY_BINARY_PATH not set")
+
+        assert b"".join(rest_client.download_binary(s3_flight_connection, s3_empty_binary_path)) == b""
 
     def test_binary_download_not_found(
         self,

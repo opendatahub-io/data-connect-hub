@@ -40,4 +40,8 @@ impl ConnectorsRegistry {
     pub fn read_timeout(&self, provider: &str) -> Duration {
         self.config.get(provider).read_timeout()
     }
+
+    pub fn chunk_size(&self, provider: &str) -> usize {
+        self.config.get(provider).chunk_size
+    }
 }

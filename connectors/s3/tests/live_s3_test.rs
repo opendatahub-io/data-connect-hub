@@ -13,7 +13,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{Array, BinaryArray};
 use arrow::record_batch::RecordBatch;
 use commons::api::connector::{BinaryQuery, DataReader, QueryOptions};
 use commons::api::errors::ConnectorError;
@@ -235,14 +234,8 @@ async fn reads_binary() {
         reader.can_read_binary(query.clone()).await.expect("head");
 
         let stream = reader.read_binary(query).await.expect("read");
-        let batches: Vec<RecordBatch> = stream.try_collect().await.expect("batches");
-        let total: usize = batches
-            .iter()
-            .map(|b| {
-                let col = b.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
-                (0..col.len()).map(|i| col.value(i).len()).sum::<usize>()
-            })
-            .sum();
+        let chunks: Vec<bytes::Bytes> = stream.try_collect().await.expect("chunks");
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
         assert_eq!(total, 5000, "the whole object should stream back");
     });
 }
