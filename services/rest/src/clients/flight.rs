@@ -3,6 +3,7 @@ use arrow::array::StringArray;
 use arrow::record_batch::RecordBatch;
 use arrow_flight::Action;
 use arrow_flight::flight_service_client::FlightServiceClient;
+use commons::api::connector::MAX_BINARY_MESSAGE_BYTES;
 use commons::api::creds::TestCredentials;
 use commons::api::{AUTHORIZATION, X_DATA_CONNECTION_ID, X_REMOTE_USER, X_REQUEST_ID, X_TENANT_ID};
 use futures::TryStreamExt;
@@ -19,10 +20,11 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 const ACTION_CHECK_DATA_CONNECTION: &str = "CheckDataConnection";
 const ACTION_CHECK_CREDENTIALS: &str = "CheckCredentials";
 const ACTION_DOWNLOAD_BINARY: &str = "DownloadBinary";
-/// Binary download messages are capped at the connector `chunk_size` (4 MiB by
-/// default), and tonic's default 4 MiB receive limit rejects a full chunk once
-/// gRPC framing is added.
+/// Binary download messages carry up to the connector `chunk_size` (4 MiB by
+/// default) plus gRPC framing, which tonic's default 4 MiB receive limit
+/// rejects.
 const MAX_FLIGHT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const _: () = assert!(MAX_BINARY_MESSAGE_BYTES < MAX_FLIGHT_MESSAGE_BYTES);
 
 #[derive(Debug, Clone)]
 pub struct SupportedConnector {

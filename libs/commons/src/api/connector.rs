@@ -12,6 +12,11 @@ pub type OutputStream = Pin<Box<dyn Stream<Item = Result<RecordBatch, ConnectorE
 pub type QueryOutput = Result<OutputStream, ConnectorError>;
 pub type BinaryStream = Pin<Box<dyn Stream<Item = Result<Bytes, ConnectorError>> + Send>>;
 
+/// MAX_BINARY_MESSAGE_BYTES caps one binary download message regardless of the
+/// connector `chunk_size`, so a large `chunk_size` cannot exceed the REST
+/// client's gRPC receive limit.
+pub const MAX_BINARY_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
 #[async_trait::async_trait]
 pub trait CredentialsResolver: Send + Sync {
     async fn resolve(&self, connection: &DataConnectionResource) -> Result<HashMap<String, String>, ConnectorError>;

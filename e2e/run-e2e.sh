@@ -940,9 +940,15 @@ DCH_S3_PARQUET_QUERY=datasets/dch-e2e-prompts.parquet
 DCH_S3_JSONL_QUERY=datasets/dch-e2e-prompts.jsonl
 DCH_S3_JSON_QUERY=datasets/dch-e2e-prompts.json
 DCH_S3_BINARY_PATH=datasets/dch-e2e-binary.bin
+EOF
+        # A shared bucket (DCH_S3_SEED_DATASET=false) may predate these
+        # objects; leaving the paths unset makes their tests skip.
+        if [[ "${DCH_S3_SEED_DATASET:-}" == "true" ]]; then
+            cat >> "$ENV_FILE" <<EOF
 DCH_S3_LARGE_BINARY_PATH=datasets/dch-e2e-large.bin
 DCH_S3_EMPTY_BINARY_PATH=datasets/dch-e2e-empty.bin
 EOF
+        fi
     fi
 
     if [[ "$E2E_MILVUS_ENABLED" == "true" ]]; then

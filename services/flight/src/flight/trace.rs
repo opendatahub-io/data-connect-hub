@@ -287,7 +287,7 @@ impl<T> TracedStream<T> {
             operation,
             inner: Box::pin(inner),
             span: tracing::info_span!(
-                "do_get_stream",
+                "flight_stream",
                 flight.operation = operation,
                 otel.status_code = Empty,
                 batch_count = Empty,
@@ -321,7 +321,7 @@ impl<T> TracedStream<T> {
         S: Stream<Item = Result<T, Status>> + Send + 'static,
     {
         let span = tracing::info_span!(
-            "do_get_stream",
+            "flight_stream",
             flight.operation = operation,
             otel.status_code = Empty,
             batch_count = Empty,

@@ -14,7 +14,7 @@ use commons::api::connections::DataConnection;
 use commons::api::connections::DataConnectionResource;
 use commons::api::connections::DataConnectionStatus;
 use commons::api::connections::DataFormat;
-use commons::api::connector::{BinaryQuery, BinaryStream, CredentialsResolver};
+use commons::api::connector::{BinaryQuery, BinaryStream, CredentialsResolver, MAX_BINARY_MESSAGE_BYTES};
 use commons::api::errors::ConnectorError;
 use futures::{Stream, StreamExt, TryStreamExt};
 use std::collections::HashMap;
@@ -160,9 +160,12 @@ impl DataIngestionService {
         let stream = reader.read_binary(query).await.map_err(map_connector_error)?;
 
         let provider = connector.provider();
-        let results = split_chunks(stream, self.connectors_registry.chunk_size(&provider))
-            .map_ok(|body| arrow_flight::Result { body })
-            .map_err(map_connector_error);
+        let results = split_chunks(
+            stream,
+            binary_message_cap(self.connectors_registry.chunk_size(&provider)),
+        )
+        .map_ok(|body| arrow_flight::Result { body })
+        .map_err(map_connector_error);
         let stream = TracedStream::new_audited_operation(OPERATION_BINARY, results, stream_audit)
             .with_idle_timeout(self.connectors_registry.read_timeout(&provider));
         Ok(Response::new(Box::pin(stream)))
@@ -307,6 +310,10 @@ impl DataIngestionService {
     }
 }
 
+fn binary_message_cap(chunk_size: usize) -> usize {
+    chunk_size.min(MAX_BINARY_MESSAGE_BYTES)
+}
+
 /// split_chunks caps each message at `max_len` bytes. Upstream chunk sizes are
 /// set by the source's transport, and the REST client rejects gRPC messages
 /// above its decoding limit. `Bytes::split_to` slices without copying.
@@ -412,6 +419,17 @@ mod tests {
         assert_eq!(items[0], Ok(b"ab".to_vec()));
         assert_eq!(items[1], Ok(b"cd".to_vec()));
         assert!(items[2].as_ref().unwrap_err().contains("boom"));
+    }
+
+    #[test]
+    fn binary_message_cap_keeps_chunk_size_within_limit() {
+        assert_eq!(binary_message_cap(4096), 4096);
+        assert_eq!(binary_message_cap(MAX_BINARY_MESSAGE_BYTES), MAX_BINARY_MESSAGE_BYTES);
+        assert_eq!(
+            binary_message_cap(MAX_BINARY_MESSAGE_BYTES + 1),
+            MAX_BINARY_MESSAGE_BYTES
+        );
+        assert_eq!(binary_message_cap(usize::MAX), MAX_BINARY_MESSAGE_BYTES);
     }
 
     #[test]
