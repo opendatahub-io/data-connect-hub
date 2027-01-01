@@ -384,11 +384,15 @@ def test_neo4j_cancel_mid_fetch_keeps_pool_usable(
             10,
             "Neo4j transaction from an earlier query stayed open",
         )
-        with pytest.raises(flight.FlightTimedOutError):
+        # The gateway derives its upstream timeout from the grpc-timeout header,
+        # so it can expire before the client deadline and answer UNAVAILABLE.
+        with pytest.raises((flight.FlightTimedOutError, flight.FlightUnavailableError)) as exc:
             if ticket is None:
                 short_client.get_flight_info(descriptor, short)
             else:
                 short_client.do_get(ticket, short).read_all()
+        if exc.errisinstance(flight.FlightUnavailableError):
+            assert "upstream request timeout" in str(exc.value)
     # The connector finishes the pending PULL before rolling back, so the
     # cancelled query must still be running on Neo4j right after the deadline.
     assert _neo4j_open_transactions(observer, neo4j_observer_connection) == 1, "query never reached Neo4j"
