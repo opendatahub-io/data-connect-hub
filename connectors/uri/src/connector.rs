@@ -4,12 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::query::UriRequest;
-use arrow::array::BinaryArray;
-use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
 use commons::api::connections::{DataConnectionResource, DataFormat};
 use commons::api::connector::CredentialsResolver;
-use commons::api::connector::{BinaryQuery, DataReader, FlightConnector, Query, QueryOptions, QueryOutput};
+use commons::api::connector::{
+    BinaryQuery, BinaryStream, DataReader, FlightConnector, Query, QueryOptions, QueryOutput,
+};
 use commons::api::errors::ConnectorError;
 use commons::utils::config::ConnectorConfig;
 use format_readers::FileFormat;
@@ -496,7 +495,7 @@ impl DataReader for UriReader {
     }
 
     #[tracing::instrument(skip_all, fields(connector.provider = PROVIDER, storage.object.path = %query.path))]
-    async fn read_binary(&self, query: Arc<BinaryQuery>) -> QueryOutput {
+    async fn read_binary(&self, query: Arc<BinaryQuery>) -> Result<BinaryStream, ConnectorError> {
         let response = self
             .client
             .request(reqwest::Method::GET, &query.path)?
@@ -526,8 +525,6 @@ impl DataReader for UriReader {
             )));
         }
 
-        let schema = Arc::new(Schema::new(vec![Field::new("data", ArrowDataType::Binary, false)]));
-
         let mut byte_stream = response.bytes_stream();
         let limit = self.binary_limit;
         let mut received: u64 = 0;
@@ -546,11 +543,7 @@ impl DataReader for UriReader {
                         )))?;
                     }
                 }
-                let data: &[u8] = &chunk;
-                let array = BinaryArray::from_vec(vec![data]);
-                let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)])
-                    .map_err(|e| ConnectorError::IOError(format!("Failed to create batch: {e}")))?;
-                yield batch;
+                yield chunk;
             }
         };
 
@@ -579,7 +572,6 @@ impl DataReader for UriReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::Array;
     use reqwest::header::HeaderValue;
 
     fn test_config() -> ConnectorConfig {
@@ -1026,19 +1018,9 @@ mod tests {
         let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
         let mut stream = reader.read_binary(query).await.unwrap();
 
-        let mut batches = 0;
-        let result: Result<(), ConnectorError> = async {
-            while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
-                batches += 1;
-                assert_eq!(batch.num_columns(), 1);
-            }
-            Ok(())
-        }
-        .await;
-        let err = result.unwrap_err();
+        let err = futures::TryStreamExt::try_next(&mut stream).await.unwrap_err();
         assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
         assert!(err.message().contains("exceeds the binary download limit of 10 bytes"));
-        assert_eq!(batches, 0, "stream must stop once the limit is exceeded");
     }
 
     #[tokio::test]
@@ -1051,18 +1033,8 @@ mod tests {
         let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
         let stream = reader.read_binary(query).await.unwrap();
 
-        let mut result = Vec::new();
-        for batch in futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap() {
-            let col = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow::array::BinaryArray>()
-                .unwrap();
-            for i in 0..col.len() {
-                result.extend_from_slice(col.value(i));
-            }
-        }
-        assert_eq!(result, body);
+        let chunks = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap();
+        assert_eq!(chunks.concat(), body);
     }
 
     #[tokio::test]
@@ -1075,17 +1047,7 @@ mod tests {
         let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
         let stream = reader.read_binary(query).await.unwrap();
 
-        let mut result = Vec::new();
-        for batch in futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap() {
-            let col = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow::array::BinaryArray>()
-                .unwrap();
-            for i in 0..col.len() {
-                result.extend_from_slice(col.value(i));
-            }
-        }
-        assert_eq!(result, body);
+        let chunks = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap();
+        assert_eq!(chunks.concat(), body);
     }
 }

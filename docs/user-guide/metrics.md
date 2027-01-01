@@ -77,7 +77,7 @@ The Flight service records metrics for supported Flight SQL request paths.
 
 **Type:** Gauge. **Labels:** `method`, `operation`. **Description:** Flight requests currently executing.
 
-`method` is `arrow.flight.protocol.FlightService/GetFlightInfo` or `arrow.flight.protocol.FlightService/DoGet`. `operation` is one of `sql_info`, `tables`, `statement`, or `binary`. `status` is `OK` for successful requests or the corresponding gRPC status code.
+`method` is `arrow.flight.protocol.FlightService/GetFlightInfo`, `arrow.flight.protocol.FlightService/DoGet`, or `arrow.flight.protocol.FlightService/DoAction`. `operation` is one of `sql_info`, `tables`, or `statement` for `GetFlightInfo` and `DoGet`, and `binary` for the `DoAction` binary download. `status` is `OK` for successful requests or the corresponding gRPC status code.
 
 ### `dch_flight_stream_idle_timeouts_total`
 

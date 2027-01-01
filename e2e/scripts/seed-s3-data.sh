@@ -23,6 +23,8 @@ PARQUET_KEY="datasets/dch-e2e-prompts.parquet"
 JSONL_KEY="datasets/dch-e2e-prompts.jsonl"
 JSON_KEY="datasets/dch-e2e-prompts.json"
 BINARY_KEY="datasets/dch-e2e-binary.bin"
+LARGE_BINARY_KEY="datasets/dch-e2e-large.bin"
+EMPTY_BINARY_KEY="datasets/dch-e2e-empty.bin"
 
 usage() {
     echo "Usage: $0 -e <s3-endpoint> -n <namespace> [-b bucket] [-c ca-cert] [-k] [-i s3-client-image]"
@@ -207,6 +209,20 @@ EOF
           echo "seed s3 dataset for binary: ${BINARY_KEY}"
           aws ${AWS_TLS_ARGS} ${AWS_ENDPOINT_ARGS} s3api delete-object --bucket '${BUCKET}' --key '${BINARY_KEY}' >/dev/null 2>&1 || true
           aws ${AWS_TLS_ARGS} ${AWS_ENDPOINT_ARGS} s3api put-object --bucket '${BUCKET}' --key '${BINARY_KEY}' --body /tmp/dch-e2e-binary.bin
+
+          # Distinct numbered lines, so a reordered, dropped or repeated chunk
+          # changes the content. e2e/tests/test_flight_s3_binary.py regenerates
+          # the same bytes.
+          seq 0 1500000 >/tmp/dch-e2e-lines.txt
+          head -c 10485760 /tmp/dch-e2e-lines.txt >/tmp/dch-e2e-large.bin
+          echo "seed s3 dataset for large binary: ${LARGE_BINARY_KEY}"
+          aws ${AWS_TLS_ARGS} ${AWS_ENDPOINT_ARGS} s3api delete-object --bucket '${BUCKET}' --key '${LARGE_BINARY_KEY}' >/dev/null 2>&1 || true
+          aws ${AWS_TLS_ARGS} ${AWS_ENDPOINT_ARGS} s3api put-object --bucket '${BUCKET}' --key '${LARGE_BINARY_KEY}' --body /tmp/dch-e2e-large.bin
+
+          : >/tmp/dch-e2e-empty.bin
+          echo "seed s3 dataset for empty binary: ${EMPTY_BINARY_KEY}"
+          aws ${AWS_TLS_ARGS} ${AWS_ENDPOINT_ARGS} s3api delete-object --bucket '${BUCKET}' --key '${EMPTY_BINARY_KEY}' >/dev/null 2>&1 || true
+          aws ${AWS_TLS_ARGS} ${AWS_ENDPOINT_ARGS} s3api put-object --bucket '${BUCKET}' --key '${EMPTY_BINARY_KEY}' --body /tmp/dch-e2e-empty.bin
 EOF
     if [[ "${DCH_S3_SEED_STREAM:-false}" == "true" ]]; then
         cat <<EOF

@@ -1,19 +1,22 @@
 use crate::flight::QueryContext;
-use crate::flight::audit::{AuditContext, PendingAudit, action_operation};
+use crate::flight::audit::{AuditContext, PendingAudit, action_operation, bounded_query, grpc_status_label};
 use crate::flight::errors::map_connector_error;
+use crate::flight::metrics;
 use crate::flight::service::DataIngestionService;
 use crate::flight::trace::{StreamAudit, TracedStream};
 use arrow::array::{Array, StringArray};
 use arrow::record_batch::RecordBatch;
 use arrow_flight::{Action, ActionType, flight_service_server::FlightService};
+use bytes::Bytes;
 use commons::api::ResourceMetadata;
 use commons::api::connections::CredentialsRef;
 use commons::api::connections::DataConnection;
 use commons::api::connections::DataConnectionResource;
 use commons::api::connections::DataConnectionStatus;
 use commons::api::connections::DataFormat;
-use commons::api::connector::CredentialsResolver;
+use commons::api::connector::{BinaryQuery, BinaryStream, CredentialsResolver, MAX_BINARY_MESSAGE_BYTES};
 use commons::api::errors::ConnectorError;
+use futures::{Stream, StreamExt, TryStreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,6 +26,9 @@ use uuid::Uuid;
 const ACTION_GET_SUPPORTED_CONNECTORS: &str = "GetSupportedConnectors";
 const ACTION_CHECK_DATA_CONNECTION: &str = "CheckDataConnection";
 const ACTION_CHECK_CREDENTIALS: &str = "CheckCredentials";
+const ACTION_DOWNLOAD_BINARY: &str = "DownloadBinary";
+const METHOD_DO_ACTION: &str = "arrow.flight.protocol.FlightService/DoAction";
+const OPERATION_BINARY: &str = "binary";
 
 struct InlineCredsResolver {
     secret: HashMap<String, String>,
@@ -56,6 +62,10 @@ impl DataIngestionService {
                 r#type: ACTION_CHECK_CREDENTIALS.into(),
                 description: "Checks the credentials without having to create a data connection".into(),
             }),
+            Ok(ActionType {
+                r#type: ACTION_DOWNLOAD_BINARY.into(),
+                description: "Streams the raw bytes of a file; the action body is the UTF-8 file path".into(),
+            }),
         ]
     }
 
@@ -63,9 +73,12 @@ impl DataIngestionService {
         &self,
         request: Request<Action>,
     ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
+        let action = request.get_ref().r#type.clone();
+        if action == ACTION_DOWNLOAD_BINARY {
+            return self.dispatch_download_binary(request).await;
+        }
         let started = Instant::now();
         let context = AuditContext::from_request(&request);
-        let action = request.get_ref().r#type.clone();
         let (resource, audit_action) = action_operation(&action);
         let mut audit = PendingAudit::new(self.audit, context.clone(), resource, audit_action, started);
         let result = match action.as_str() {
@@ -89,6 +102,73 @@ impl DataIngestionService {
                 Err(status)
             },
         }
+    }
+
+    async fn dispatch_download_binary(
+        &self,
+        request: Request<Action>,
+    ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
+        let _guard = metrics::InFlightGuard::new(METHOD_DO_ACTION, OPERATION_BINARY);
+        let started = Instant::now();
+        let mut context = AuditContext::from_request(&request);
+        context.query = std::str::from_utf8(&request.get_ref().body)
+            .ok()
+            .map(|path| bounded_query(path.to_string()));
+        let (resource, audit_action) = action_operation(ACTION_DOWNLOAD_BINARY);
+        let mut audit = PendingAudit::new(self.audit, context.clone(), resource, audit_action, started);
+        let result = self
+            .action_download_binary(
+                &request,
+                StreamAudit::new(self.audit, context, resource, audit_action, started),
+            )
+            .await;
+        let status = match &result {
+            Ok(_) => "OK",
+            Err(e) => grpc_status_label(e.code()),
+        };
+        metrics::observe_rpc(METHOD_DO_ACTION, OPERATION_BINARY, status, started.elapsed());
+        match &result {
+            Ok(_) => audit.transfer_to_stream(),
+            Err(status) => audit.complete(Some(status)),
+        }
+        result
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn action_download_binary(
+        &self,
+        request: &Request<Action>,
+        stream_audit: StreamAudit,
+    ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
+        let metadata = request.metadata();
+        let tenant_id = QueryContext::tenant_id(metadata)?;
+        let connection_id = QueryContext::connection_id(metadata)?;
+        let path = String::from_utf8(request.get_ref().body.to_vec())
+            .map_err(|_| Status::invalid_argument("Invalid download path"))?;
+
+        let (connection, connector) = self.get_connector_by_connection_id(tenant_id, connection_id).await?;
+        let reader = connector
+            .get_reader(&connection, self as &dyn CredentialsResolver)
+            .await
+            .map_err(map_connector_error)?;
+
+        let query = Arc::new(BinaryQuery::new(path));
+        reader
+            .can_read_binary(query.clone())
+            .await
+            .map_err(map_connector_error)?;
+        let stream = reader.read_binary(query).await.map_err(map_connector_error)?;
+
+        let provider = connector.provider();
+        let results = split_chunks(
+            stream,
+            binary_message_cap(self.connectors_registry.chunk_size(&provider)),
+        )
+        .map_ok(|body| arrow_flight::Result { body })
+        .map_err(map_connector_error);
+        let stream = TracedStream::new_audited_operation(OPERATION_BINARY, results, stream_audit)
+            .with_idle_timeout(self.connectors_registry.read_timeout(&provider));
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn action_check_credentials(
@@ -230,6 +310,25 @@ impl DataIngestionService {
     }
 }
 
+fn binary_message_cap(chunk_size: usize) -> usize {
+    chunk_size.min(MAX_BINARY_MESSAGE_BYTES)
+}
+
+/// split_chunks caps each message at `max_len` bytes. Upstream chunk sizes are
+/// set by the source's transport, and the REST client rejects gRPC messages
+/// above its decoding limit. `Bytes::split_to` slices without copying.
+fn split_chunks(stream: BinaryStream, max_len: usize) -> impl Stream<Item = Result<Bytes, ConnectorError>> {
+    let max_len = max_len.max(1);
+    stream
+        .map_ok(move |mut chunk| {
+            futures::stream::iter(std::iter::from_fn(move || {
+                (!chunk.is_empty()).then(|| Ok(chunk.split_to(max_len.min(chunk.len()))))
+            }))
+        })
+        .try_flatten()
+        .boxed()
+}
+
 /// Parses an Arrow IPC stream containing credentials from the action body.
 ///
 /// Returns `None` if the body is empty. Otherwise expects a single `RecordBatch`
@@ -258,4 +357,87 @@ fn parse_kv_body(body: &[u8]) -> Result<HashMap<String, String>, Status> {
         .collect();
 
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(items: Vec<Result<&'static [u8], ConnectorError>>) -> BinaryStream {
+        Box::pin(futures::stream::iter(
+            items.into_iter().map(|item| item.map(Bytes::from_static)),
+        ))
+    }
+
+    async fn collect(stream: impl Stream<Item = Result<Bytes, ConnectorError>>) -> Vec<Result<Vec<u8>, String>> {
+        stream
+            .map(|item| item.map(|b| b.to_vec()).map_err(|e| e.message().to_string()))
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn split_chunks_caps_messages_and_keeps_order() {
+        let items = collect(split_chunks(source(vec![Ok(b"abcdefg"), Ok(b"hi")]), 3)).await;
+        assert_eq!(
+            items,
+            vec![
+                Ok(b"abc".to_vec()),
+                Ok(b"def".to_vec()),
+                Ok(b"g".to_vec()),
+                Ok(b"hi".to_vec())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn split_chunks_passes_small_chunks_through() {
+        let items = collect(split_chunks(source(vec![Ok(b"abc"), Ok(b"de")]), 3)).await;
+        assert_eq!(items, vec![Ok(b"abc".to_vec()), Ok(b"de".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn split_chunks_drops_empty_chunks() {
+        let items = collect(split_chunks(source(vec![Ok(b""), Ok(b"ab"), Ok(b"")]), 3)).await;
+        assert_eq!(items, vec![Ok(b"ab".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn split_chunks_treats_zero_max_as_one_byte() {
+        let items = collect(split_chunks(source(vec![Ok(b"ab")]), 0)).await;
+        assert_eq!(items, vec![Ok(b"a".to_vec()), Ok(b"b".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn split_chunks_forwards_errors_after_data() {
+        let items = collect(split_chunks(
+            source(vec![Ok(b"abcd"), Err(ConnectorError::IOError("boom".to_string()))]),
+            2,
+        ))
+        .await;
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0], Ok(b"ab".to_vec()));
+        assert_eq!(items[1], Ok(b"cd".to_vec()));
+        assert!(items[2].as_ref().unwrap_err().contains("boom"));
+    }
+
+    #[test]
+    fn binary_message_cap_keeps_chunk_size_within_limit() {
+        assert_eq!(binary_message_cap(4096), 4096);
+        assert_eq!(binary_message_cap(MAX_BINARY_MESSAGE_BYTES), MAX_BINARY_MESSAGE_BYTES);
+        assert_eq!(
+            binary_message_cap(MAX_BINARY_MESSAGE_BYTES + 1),
+            MAX_BINARY_MESSAGE_BYTES
+        );
+        assert_eq!(binary_message_cap(usize::MAX), MAX_BINARY_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn custom_actions_list_download_binary() {
+        let actions: Vec<String> = DataIngestionService::custom_actions()
+            .into_iter()
+            .map(|a| a.unwrap().r#type)
+            .collect();
+        assert!(actions.contains(&ACTION_DOWNLOAD_BINARY.to_string()), "{actions:?}");
+    }
 }

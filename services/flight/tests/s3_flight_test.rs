@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use arrow::array::{Array, BinaryArray, Float64Array, Int32Array, Int64Array, StringArray};
+use arrow::array::{Array, Float64Array, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow_flight::{
-    Action, FlightDescriptor, flight_service_client::FlightServiceClient, flight_service_server::FlightServiceServer,
+    Action, flight_service_client::FlightServiceClient, flight_service_server::FlightServiceServer,
     sql::client::FlightSqlServiceClient,
 };
 use commons::api::connection_types::DataConnectionType;
@@ -14,14 +14,17 @@ use commons::api::connections::{DataConnectionResource, DataConnectionStatus, Da
 use commons::api::errors::MetaStoreError;
 use commons::api::secret::Secret;
 use commons::api::storage::{MetaStore, MetaStoreReader};
-use commons::api::{ResourceList, ResourceMetadata, X_DATA_CONNECTION_ID, X_TENANT_ID};
+use commons::api::{
+    DCH_ERROR_RESPONSE_TOO_LARGE, ResourceList, ResourceMetadata, X_DATA_CONNECTION_ID, X_DCH_ERROR, X_TENANT_ID,
+};
+use commons::utils::config::{ConnectorConfig, ConnectorConfigOverride};
 use flight_service::flight::registry::ConnectorsRegistry;
 use flight_service::flight::service::DataIngestionService;
+use flight_service::utils::ConnectorsConfig;
 
 mod common;
 use common::InMemorySecretStore;
 use futures::TryStreamExt;
-use prost::Message;
 use s3_connector::S3Connector;
 use s3_connector::client::{S3Client, S3ClientConfig};
 use s3_connector::signing::Credentials;
@@ -291,6 +294,14 @@ async fn setup_s3_client(path: &str, data: Vec<u8>) -> Arc<S3Client> {
 }
 
 async fn start_flight_server(meta_store: impl MetaStore + Send + Sync + 'static, client: Arc<S3Client>) -> String {
+    start_flight_server_with_config(meta_store, client, ConnectorConfigOverride::default()).await
+}
+
+async fn start_flight_server_with_config(
+    meta_store: impl MetaStore + Send + Sync + 'static,
+    client: Arc<S3Client>,
+    config: ConnectorConfigOverride,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -298,11 +309,13 @@ async fn start_flight_server(meta_store: impl MetaStore + Send + Sync + 'static,
         Duration::from_secs(300),
         Duration::from_secs(60),
         10,
-        Default::default(),
+        ConnectorConfig::default().merge(config.clone()),
     );
     connector.insert_client("s3-conn-1", client).await;
 
-    let connectors_registry = ConnectorsRegistry::new().with_connector(Arc::new(connector));
+    let connectors_registry = ConnectorsRegistry::new()
+        .with_config(ConnectorsConfig::from(HashMap::from([("s3".to_string(), config)])))
+        .with_connector(Arc::new(connector));
 
     let secret_store = InMemorySecretStore::new(vec![Secret {
         name: "s3_creds".to_string(),
@@ -540,43 +553,135 @@ async fn test_flight_s3_read_json() {
     assert_eq!(categories.value(2), "safety_json");
 }
 
-#[tokio::test]
-async fn test_flight_s3_binary_download() {
-    let binary_data = b"binary model data for testing".to_vec();
-    let op = setup_s3_client("models/model.bin", binary_data.clone()).await;
-
-    let url = start_flight_server(
+async fn binary_server(data: Vec<u8>, config: ConnectorConfigOverride) -> FlightServiceClient<Channel> {
+    let op = setup_s3_client("models/model.bin", data).await;
+    let url = start_flight_server_with_config(
         S3TestMetaStore {
             format: DataFormat::Binary,
         },
         op,
+        config,
+    )
+    .await;
+    let channel = Channel::from_shared(url).unwrap().connect().await.unwrap();
+    FlightServiceClient::new(channel)
+}
+
+fn download_request(path: &str) -> tonic::Request<Action> {
+    let mut request = tonic::Request::new(Action::new("DownloadBinary", path.to_string()));
+    request
+        .metadata_mut()
+        .insert(X_DATA_CONNECTION_ID, MetadataValue::from_static("s3-conn-1"));
+    request
+        .metadata_mut()
+        .insert(X_TENANT_ID, MetadataValue::from_static("default"));
+    request
+}
+
+async fn download_chunks(client: &mut FlightServiceClient<Channel>, path: &str) -> Result<Vec<Vec<u8>>, tonic::Status> {
+    let stream = client.do_action(download_request(path)).await?.into_inner();
+    let results: Vec<arrow_flight::Result> = stream.try_collect().await?;
+    Ok(results.into_iter().map(|r| r.body.to_vec()).collect())
+}
+
+/// numbered_lines returns `len` bytes of distinct numbered lines, so a
+/// reordered, dropped or repeated chunk changes the content.
+fn numbered_lines(len: usize) -> Vec<u8> {
+    (0..).flat_map(|i| format!("{i}\n").into_bytes()).take(len).collect()
+}
+
+#[tokio::test]
+async fn test_flight_s3_binary_download() {
+    let binary_data = b"binary model data for testing".to_vec();
+    let mut client = binary_server(binary_data.clone(), ConnectorConfigOverride::default()).await;
+
+    let chunks = download_chunks(&mut client, "models/model.bin").await.unwrap();
+    assert_eq!(chunks.concat(), binary_data);
+}
+
+#[tokio::test]
+async fn test_flight_s3_binary_download_splits_messages_at_chunk_size() {
+    let data = numbered_lines(10_000);
+    let mut client = binary_server(
+        data.clone(),
+        ConnectorConfigOverride {
+            chunk_size: Some(4096),
+            ..Default::default()
+        },
     )
     .await;
 
-    let channel = Channel::from_shared(url).unwrap().connect().await.unwrap();
-    let mut client = arrow_flight::FlightClient::new(channel);
-    client.add_header(X_DATA_CONNECTION_ID, "s3-conn-1").unwrap();
-    client.add_header(X_TENANT_ID, "default").unwrap();
+    let chunks = download_chunks(&mut client, "models/model.bin").await.unwrap();
+    assert!(chunks.len() >= 3, "expected at least 3 messages, got {}", chunks.len());
+    assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 4096));
+    assert_eq!(chunks.concat(), data);
+}
 
-    let download_cmd = arrow_flight::sql::Any {
-        type_url: "dataconnethub.opendatahub.io/download".to_string(),
-        value: prost::bytes::Bytes::from("models/model.bin"),
-    };
-    let descriptor = FlightDescriptor::new_cmd(download_cmd.encode_to_vec());
-    let flight_info = client.get_flight_info(descriptor).await.unwrap();
+#[tokio::test]
+async fn test_flight_s3_binary_download_empty_file_sends_no_messages() {
+    let mut client = binary_server(Vec::new(), ConnectorConfigOverride::default()).await;
 
-    let ticket = flight_info.endpoint[0].ticket.clone().unwrap();
-    let stream = client.do_get(ticket).await.unwrap();
-    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    let chunks = download_chunks(&mut client, "models/model.bin").await.unwrap();
+    assert!(chunks.is_empty(), "{chunks:?}");
+}
 
-    let mut result = Vec::new();
-    for batch in &batches {
-        let col = batch.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
-        for i in 0..col.len() {
-            result.extend_from_slice(col.value(i));
-        }
-    }
-    assert_eq!(result, binary_data);
+#[tokio::test]
+async fn test_flight_s3_binary_download_not_found_fails_before_streaming() {
+    let mut client = binary_server(b"data".to_vec(), ConnectorConfigOverride::default()).await;
+
+    let status = client
+        .do_action(download_request("models/absent.bin"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::NotFound);
+}
+
+#[tokio::test]
+async fn test_flight_s3_binary_download_over_limit_fails_before_streaming() {
+    let mut client = binary_server(
+        vec![7u8; 11],
+        ConnectorConfigOverride {
+            max_binary_response_bytes: Some(10),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let status = client
+        .do_action(download_request("models/model.bin"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        status.metadata().get(X_DCH_ERROR).and_then(|v| v.to_str().ok()),
+        Some(DCH_ERROR_RESPONSE_TOO_LARGE)
+    );
+}
+
+#[tokio::test]
+async fn test_flight_s3_binary_download_at_limit_succeeds() {
+    let data = vec![7u8; 10];
+    let mut client = binary_server(
+        data.clone(),
+        ConnectorConfigOverride {
+            max_binary_response_bytes: Some(10),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let chunks = download_chunks(&mut client, "models/model.bin").await.unwrap();
+    assert_eq!(chunks.concat(), data);
+}
+
+#[tokio::test]
+async fn test_flight_s3_binary_download_requires_connection_header() {
+    let mut client = binary_server(b"data".to_vec(), ConnectorConfigOverride::default()).await;
+
+    let mut request = download_request("models/model.bin");
+    request.metadata_mut().remove(X_DATA_CONNECTION_ID);
+    let status = client.do_action(request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }
 
 #[tokio::test]

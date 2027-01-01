@@ -12,7 +12,6 @@ from datetime import UTC, datetime
 
 import pyarrow.flight as flight
 import pytest
-from google.protobuf.any_pb2 import Any as PbAny
 
 from data_connect_hub import DataConnectClient, DCHTimeoutError
 from data_connect_hub._flight_sql_proto import build_command_statement_query
@@ -246,22 +245,20 @@ def test_idle_binary_download(
     flight_client_factory: Callable[[str], tuple[flight.FlightClient, flight.FlightCallOptions]],
     metrics_from_pod: Callable[[str], str] | None,
 ) -> None:
-    command = PbAny(type_url="dataconnethub.opendatahub.io/download", value=b"datasets/dch-e2e-stream.bin")
-    descriptor = flight.FlightDescriptor.for_command(command.SerializeToString())
+    action = flight.Action("DownloadBinary", b"datasets/dch-e2e-stream.bin")
     before = _timeouts(metrics_from_pod, "binary")
     client, options = flight_client_factory(s3_flight_connection)
     with closing(client):
-        info = client.get_flight_info(descriptor, options)
-        reader = client.do_get(info.endpoints[0].ticket, options)
-        first = reader.read_chunk()
-        assert first.data.num_rows > 0
+        results = iter(client.do_action(action, options))
+        first = next(results)
+        assert first.body.size > 0
         deadline = time.monotonic() + _IDLE + 10
         while _timeouts(metrics_from_pod, "binary") == before:
             if time.monotonic() >= deadline:
                 pytest.fail("Flight did not release the stalled binary stream")
             time.sleep(0.5)
         with pytest.raises(flight.FlightTimedOutError):
-            for _ in reader:
+            for _ in results:
                 pass
 
 

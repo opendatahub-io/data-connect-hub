@@ -7,7 +7,6 @@ use crate::state::audit::audit_data_connection;
 use crate::state::audit::audit_data_connection_types;
 use crate::utils::default_secret_labels;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, web};
-use arrow::array::{Array, AsArray};
 use commons::api::connection_types::DataConnectionType;
 use commons::api::connections::DataConnection;
 use commons::api::creds::TestCredentials;
@@ -17,7 +16,7 @@ use commons::api::flight_discovery::FlightServiceResource;
 use commons::api::secret::Secret;
 use commons::api::storage::MetaStore;
 use commons::api::storage::SecretStore;
-use futures::StreamExt;
+use futures::TryStreamExt;
 use kube_utils::auth::AuthError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -373,28 +372,15 @@ pub async fn get_binary_data(
     validate_binary_path(query.path.as_str())?;
     let flight = flight_service_by_connection(service.as_ref(), ctx.tenant_id.as_str(), id.as_str()).await?;
 
-    let batch_stream = service
+    let byte_stream = service
         .flight_client(flight.resource.internal_url.as_str())
         .await
         .download_binary(&ctx.flight_context(), &id, &query.path)
         .await?;
 
-    let body_stream = batch_stream.map(|result| match result {
-        Ok(batch) => {
-            let array = batch
-                .column_by_name("data")
-                .ok_or_else(|| actix_web::error::ErrorInternalServerError("missing 'data' column in response"))?;
-            let binary_array = array.as_binary::<i32>();
-            let mut data = Vec::new();
-            for i in 0..binary_array.len() {
-                data.extend_from_slice(binary_array.value(i));
-            }
-            Ok(web::Bytes::from(data))
-        },
-        Err(e) => {
-            error!(error = %e, "error reading binary stream from flight service");
-            Err(actix_web::error::ErrorInternalServerError("binary stream read failed"))
-        },
+    let body_stream = byte_stream.map_err(|e| {
+        error!(error = %e, "error reading binary stream from flight service");
+        actix_web::error::ErrorInternalServerError("binary stream read failed")
     });
 
     Ok(HttpResponse::Ok()

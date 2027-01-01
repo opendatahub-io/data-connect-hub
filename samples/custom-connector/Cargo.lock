@@ -1151,6 +1151,7 @@ dependencies = [
  "arrow",
  "arrow-cast 60.2.0",
  "async-trait",
+ "bytes",
  "chrono",
  "futures",
  "opentelemetry",

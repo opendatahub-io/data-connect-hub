@@ -257,21 +257,20 @@ only the layer and `audit.action` differ.
 - `update` — update a connection
 - `delete` — delete a connection
 - `check_readiness` — check a connection is reachable (internally calls Flight's `CheckDataConnection`, below)
-- `download` — download a file through a connection; the file path is recorded in `audit.query` (internally calls Flight's `do_get_fallback`, below)
+- `download` — download a file through a connection; the file path is recorded in `audit.query` (internally calls Flight's `DownloadBinary`, below)
 
 **On the Flight service** — actually touching the connection's data:
 
 - `list_tables` — `do_get_tables`: lists the tables available through the connection
 - `query` — `do_get_statement`: runs a query and streams back the results — the main data-fetch path
-- `download_binary` — `do_get_fallback`: streams a file through the connection and records its path in `audit.query` (this is what REST's `download` triggers)
+- `download_binary` — `DoAction: DownloadBinary`: streams a file through the connection and records its path in `audit.query` (this is what REST's `download` triggers)
 - `check_readiness` — `DoAction: CheckDataConnection`: checks the connection is reachable/healthy (this is what REST's `check_readiness` triggers)
 
 When REST reaches the audited Flight operation, `check_readiness` and
 `download` show up **twice** for one user action: once on the REST side and
 once on the Flight side. If REST fails first while validating or looking up
 the connection, credentials, connector, or Flight service, only the REST
-record is produced. A download also produces only the REST record when its
-unaudited `GetFlightInfo` negotiation fails before `DoGet` starts.
+record is produced.
 
 `list_tables` and `query`, on the other hand, are usually triggered directly
 against the Flight service by a SQL client (JDBC/ODBC driver or BI tool), with

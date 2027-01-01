@@ -1,7 +1,7 @@
 """Flight S3 binary download tests: download raw files from S3 via the binary protocol.
 
-Uses the custom ``dataconnethub.opendatahub.io/download`` Flight command to
-stream raw file bytes through ``get_flight_info`` / ``do_get``.
+Uses the ``DownloadBinary`` Flight action, which streams raw file bytes as
+``do_action`` results.
 
 Requires AWS credentials in the env file and a binary test file on S3.
 Skips automatically if S3 is not configured.
@@ -23,14 +23,24 @@ from tests.test_rest_check_connection import (
     fallback_region_is_accepted,
 )
 
-DOWNLOAD_TYPE_URL = "dataconnethub.opendatahub.io/download"
+DOWNLOAD_ACTION = "DownloadBinary"
+S3_LARGE_BINARY_SIZE = 10 * 1024 * 1024
+# Default connector chunk_size: Flight caps each download message at it.
+DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
 
 
-def _download_descriptor(path: str) -> flight.FlightDescriptor:
-    cmd = PbAny()
-    cmd.type_url = DOWNLOAD_TYPE_URL
-    cmd.value = path.encode("utf-8")
-    return flight.FlightDescriptor.for_command(cmd.SerializeToString())
+def s3_large_binary_content() -> bytes:
+    """The bytes e2e/scripts/seed-s3-data.sh writes: ``seq 0 1500000 | head -c 10485760``."""
+    return "".join(f"{i}\n" for i in range(1_500_001)).encode()[:S3_LARGE_BINARY_SIZE]
+
+
+def _download_chunks(
+    client: flight.FlightClient,
+    opts: flight.FlightCallOptions,
+    path: str,
+) -> list[bytes]:
+    action = flight.Action(DOWNLOAD_ACTION, path.encode("utf-8"))
+    return [result.body.to_pybytes() for result in client.do_action(action, opts)]
 
 
 def _binary_download(
@@ -38,16 +48,7 @@ def _binary_download(
     opts: flight.FlightCallOptions,
     path: str,
 ) -> bytes:
-    info = client.get_flight_info(_download_descriptor(path), opts)
-    assert len(info.endpoints) > 0
-
-    reader = client.do_get(info.endpoints[0].ticket, opts)
-    result = bytearray()
-    for chunk in reader:
-        col = chunk.data.column("data")
-        for i in range(len(col)):
-            result.extend(col[i].as_py())
-    return bytes(result)
+    return b"".join(_download_chunks(client, opts, path))
 
 
 def _s3_connection(create_connection_type, create_connection, secret_env: str) -> str:
@@ -81,28 +82,71 @@ class TestFlightS3Binary:
         finally:
             client.close()
 
-    def test_binary_download_schema(
+    def test_download_binary_action_is_listed(
+        self,
+        s3_flight_connection: str,
+        flight_client_factory,
+    ) -> None:
+        client, opts = flight_client_factory(s3_flight_connection)
+        try:
+            assert DOWNLOAD_ACTION in {action.type for action in client.list_actions(opts)}
+        finally:
+            client.close()
+
+    def test_legacy_download_command_is_rejected(
         self,
         s3_flight_connection: str,
         s3_binary_path: str | None,
         flight_client_factory,
     ) -> None:
-        """Verify the response schema is a single Binary column named 'data'."""
+        """The former get_flight_info/do_get download command is no longer served."""
         if not s3_binary_path:
             pytest.skip("DCH_S3_BINARY_PATH not set")
 
         client, opts = flight_client_factory(s3_flight_connection)
         try:
             cmd = PbAny()
-            cmd.type_url = DOWNLOAD_TYPE_URL
+            cmd.type_url = "dataconnethub.opendatahub.io/download"
             cmd.value = s3_binary_path.encode("utf-8")
             descriptor = flight.FlightDescriptor.for_command(cmd.SerializeToString())
-            info = client.get_flight_info(descriptor, opts)
+            with pytest.raises(pa.ArrowNotImplementedError):
+                client.get_flight_info(descriptor, opts)
+        finally:
+            client.close()
 
-            schema = info.schema
-            assert len(schema) == 1
-            assert schema.field(0).name == "data"
-            assert schema.field(0).type == pa.binary()
+    def test_large_binary_download_streams_in_order(
+        self,
+        s3_flight_connection: str,
+        s3_large_binary_path: str | None,
+        flight_client_factory,
+    ) -> None:
+        """A multi-message download arrives complete and in order, each message within chunk_size."""
+        if not s3_large_binary_path:
+            pytest.skip("DCH_S3_LARGE_BINARY_PATH not set")
+
+        client, opts = flight_client_factory(s3_flight_connection)
+        try:
+            chunks = _download_chunks(client, opts, s3_large_binary_path)
+        finally:
+            client.close()
+        assert len(chunks) > 1
+        assert all(0 < len(chunk) <= DEFAULT_CHUNK_SIZE for chunk in chunks)
+        data = b"".join(chunks)
+        assert len(data) == S3_LARGE_BINARY_SIZE
+        assert data == s3_large_binary_content()
+
+    def test_empty_binary_download_returns_no_results(
+        self,
+        s3_flight_connection: str,
+        s3_empty_binary_path: str | None,
+        flight_client_factory,
+    ) -> None:
+        if not s3_empty_binary_path:
+            pytest.skip("DCH_S3_EMPTY_BINARY_PATH not set")
+
+        client, opts = flight_client_factory(s3_flight_connection)
+        try:
+            assert _download_chunks(client, opts, s3_empty_binary_path) == []
         finally:
             client.close()
 
@@ -118,13 +162,8 @@ class TestFlightS3Binary:
 
         client, opts = flight_client_factory(s3_flight_connection)
         try:
-            cmd = PbAny()
-            cmd.type_url = DOWNLOAD_TYPE_URL
-            cmd.value = b"nonexistent/path/file.bin"
-            descriptor = flight.FlightDescriptor.for_command(cmd.SerializeToString())
-
             with pytest.raises(pa.lib.ArrowKeyError):
-                client.get_flight_info(descriptor, opts)
+                _download_chunks(client, opts, "nonexistent/path/file.bin")
         finally:
             client.close()
 
@@ -165,6 +204,6 @@ class TestFlightS3Binary:
         client, opts = flight_client_factory(connection_id)
         try:
             with pytest.raises(flight.FlightInternalError, match="connector configuration error"):
-                client.get_flight_info(_download_descriptor(s3_binary_path), opts)
+                _download_chunks(client, opts, s3_binary_path)
         finally:
             client.close()
